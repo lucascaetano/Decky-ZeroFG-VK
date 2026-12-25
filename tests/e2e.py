@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""The whole path on this machine, with the release layer: the plugin's installation in an empty home, the launch wrapper,
+the system's Vulkan loader finding the layer by itself, and the settings changing while the game runs.
+
+    scripts/build-layer.sh && scripts/build-layer.sh --test && tests/e2e.py build/test/test_game [--x11]
+"""
+
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "py_modules"))
+
+from zerofg_vk import Files, Settings  # noqa: E402
+
+APPID = "480"
+
+
+def main():
+    game, options = Path(sys.argv[1]).resolve(), sys.argv[2:]
+    with tempfile.TemporaryDirectory(prefix="zerofg home ") as home:
+        files, settings = Files(home, ROOT), Settings(Path(home) / "settings.json")
+        files.install()
+        settings.set(None, "enabled", True)
+        files.write_settings(settings)
+        files.write_refresh(60.0)
+        env = {key: value for key, value in os.environ.items() if not key.startswith(("XDG_DATA", "VK_", "ZEROFG"))}
+        env |= {"HOME": home, "SteamAppId": APPID, "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/lvp_icd.json"}
+        command = [str(files.wrapper), str(game), "--size", "480x270", "--fps", "30", "--frames", "360", *options]
+        process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+        seen = []
+
+        def expect(what, check, seconds=6):
+            deadline = time.time() + seconds
+            while time.time() < deadline:
+                status = files.status(APPID)
+                if status and status["fresh"] and check(status):
+                    seen.append(f"{what}: {status['state']} {status['real_fps']} -> {status['shown_fps']} fps")
+                    return
+                time.sleep(0.1)
+            process.kill()
+            sys.exit(f"never {what}: {files.status(APPID)}\n{process.communicate()[0]}\n{files.read_log()}")
+
+        expect("generating", lambda s: s["state"] == "active" and s["shown_fps"] > 1.5 * s["real_fps"])
+        settings.set_profile(APPID, "test", True)
+        settings.set(APPID, "enabled", False)
+        files.write_settings(settings)
+        expect("off", lambda s: s["state"] == "passthrough" and s["shown_fps"] < 1.1 * s["real_fps"])
+        settings.set(APPID, "enabled", True)
+        settings.set(APPID, "fps_cap", 20)
+        files.write_settings(settings)
+        expect("capped", lambda s: s["state"] == "active" and 18 < s["real_fps"] < 22 and s["shown_fps"] > 30)
+        output = process.communicate()[0]
+        print("\n".join(seen))
+        print(output)
+        if process.returncode:
+            sys.exit(f"exit code {process.returncode}")
+
+
+if __name__ == "__main__":
+    main()

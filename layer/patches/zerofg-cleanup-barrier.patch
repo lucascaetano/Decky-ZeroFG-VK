@@ -1,0 +1,13 @@
+diff --git a/src/df/df_context.cc b/src/df/df_context.cc
+index b8009a1..f78e4b5 100644
+--- a/src/df/df_context.cc
++++ b/src/df/df_context.cc
+@@ -1020,6 +1020,8 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
+     // the tile list nor the cleanup: the doubt marks the final pass still sets go nowhere.
+     const bool cleanup = product_ || kBaseClean;
+     if (cleanup) {
++      // Decky-ZeroFG-VK: the camera pass (or the last picture) wrote this buffer and the search read it.
++      MemoryBarrier(cmd, kCompute, VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+       dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, 64 + VkDeviceSize(Groups(PictureW(), 16)) * Groups(PictureH(), 16) * 4, 0);
+       if (product_ && !hud_runs_zeroed_) {
+         dispatch_.cmd_fill_buffer(cmd, hud_runs_.buffer(), 0, VK_WHOLE_SIZE, 0);   // RZ+ HUD hold: every run starts at 0 pairs

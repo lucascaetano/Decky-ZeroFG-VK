@@ -1,0 +1,54 @@
+#!/bin/bash
+# Decky-ZeroFG-VK launch wrapper: zerofg-launch <game command>
+#
+# ArmadaOS runs it for every game (plugin.json, armada.launch.wrapper); elsewhere it goes in the launch options as
+# "zerofg-launch %command%". It only sets environment variables, and leaves a game alone when frame generation is off for it.
+
+config=$HOME/.config/decky-zerofg-vk
+cache=$HOME/.cache/decky-zerofg-vk
+
+appid=
+for id in "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlayGameId"; do
+  if [[ $id =~ ^[0-9]+$ && $id != 0 ]]; then
+    appid=$id
+    break
+  fi
+done
+# A non-Steam shortcut only has a 64-bit game id: the shortcut's own id is its high half.
+if [[ ${#appid} -gt 10 ]]; then
+  appid=$(((appid >> 32) & 0xFFFFFFFF))
+fi
+
+value() { # key: its value in the game's settings
+  sed -n "s/^$1=//p" "$settings" 2>/dev/null | tail -n 1
+}
+
+if [[ -n $appid && -f $config/default.conf ]]; then
+  settings=$config/games/$appid.conf
+  # Every game gets a file of its own, so that a profile made while it runs reaches it.
+  if [[ ! -f $settings ]]; then
+    mkdir -p "$config/games" && cp "$config/default.conf" "$settings"
+  fi
+  if [[ $(value enabled) == 1 ]] && mkdir -p "$cache"; then
+    log=$cache/layer.log
+    if [[ $(stat -c %s "$log" 2>/dev/null || echo 0) -gt 1000000 ]]; then
+      mv -f "$log" "$log.old"
+    fi
+    rm -f "$cache/status-$appid.json"
+    export ZEROFG_VK=1
+    export ZEROFG_CONFIG=$settings
+    export ZEROFG_RUNTIME=$cache/runtime.conf
+    export ZEROFG_STATUS=$cache/status-$appid.json
+    export ZEROFG_LOG=$log
+    # With this line alone in the log, the wrapper ran and Vulkan did not load the layer.
+    printf '[zerofg-launch] %(%F %T)T game %s: %s\n' -1 "$appid" "$(grep -v '^#' "$settings" | tr '\n' ' ')" >>"$log"
+    if [[ $(value gamescope_wsi) != 1 ]]; then
+      export ENABLE_GAMESCOPE_WSI=0
+    fi
+    if [[ $(value hdr) != 1 ]]; then
+      export DXVK_HDR=0
+    fi
+  fi
+fi
+
+exec "$@"

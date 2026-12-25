@@ -1,0 +1,9 @@
+node_modules/
+dist/
+build/
+out/
+bin/aarch64/
+bin/x86_64/
+bin/VkLayer_ZEROFG.json.in
+__pycache__/
+*.log

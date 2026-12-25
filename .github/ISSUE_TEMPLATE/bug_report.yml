@@ -1,0 +1,34 @@
+name: Problem report
+description: Something does not work, or a game or device to add to the list
+body:
+  - type: input
+    id: device
+    attributes:
+      label: Device and system version
+      placeholder: AYN Odin 3 Portal, ArmadaOS 20261109
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Plugin version
+      description: Shown at the bottom of the panel.
+    validations:
+      required: true
+  - type: input
+    id: game
+    attributes:
+      label: Game and Proton version
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happens
+      description: Include what the top of the panel says while the game runs.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Layer log
+      description: Advanced → Show the layer's log. The same text is in ~/.cache/decky-zerofg-vk/layer.log
+      render: text

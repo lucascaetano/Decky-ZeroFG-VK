@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The files the plugin puts in the user's home, and the ones the layer writes back."""
+
+import json
+import shlex
+import shutil
+import time
+from pathlib import Path
+
+from .atomic import write_bytes, write_text
+from .settings import render
+
+ARCHITECTURES = {"aarch64": "", "x86_64": "_x86_64"}
+LIBRARY = "libVkLayer_ZEROFG.so"
+ARMADA_FEATURES = Path("/usr/share/armada/plugin-features")
+STATUS_FRESH_S = 5
+
+
+class Files:
+    def __init__(self, home, plugin_dir):
+        home = Path(home)
+        self.source = Path(plugin_dir) / "bin"
+        self.data = home / ".local/share/decky-zerofg-vk"
+        self.config = home / ".config/decky-zerofg-vk"
+        self.cache = home / ".cache/decky-zerofg-vk"
+        self.manifests = home / ".local/share/vulkan/implicit_layer.d"
+        self.wrapper = self.data / "zerofg-launch"
+        self.log = self.cache / "layer.log"
+
+    # ---- the layer ----
+
+    def manifest(self, arch):
+        return self.manifests / f"VkLayer_ZEROFG_frame_generation.{arch}.json"
+
+    def install(self):
+        """Puts the layer, its manifests and the launch wrapper in place. Returns what changed."""
+        template = (self.source / "VkLayer_ZEROFG.json.in").read_text(encoding="utf-8")
+        changed = []
+        for arch, suffix in ARCHITECTURES.items():
+            library = self.data / "lib" / arch / LIBRARY
+            if write_bytes(library, (self.source / arch / LIBRARY).read_bytes(), 0o755):
+                changed.append(library)
+            # The template is JSON already: the path goes in as JSON escapes it, without the quotes.
+            text = template.replace("@LIBRARY@", json.dumps(str(library))[1:-1]).replace("@SUFFIX@", suffix)
+            if write_text(self.manifest(arch), text):
+                changed.append(self.manifest(arch))
+        if write_bytes(self.wrapper, (self.source / "zerofg-launch").read_bytes(), 0o755):
+            changed.append(self.wrapper)
+        return changed
+
+    def installed(self):
+        return self.wrapper.is_file() and all(
+            self.manifest(arch).is_file() and (self.data / "lib" / arch / LIBRARY).is_file() for arch in ARCHITECTURES
+        )
+
+    def uninstall(self):
+        """Removes what the plugin made in the home except the user's settings, which Decky keeps apart.
+
+        Where games start the wrapper from their launch options it stays, as they would not start without it. With no
+        settings left it only runs the game.
+        """
+        for arch in ARCHITECTURES:
+            self.manifest(arch).unlink(missing_ok=True)
+        folders = [self.config, self.cache, self.data / "lib"]
+        if self.armada_runs_wrapper():
+            folders.append(self.data)
+        for folder in folders:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    @staticmethod
+    def armada_runs_wrapper(features=ARMADA_FEATURES):
+        """Whether this ArmadaOS runs the wrapper by itself, with no launch option."""
+        try:
+            return "launch.wrapper" in features.read_text(encoding="utf-8").split()
+        except OSError:
+            return False
+
+    def launch_wrapper(self):
+        """The wrapper as launch options need it written."""
+        return shlex.quote(str(self.wrapper))
+
+    # ---- the settings the layer reads ----
+
+    def write_settings(self, settings):
+        write_text(self.config / "default.conf", render(settings.default))
+        games = self.config / "games"
+        # The wrapper makes a file for every game it starts: those without a profile follow the common settings.
+        appids = {path.stem for path in games.glob("*.conf")} | set(settings.games)
+        for appid in appids:
+            write_text(games / f"{appid}.conf", render(settings.for_game(appid)))
+
+    def write_refresh(self, refresh_hz):
+        write_text(self.cache / "runtime.conf", f"refresh_hz={refresh_hz:.3f}\n")
+
+    # ---- what the layer writes ----
+
+    def status(self, appid, now=None):
+        """What the layer last said about the game, or None when it says nothing: not running, or started without it."""
+        try:
+            path = self.cache / f"status-{appid}.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            age = (time.time() if now is None else now) - path.stat().st_mtime
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        # A swapchain the layer left alone is reported once, when it is made.
+        data["fresh"] = age < STATUS_FRESH_S or data.get("state") == "unsupported"
+        return data
+
+    def games_running(self, now=None):
+        now = time.time() if now is None else now
+        return any(now - path.stat().st_mtime < 60 for path in self.cache.glob("status-*.json"))
+
+    def read_log(self, lines=60):
+        try:
+            return "\n".join(self.log.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:])
+        except OSError:
+            return ""

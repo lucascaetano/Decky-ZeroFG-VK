@@ -1,0 +1,15 @@
+{
+  "name": "Decky-ZeroFG-VK",
+  "author": "sherkovpt",
+  "flags": [],
+  "api_version": 1,
+  "armada": {
+    "launch": {
+      "wrapper": "~/.local/share/decky-zerofg-vk/zerofg-launch"
+    }
+  },
+  "publish": {
+    "tags": ["armada", "frame-generation", "vulkan"],
+    "description": "ZeroFG frame generation for Vulkan games, made for ArmadaOS handhelds."
+  }
+}

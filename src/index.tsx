@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: Apache-2.0
+import { callable, definePlugin, toaster } from "@decky/api";
+import {
+  ButtonItem,
+  DropdownItem,
+  Field,
+  ModalRoot,
+  PanelSection,
+  PanelSectionRow,
+  Router,
+  SliderField,
+  ToggleField,
+  showModal,
+  staticClasses,
+} from "@decky/ui";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { FaForward } from "react-icons/fa";
+
+import { t } from "./strings";
+import { addWrapper, hasWrapper, removeWrapper, watchLaunchOptions, writeLaunchOptions } from "./launchOptions";
+
+interface LayerStatus {
+  state: "active" | "passthrough" | "unsupported";
+  reason: string;
+  fresh: boolean;
+  width: number;
+  height: number;
+  real_fps: number;
+  shown_fps: number;
+  latency_ms: number;
+  gpu_ms: number;
+  skipped: number;
+}
+
+interface GameSettings {
+  enabled: boolean;
+  multiplier: number;
+  fps_cap: number;
+  refresh_hz: number;
+  compat: boolean;
+  gamescope_wsi: boolean;
+  hdr: boolean;
+}
+
+interface State {
+  version: string;
+  installed: boolean;
+  error: string;
+  automatic: boolean;
+  launch_wrapper: string;
+  refresh_hz: number;
+  own_profile: boolean;
+  settings: GameSettings;
+  status: LayerStatus | null;
+}
+
+type AppId = string | null;
+
+const getState = callable<[appid: AppId], State>("get_state");
+const setSetting = callable<[appid: AppId, key: string, value: number | boolean], State>("set_setting");
+const setProfile = callable<[appid: string, name: string, own: boolean], State>("set_profile");
+const reinstall = callable<[appid: AppId], State>("reinstall");
+const getLog = callable<[], string>("get_log");
+
+const CAPS = [0, 20, 24, 30, 36, 40, 45, 48, 60];
+const REFRESHES = [60, 90, 120, 144];
+const POLL_MS = 1500;
+
+interface Game {
+  id: AppId;
+  name: string;
+}
+
+function runningGame(): Game {
+  const app = Router.MainRunningApp;
+  return app ? { id: String(app.appid), name: app.display_name } : { id: null, name: "" };
+}
+
+function describe(state: State, game: Game, unlinked: boolean): { label: string; detail?: string } {
+  const { status, settings } = state;
+  if (state.error) return { label: t("problem"), detail: state.error };
+  if (!state.installed) return { label: t("problem"), detail: t("notInstalled") };
+  if (!game.id) return { label: t("noGame") };
+  if (status?.fresh) {
+    if (status.state === "unsupported") return { label: t("unsupported"), detail: status.reason };
+    if (status.state === "passthrough") return { label: t("paused", { real: Math.round(status.real_fps) }) };
+    return {
+      label: t("active", { real: Math.round(status.real_fps), shown: Math.round(status.shown_fps) }),
+      detail: t("activeDetail", {
+        width: status.width,
+        height: status.height,
+        gpu: Math.round(status.gpu_ms),
+        latency: Math.round(status.latency_ms),
+        skipped: status.skipped,
+      }),
+    };
+  }
+  if (!settings.enabled) return { label: t("off") };
+  if (unlinked) return { label: t("unlinked"), detail: t("unlinkedDetail") };
+  return { label: t(status ? "waiting" : "restart") };
+}
+
+function capDescription(settings: GameSettings, refresh: number): string | undefined {
+  if (settings.fps_cap) {
+    const fps = settings.fps_cap * settings.multiplier;
+    return refresh && fps > refresh * 1.02
+      ? t("capTooHigh", { fps, hz: Math.round(refresh) })
+      : t("capHint", { fps });
+  }
+  if (!refresh) return undefined;
+  return t("capAdvice", { base: Math.floor(Math.round(refresh) / settings.multiplier), hz: Math.round(refresh) });
+}
+
+async function copyText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toaster.toast({ title: "ZeroFG", body: t("copied") });
+  } catch {
+    toaster.toast({ title: "ZeroFG", body: t("copyFailed", { text }) });
+  }
+}
+
+function LogModal({ text, closeModal }: { text: string; closeModal?: () => void }) {
+  return (
+    <ModalRoot closeModal={closeModal} onCancel={closeModal}>
+      <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", fontSize: "12px", userSelect: "text" }}>
+        {text || t("logEmpty")}
+      </pre>
+    </ModalRoot>
+  );
+}
+
+function Content() {
+  const [game, setGame] = useState<Game>(runningGame);
+  const [state, setState] = useState<State | null>(null);
+  const [options, setOptions] = useState<string | null>(null);
+  // Answers to polls sent before a change would show the old value for a moment.
+  const generation = useRef(0);
+
+  const refresh = useCallback(async () => {
+    const now = runningGame();
+    const asked = generation.current;
+    try {
+      const next = await getState(now.id);
+      if (asked !== generation.current) return;
+      setGame((before) => (before.id === now.id ? before : now));
+      setState(next);
+    } catch (error) {
+      console.error("ZeroFG: get_state", error);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+    const timer = setInterval(() => void refresh(), POLL_MS);
+    return () => {
+      ++generation.current;
+      clearInterval(timer);
+    };
+  }, [refresh]);
+
+  // Only where the system does not start the wrapper by itself.
+  const manual = state?.automatic === false;
+  useEffect(() => {
+    setOptions(null);
+    if (!manual || !game.id) return undefined;
+    return watchLaunchOptions(game.id, setOptions);
+  }, [manual, game.id]);
+
+  if (!state) return null;
+
+  const run = async (call: Promise<State>) => {
+    const mine = ++generation.current;
+    try {
+      const next = await call;
+      if (mine === generation.current) setState(next);
+    } catch (error) {
+      toaster.toast({ title: "ZeroFG", body: String(error) });
+      void refresh();
+    }
+  };
+  const change = <K extends keyof GameSettings>(key: K, value: GameSettings[K]) => {
+    setState({ ...state, settings: { ...state.settings, [key]: value } });
+    void run(setSetting(game.id, key, value));
+  };
+
+  const link = async (on: boolean) => {
+    if (!game.id || options === null) return;
+    const next = on ? addWrapper(options, state.launch_wrapper) : removeWrapper(options);
+    if (next === null) {
+      await copyText(`${state.launch_wrapper} %command%`);
+      return;
+    }
+    try {
+      await writeLaunchOptions(game.id, next);
+      setOptions(next);
+      toaster.toast({ title: "ZeroFG", body: t(on ? "linked" : "unlinkedDone") });
+    } catch (error) {
+      toaster.toast({ title: "ZeroFG", body: String(error) });
+    }
+  };
+
+  const { settings } = state;
+  const known = manual && game.id !== null && options !== null;
+  const linked = known && hasWrapper(options);
+  const status = describe(state, game, known && !linked);
+  const refreshHz = settings.refresh_hz || state.refresh_hz;
+  const automatic = state.refresh_hz ? `${t("refreshAuto")} (${Math.round(state.refresh_hz)} Hz)` : t("refreshUnknown");
+
+  return (
+    <>
+      <PanelSection title={game.id ? game.name : t("allGames")}>
+        <PanelSectionRow>
+          <Field label={status.label} description={status.detail} focusable highlightOnFocus />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label={t("generate")}
+            description={t("generateHint")}
+            checked={settings.enabled}
+            onChange={(value) => change("enabled", value)}
+          />
+        </PanelSectionRow>
+        {known && !linked && (
+          <PanelSectionRow>
+            <ButtonItem layout="below" description={t("linkHint")} onClick={() => void link(true)}>
+              {t("link")}
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
+        {manual && !game.id && (
+          <PanelSectionRow>
+            <Field label={t("manual")} description={t("manualHint")} focusable highlightOnFocus />
+          </PanelSectionRow>
+        )}
+        <PanelSectionRow>
+          <SliderField
+            label={t("multiplier")}
+            value={settings.multiplier}
+            min={2}
+            max={4}
+            step={1}
+            notchCount={3}
+            notchTicksVisible
+            notchLabels={[2, 3, 4].map((value, index) => ({ notchIndex: index, label: `${value}×`, value }))}
+            disabled={!settings.enabled}
+            onChange={(value) => change("multiplier", value)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <DropdownItem
+            label={t("cap")}
+            description={capDescription(settings, refreshHz)}
+            rgOptions={CAPS.map((value) => ({ data: value, label: value ? `${value} fps` : t("capNone") }))}
+            selectedOption={settings.fps_cap}
+            disabled={!settings.enabled}
+            onChange={(option) => change("fps_cap", option.data)}
+          />
+        </PanelSectionRow>
+        {game.id && (
+          <PanelSectionRow>
+            <ToggleField
+              label={t("ownProfile")}
+              checked={state.own_profile}
+              onChange={(own) => void run(setProfile(game.id as string, game.name, own))}
+            />
+          </PanelSectionRow>
+        )}
+      </PanelSection>
+      <PanelSection title={t("advanced")}>
+        <PanelSectionRow>
+          <DropdownItem
+            label={t("refresh")}
+            rgOptions={[
+              { data: 0, label: automatic },
+              ...REFRESHES.map((value) => ({ data: value, label: `${value} Hz` })),
+            ]}
+            selectedOption={settings.refresh_hz}
+            onChange={(option) => change("refresh_hz", option.data)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label={t("wsi")}
+            description={t("wsiHint")}
+            checked={settings.gamescope_wsi}
+            onChange={(value) => change("gamescope_wsi", value)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label={t("hdr")}
+            description={t("hdrHint")}
+            checked={settings.hdr}
+            onChange={(value) => change("hdr", value)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label={t("compat")}
+            description={t("compatHint")}
+            checked={settings.compat}
+            onChange={(value) => change("compat", value)}
+          />
+        </PanelSectionRow>
+        {linked && (
+          <PanelSectionRow>
+            <ButtonItem layout="below" onClick={() => void link(false)}>
+              {t("unlink")}
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
+        {manual && (
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              description={t("launchOptionHint")}
+              onClick={() => void copyText(`${state.launch_wrapper} %command%`)}
+            >
+              {t("launchOption")}
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            onClick={() => void getLog().then((text) => showModal(<LogModal text={text} />))}
+          >
+            {t("log")}
+          </ButtonItem>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem layout="below" description={`v${state.version}`} onClick={() => void run(reinstall(game.id))}>
+            {t("reinstall")}
+          </ButtonItem>
+        </PanelSectionRow>
+      </PanelSection>
+    </>
+  );
+}
+
+export default definePlugin(() => ({
+  name: "Decky-ZeroFG-VK",
+  titleView: <div className={staticClasses.Title}>ZeroFG</div>,
+  content: <Content />,
+  icon: <FaForward />,
+}));

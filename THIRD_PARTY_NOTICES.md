@@ -1,0 +1,32 @@
+# Third-party notices
+
+## In the layer (`bin/*/libVkLayer_ZEROFG.so`)
+
+```text
+ZeroFG — frame generation for mobile GPUs
+https://github.com/ZeroFGLabs/ZeroFG
+Copyright 2026 hy300leosquizz and the ZeroFG contributors
+Version: 1.3.0 (commit 1e4b887)
+Used under: Apache-2.0
+Local changes: one memory barrier added before the cleanup buffer is cleared,
+               in src/df/df_context.cc: see layer/patches/zerofg-cleanup-barrier.patch
+```
+
+License: [LICENSES/ZeroFG.txt](LICENSES/ZeroFG.txt)
+
+The LLVM project's libc++, libc++abi, libunwind and compiler-rt, linked statically, as shipped with Zig 0.16.0.
+Apache-2.0 WITH LLVM-exception: [LICENSES/LLVM.txt](LICENSES/LLVM.txt)
+
+Built with the Khronos Vulkan-Headers (Apache-2.0 OR MIT).
+
+## In the interface (`dist/index.js`)
+
+- [@decky/api](https://github.com/SteamDeckHomebrew/decky-frontend-lib), LGPL-2.1: [LICENSES/decky-api.txt](LICENSES/decky-api.txt).
+  `dist/index.js` is not minified, and builds from this repository with any version of the library.
+- [react-icons](https://github.com/react-icons/react-icons), MIT: [LICENSES/react-icons.txt](LICENSES/react-icons.txt).
+  The panel's icon is from [Font Awesome Free](https://fontawesome.com) by Fonticons, Inc., CC BY 4.0.
+
+## Studied, not included
+
+ArmadaOS, Decky Loader, decky-lsfg-vk, lsfg-vk, DroidDeck, ARMSX3 and Xendroid+ showed how the pieces fit together. No code
+of theirs is in this project.

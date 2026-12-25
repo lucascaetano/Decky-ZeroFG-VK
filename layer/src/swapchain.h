@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "config.h"
+#include "device.h"
+#include "zerofg/inline_pacer.h"
+#include "zerofg/zerofg.h"
+
+namespace zfgl {
+
+// The UNORM format with the same texel layout, or VK_FORMAT_UNDEFINED when frame generation can't use the format.
+VkFormat UnormFormat(VkFormat format);
+
+template <typename T>
+const T* FindInChain(const void* chain, VkStructureType type) {
+  for (auto* node = static_cast<const VkBaseInStructure*>(chain); node; node = node->pNext) {
+    if (node->sType == type) return reinterpret_cast<const T*>(node);
+  }
+  return nullptr;
+}
+
+// Frame generation for one swapchain of the game.
+//
+// The game's thread copies each real frame into a ring, records the pair's generated frames straight into extra swapchain
+// images, submits once and returns. The fence thread waits for that submission, and the present thread then shows every output
+// at the time ZeroFG's InlinePacer planned for it. The two are apart because the pacer plans with how long submissions take,
+// and a thread that sleeps until one frame's time would see the next one's end too late.
+class Swapchain {
+ public:
+  // Images added to what the game asks for: three generated frames (x4) and one real frame waiting for its turn.
+  static constexpr uint32_t kExtraImages = 4;
+
+  Swapchain(Device& device, VkSwapchainKHR handle, const VkSwapchainCreateInfoKHR& info);
+  ~Swapchain();
+  Swapchain(const Swapchain&) = delete;
+  Swapchain& operator=(const Swapchain&) = delete;
+
+  VkResult Present(Queue& queue, const VkPresentInfoKHR& info);
+  // Shows what is still queued and stops generating: the swapchain was replaced, or the game presents it another way.
+  void Retire();
+  void Flush() { WaitPending(0); }
+
+  // vkAcquireNextImage*: `acquire(timeout)` calls the driver. While presents are queued it is polled, so that it never
+  // overlaps a present on the same swapchain.
+  template <typename Acquire>
+  VkResult AcquireForGame(uint64_t timeout_ns, Acquire&& acquire);
+
+  std::mutex& swapchain_mutex() { return swapchain_mutex_; }
+
+ private:
+  static constexpr uint32_t kSlots = 4;
+  static constexpr uint32_t kHistory = kSlots + 1;
+  static constexpr uint32_t kEngineContexts = 8;  // the engine's maximum: at most this many records in flight
+  static constexpr uint32_t kMaxGenerated = 3;
+
+  struct OwnedImage {
+    VkImage image = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+  };
+  struct TargetImage {
+    VkImage image = VK_NULL_HANDLE;
+    VkSemaphore present_ready = VK_NULL_HANDLE;  // reused only once the image is acquired again
+  };
+  struct Slot {
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    std::array<VkSemaphore, kMaxGenerated> acquired{};
+    bool submitted = false;
+  };
+  struct Output {
+    uint32_t image = 0;
+    uint64_t show_ns = 0;  // the vsync planned for it, 0 = as soon as possible
+    bool real = false;
+  };
+  struct Job {
+    Queue* queue = nullptr;
+    VkFence fence = VK_NULL_HANDLE;
+    uint64_t issue_ns = 0, done_ns = 0;  // the present that made it, the end of its submission
+    uint64_t period_ns = 0;
+    uint32_t count = 0;
+    std::array<Output, kMaxGenerated + 1> outputs{};
+    // What the game chained to its present, kept for the real frame.
+    bool has_id = false, has_id2 = false, has_mode = false;
+    uint64_t id = 0, id2 = 0;
+    VkFence present_fence = VK_NULL_HANDLE;
+    uint32_t dump_slot = 0;  // test builds: 1 + the slot whose first generated frame is dumped
+  };
+  struct Shown {
+    uint64_t id = 0;
+    uint64_t planned_ns = 0;
+  };
+
+  bool EnsureEngine(Queue& queue, const Settings& settings);
+  bool CreateResources(Queue& queue);
+  bool CreateEngine(bool compat);
+  void DestroyResources();
+  bool CreateOwnedImage(VkImageUsageFlags usage, OwnedImage& out);
+  void DestroyOwnedImage(OwnedImage& image);
+  void Fail(const std::string& reason);
+
+  VkResult Passthrough(Queue& queue, const VkPresentInfoKHR& info);
+  VkResult Generate(Queue& queue, const VkPresentInfoKHR& info, const Settings& settings, uint64_t now);
+  zerofg::InlinePacer::Plan PlanPair(const Settings& settings, uint64_t now, uint64_t period);
+  void Record(Slot& slot, VkImage game_image, Job& job, const std::array<float, kMaxGenerated>& phases);
+  VkResult TryAcquire(VkSemaphore semaphore, uint32_t* index);
+  void ApplyFpsCap(uint32_t cap);
+  void ForgetPair();
+  void ReportStatus(const Settings& settings, uint64_t now, bool active);
+
+  void StartThreads();
+  void StopThreads();
+  void FenceLoop();
+  void PresentLoop();
+  void ObserveLoop();
+  void PresentJob(const Job& job);
+  void WaitPending(uint32_t pending);
+  void NoteResult(VkResult result);
+
+  Device& device_;
+  const VkSwapchainKHR handle_;
+  const VkExtent2D extent_;
+  const VkFormat unorm_format_;
+  const bool srgb_;  // blitting into an sRGB image would encode twice: generate into a UNORM image and copy
+
+  ConfigWatcher config_;
+  bool retired_ = false, failed_ = false, failed_compat_ = false, engine_compat_ = false;
+  std::string reason_;
+  const char* backend_ = "none";
+
+  Queue* queue_ = nullptr;
+  VkCommandPool pool_ = VK_NULL_HANDLE;
+  std::array<Slot, kSlots> slots_{};
+  std::array<OwnedImage, kHistory> history_{};
+  OwnedImage staging_;
+  std::vector<TargetImage> targets_;
+  std::unique_ptr<zerofg::Interpolator> engine_;
+  uint32_t next_slot_ = 0, next_context_ = 0, multiplier_ = 0;
+  uint64_t frame_ = 0;  // real frames copied into the ring; also the engine's sequence
+  bool have_previous_ = false;
+  uint64_t last_real_ns_ = 0, next_real_ns_ = 0;
+
+  std::mutex swapchain_mutex_;  // every use of handle_; taken before a queue's lock
+  std::atomic<int> last_result_{VK_SUCCESS};
+
+  std::mutex job_mutex_;
+  std::condition_variable job_submitted_, job_ready_, job_done_;
+  std::deque<Job> submitted_, ready_;
+  uint32_t pending_ = 0;  // jobs in either, or being presented
+  bool stop_ = false;
+  std::thread fence_waiter_, presenter_;
+
+  std::mutex shown_mutex_;
+  std::condition_variable shown_ready_;
+  std::deque<Shown> shown_;
+  bool stop_observer_ = false;
+  std::thread observer_;
+  uint64_t layer_present_id_ = 0;  // present thread only
+
+  std::mutex pace_mutex_;
+  zerofg::InlinePacer pacer_;
+  zerofg::InlineReadiness readiness_;
+  uint64_t vsync_ns_ = 0;  // an instant on the panel's vsync grid
+  std::array<int64_t, 128> delays_{};
+  uint32_t delay_count_ = 0, late_run_ = 0;
+  bool drain_ = false;
+
+  std::atomic<uint32_t> shown_count_{0};
+  uint32_t real_count_ = 0, skipped_count_ = 0;
+  uint64_t stats_since_ns_ = 0, latency_ns_ = 0;
+
+#ifdef ZFGL_DUMP
+  struct DumpBuffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void* data = nullptr;
+  };
+  std::array<DumpBuffer, kSlots> dumps_{};
+  uint32_t dump_files_ = 0;
+  void RecordDump(VkCommandBuffer cmd, uint32_t slot, VkImage image);
+  void WriteDump(uint32_t slot);
+  void DestroyDumps();
+  void WriteTrace(const Job& job, const Output& output, uint64_t started, uint64_t ended);
+#endif
+};
+
+template <typename Acquire>
+VkResult Swapchain::AcquireForGame(uint64_t timeout_ns, Acquire&& acquire) {
+  const uint64_t start = NowNs();
+  for (;;) {
+    bool idle;
+    {
+      std::lock_guard<std::mutex> lock(job_mutex_);
+      idle = pending_ == 0;
+    }
+    const uint64_t waited = NowNs() - start;
+    // Only the game's present queues jobs, and it can't run during the game's acquire: idle stays idle.
+    if (idle) return acquire(timeout_ns == UINT64_MAX ? UINT64_MAX : (timeout_ns > waited ? timeout_ns - waited : 0));
+    VkResult result;
+    {
+      std::lock_guard<std::mutex> lock(swapchain_mutex_);
+      result = acquire(0);
+    }
+    if (result != VK_NOT_READY && result != VK_TIMEOUT) return result;
+    if (timeout_ns == 0) return VK_NOT_READY;
+    if (timeout_ns != UINT64_MAX && waited >= timeout_ns) return VK_TIMEOUT;
+    SleepUntilNs(NowNs() + 200000);
+  }
+}
+
+}  // namespace zfgl

@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" role="img" aria-label="Decky-ZeroFG-VK: ZeroFG frame generation for ArmadaOS">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1220"/>
+      <stop offset="1" stop-color="#132238"/>
+    </linearGradient>
+    <linearGradient id="real" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2dd4bf"/>
+      <stop offset="1" stop-color="#38bdf8"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="320" rx="20" fill="url(#bg)"/>
+  <g font-family="'Segoe UI', Helvetica, Arial, sans-serif">
+    <text x="64" y="142" font-size="60" font-weight="700" fill="#f8fafc">Decky-ZeroFG-VK</text>
+    <text x="66" y="190" font-size="25" fill="#a5b4c8">ZeroFG frame generation for ArmadaOS</text>
+    <text x="66" y="248" font-size="21" font-weight="600" fill="#2dd4bf">2× · 3× · 4×</text>
+  </g>
+  <!-- Two rendered frames, solid, and the generated one between them. The ball moves evenly through the three. -->
+  <g transform="translate(690 74)">
+    <rect x="0" y="0" width="136" height="136" rx="14" fill="url(#real)"/>
+    <circle cx="36" cy="98" r="15" fill="#0b1220"/>
+    <rect x="156" y="1" width="134" height="134" rx="14" fill="#2dd4bf" fill-opacity=".12" stroke="#2dd4bf" stroke-width="2.5" stroke-dasharray="9 7"/>
+    <circle cx="223" cy="68" r="15" fill="#2dd4bf"/>
+    <rect x="310" y="0" width="136" height="136" rx="14" fill="url(#real)"/>
+    <circle cx="410" cy="38" r="15" fill="#0b1220"/>
+    <g font-family="'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" text-anchor="middle">
+      <text x="68" y="172" fill="#a5b4c8">rendered</text>
+      <text x="223" y="172" fill="#2dd4bf" font-weight="600">generated</text>
+      <text x="378" y="172" fill="#a5b4c8">rendered</text>
+    </g>
+  </g>
+</svg>

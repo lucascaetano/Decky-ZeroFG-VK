@@ -1,0 +1,20 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_ZEROFG_frame_generation@SUFFIX@",
+    "type": "GLOBAL",
+    "library_path": "@LIBRARY@",
+    "api_version": "1.4.303",
+    "implementation_version": "1",
+    "description": "ZeroFG frame generation (Decky-ZeroFG-VK)",
+    "functions": {
+      "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
+    },
+    "enable_environment": {
+      "ZEROFG_VK": "1"
+    },
+    "disable_environment": {
+      "DISABLE_ZEROFG_VK": "1"
+    }
+  }
+}
