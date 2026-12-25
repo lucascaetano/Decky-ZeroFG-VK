@@ -52,6 +52,7 @@ class Swapchain;
   X(ReleaseSwapchainImagesEXT)    \
   X(ReleaseSwapchainImagesKHR)    \
   X(WaitForPresentKHR)            \
+  X(WaitForPresent2KHR)           \
   X(CreateImage)                  \
   X(DestroyImage)                 \
   X(GetImageMemoryRequirements)   \
@@ -77,6 +78,7 @@ class Swapchain;
 
 struct Instance {
   VkInstance handle = VK_NULL_HANDLE;
+  std::string engine;  // what the game says it runs on, such as "DXVK 3.2.1"
   PFN_vkGetInstanceProcAddr gipa = nullptr;
   uint32_t api_version = VK_API_VERSION_1_0;
 #define X(name) PFN_vk##name name = nullptr;
@@ -92,6 +94,14 @@ struct Queue {
   std::mutex mutex;
 };
 
+// How the layer hears when a frame was shown: vkWaitForPresent*KHR, with the numbers given to the presents.
+enum class Feedback {
+  kNone,
+  kGame,   // the game numbers its presents with VK_KHR_present_id
+  kGame2,  // or with VK_KHR_present_id2, as DXVK does from 3.2 on
+  kLayer,  // the game does not: the layer enabled VK_KHR_present_id and numbers them
+};
+
 struct Device {
   VkDevice handle = VK_NULL_HANDLE;
   VkPhysicalDevice physical = VK_NULL_HANDLE;
@@ -102,8 +112,7 @@ struct Device {
   bool capable = false;  // the engine's requirements are enabled on this device
   std::string reason;    // why not
   zerofg::Capabilities caps;
-  bool app_present_id = false;    // the game numbers its own presents
-  bool layer_present_id = false;  // the layer enabled present_id/present_wait and numbers them
+  Feedback feedback = Feedback::kNone;
   VkPhysicalDeviceMemoryProperties memory{};
 
 #define X(name) PFN_vk##name name = nullptr;

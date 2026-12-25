@@ -4,6 +4,7 @@
 #include <pthread.h>
 
 #include <algorithm>
+#include <utility>
 #include <cmath>
 #include <initializer_list>
 
@@ -15,6 +16,7 @@ constexpr uint64_t kBreakNs = 250000000ull;  // a longer gap is a pause or a loa
 constexpr uint64_t kFenceNs = 2000000000ull;
 constexpr uint64_t kAcquireNs = 2000000ull;  // a generated frame without an image by then is skipped
 constexpr uint64_t kStatusNs = 1000000000ull;
+constexpr uint32_t kReportsPerLogLine = 10;
 // The most one submission counts for in the pacing. Real frames wait for that long, and the measure looks 64 frames back: a
 // shader compiled in the middle of the game would hold everything after it.
 constexpr uint64_t kSlowestNs = 70000000ull;
@@ -53,11 +55,19 @@ VkFormat UnormFormat(VkFormat format) {
   }
 }
 
+// The second version of the extensions also has to be asked for swapchain by swapchain.
+static Feedback SwapchainFeedback(Feedback device, VkSwapchainCreateFlagsKHR flags) {
+  constexpr VkSwapchainCreateFlagsKHR kBoth =
+      VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
+  return device == Feedback::kGame2 && (flags & kBoth) != kBoth ? Feedback::kNone : device;
+}
+
 Swapchain::Swapchain(Device& device, VkSwapchainKHR handle, const VkSwapchainCreateInfoKHR& info)
     : device_(device),
       handle_(handle),
       extent_(info.imageExtent),
       unorm_format_(UnormFormat(info.imageFormat)),
+      feedback_(SwapchainFeedback(device.feedback, info.flags)),
       srgb_(unorm_format_ != info.imageFormat) {
   uint32_t count = 0;
   device_.GetSwapchainImagesKHR(device_.handle, handle_, &count, nullptr);
@@ -548,13 +558,38 @@ void Swapchain::Record(Slot& slot, VkImage game_image, Job& job, const std::arra
   device_.EndCommandBuffer(cmd);
 }
 
+void Swapchain::LogPlay(const Settings& settings, const StatusInfo& status, double seconds, uint32_t real, uint32_t shown) {
+  Play& p = play_;
+  p.seconds += seconds;
+  p.gpu_ms += double(status.gpu_ms);
+  p.gpu_most_ms = std::max(p.gpu_most_ms, double(status.gpu_ms));
+  p.latency_ms += double(status.latency_ms);
+  p.real += real;
+  p.shown += shown;
+  p.skipped += status.skipped;
+  if (++p.reports < kReportsPerLogLine) return;
+  uint32_t on_time, late;
+  {
+    std::lock_guard<std::mutex> lock(pace_mutex_);
+    on_time = std::exchange(on_time_, 0);
+    late = std::exchange(late_, 0);
+  }
+  Log("play: x%u, limit %u: %.1f -> %.1f fps, GPU %.1f ms (most %.1f), delay %.1f ms, %u skipped, display: %u on time, %u late",
+      settings.multiplier, settings.fps_cap, p.real / p.seconds, p.shown / p.seconds, p.gpu_ms / p.reports, p.gpu_most_ms,
+      p.latency_ms / p.reports, p.skipped, on_time, late);
+  p = {};
+}
+
 void Swapchain::ReportStatus(const Settings& settings, uint64_t now, bool active) {
   const uint32_t shown = shown_count_.exchange(0);
   const uint32_t real = real_count_, skipped = skipped_count_;
   real_count_ = skipped_count_ = 0;
   const uint64_t since = stats_since_ns_;
   stats_since_ns_ = now;
-  if (!since || now - since > 10 * kStatusNs) return;
+  if (!since || now - since > 10 * kStatusNs) {
+    play_ = {};
+    return;
+  }
   const float seconds = float(double(now - since) * 1e-9);
   StatusInfo status;
   status.state = active ? "active" : failed_ ? "unsupported" : "passthrough";
@@ -573,6 +608,8 @@ void Swapchain::ReportStatus(const Settings& settings, uint64_t now, bool active
     status.gpu_ms = float(double(readiness_.CompletionNs()) * 1e-6);
   }
   WriteStatus(status);
+  if (active) LogPlay(settings, status, double(seconds), real, shown);
+  else play_ = {};
 }
 
 // ---- the threads ----------------------------------------------------------------------------------------------------
@@ -582,7 +619,8 @@ void Swapchain::StartThreads() {
   stop_ = stop_observer_ = false;
   fence_waiter_ = std::thread(&Swapchain::FenceLoop, this);
   presenter_ = std::thread(&Swapchain::PresentLoop, this);
-  if ((device_.app_present_id || device_.layer_present_id) && device_.WaitForPresentKHR) {
+  if (feedback_ != Feedback::kNone &&
+      (feedback_ == Feedback::kGame2 ? device_.WaitForPresent2KHR != nullptr : device_.WaitForPresentKHR != nullptr)) {
     observer_ = std::thread(&Swapchain::ObserveLoop, this);
   }
 }
@@ -682,7 +720,7 @@ void Swapchain::PresentJob(const Job& job) {
     }
     const void* chain = nullptr;
     uint64_t id = output.real && job.has_id ? job.id : 0;
-    if (device_.layer_present_id) id = ++layer_present_id_;
+    if (feedback_ == Feedback::kLayer) id = ++layer_present_id_;
     VkPresentIdKHR present_id{VK_STRUCTURE_TYPE_PRESENT_ID_KHR, nullptr, 1, &id};
     if (id) chain = &present_id;
     VkPresentId2KHR present_id2{VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR, chain, 1, &job.id2};
@@ -709,12 +747,17 @@ void Swapchain::PresentJob(const Job& job) {
       result = device_.QueuePresentKHR(job.queue->handle, &info);
     }
     NoteResult(result);
+    if (output.real && (job.has_id || job.has_id2)) {
+      std::lock_guard<std::mutex> lock(job_mutex_);
+      (result < 0 ? game_id_failed_ : game_id_done_) = job.has_id2 ? job.id2 : job.id;
+    }
 #ifdef ZFGL_DUMP
     WriteTrace(job, output, started, NowNs());
 #endif
     if (result < 0) continue;
     ++shown_count_;
-    if (output.real && id && output.show_ns) {
+    if (feedback_ == Feedback::kGame2) id = output.real && job.has_id2 ? job.id2 : 0;
+    if (feedback_ != Feedback::kNone && output.real && id && output.show_ns) {
       {
         std::lock_guard<std::mutex> lock(shown_mutex_);
         if (shown_.size() < 8) shown_.push_back({id, output.show_ns});
@@ -722,6 +765,13 @@ void Swapchain::PresentJob(const Job& job) {
       shown_ready_.notify_one();
     }
   }
+}
+
+VkResult Swapchain::WaitUntilShown(uint64_t id) {
+  constexpr uint64_t kTimeoutNs = 100000000;
+  if (feedback_ != Feedback::kGame2) return device_.WaitForPresentKHR(device_.handle, handle_, id, kTimeoutNs);
+  const VkPresentWait2InfoKHR info{VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, nullptr, id, kTimeoutNs};
+  return device_.WaitForPresent2KHR(device_.handle, handle_, &info);
 }
 
 // Learns from the display when real frames were really shown: the phase of its vsync, and whether a frame queued up.
@@ -736,7 +786,7 @@ void Swapchain::ObserveLoop() {
       shown = shown_.front();
       shown_.pop_front();
     }
-    if (device_.WaitForPresentKHR(device_.handle, handle_, shown.id, 100000000ull) != VK_SUCCESS) continue;
+    if (WaitUntilShown(shown.id) != VK_SUCCESS) continue;
     const uint64_t actual = NowNs();
     std::lock_guard<std::mutex> lock(pace_mutex_);
     const uint64_t period = pacer_.period_ns();
@@ -756,7 +806,9 @@ void Swapchain::ObserveLoop() {
     delays_[delay_count_++ % delays_.size()] = delay;
     const size_t samples = std::min<size_t>(delay_count_, delays_.size());
     const int64_t least = *std::min_element(delays_.begin(), delays_.begin() + ptrdiff_t(samples));
-    late_run_ = delay - least > int64_t(period) * 3 / 4 ? late_run_ + 1 : 0;
+    const bool late = delay - least > int64_t(period) * 3 / 4;
+    ++(late ? late_ : on_time_);
+    late_run_ = late ? late_run_ + 1 : 0;
     if (late_run_ >= kLateRun) {
       late_run_ = 0;
       drain_ = true;

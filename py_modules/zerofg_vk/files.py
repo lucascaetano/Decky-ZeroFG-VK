@@ -2,6 +2,7 @@
 """The files the plugin puts in the user's home, and the ones the layer writes back."""
 
 import json
+import platform
 import shlex
 import shutil
 import time
@@ -13,12 +14,14 @@ from .settings import render
 ARCHITECTURES = {"aarch64": "", "x86_64": "_x86_64"}
 LIBRARY = "libVkLayer_ZEROFG.so"
 ARMADA_FEATURES = Path("/usr/share/armada/plugin-features")
+OS_RELEASE = Path("/etc/os-release")
+MODELS = (Path("/proc/device-tree/model"), Path("/sys/class/dmi/id/product_name"))
 STATUS_FRESH_S = 5
 
 
 class Files:
     def __init__(self, home, plugin_dir):
-        home = Path(home)
+        self.home = home = Path(home)
         self.source = Path(plugin_dir) / "bin"
         self.data = home / ".local/share/decky-zerofg-vk"
         self.config = home / ".config/decky-zerofg-vk"
@@ -26,6 +29,7 @@ class Files:
         self.manifests = home / ".local/share/vulkan/implicit_layer.d"
         self.wrapper = self.data / "zerofg-launch"
         self.log = self.cache / "layer.log"
+        self.diagnostics = home / "zerofg-diagnostics.txt"
 
     # ---- the layer ----
 
@@ -117,3 +121,28 @@ class Files:
             return "\n".join(self.log.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:])
         except OSError:
             return ""
+
+    # ---- for a problem report ----
+
+    def write_diagnostics(self, version, settings, refresh_hz):
+        """Puts all that a problem report needs in one text file in the home. Returns its path."""
+        def read(path):
+            try:
+                return path.read_text(encoding="utf-8", errors="replace").strip("\0\n ")
+            except OSError:
+                return ""
+
+        system = dict(line.split("=", 1) for line in read(OS_RELEASE).splitlines() if "=" in line)
+        parts = [
+            f"Decky-ZeroFG-VK {version}, {time.strftime('%Y-%m-%d %H:%M:%S')}",
+            f"device: {next(filter(None, map(read, MODELS)), 'unknown')}",
+            "system: " + " ".join(system[key].strip('"') for key in ("PRETTY_NAME", "BUILD_ID", "OSTREE_VERSION") if key in system),
+            f"kernel: {platform.release()} {platform.machine()}",
+            f"installed: {self.installed()}, wrapper run by the system: {self.armada_runs_wrapper()}, refresh: {refresh_hz:.2f} Hz",
+            f"settings: {json.dumps({'default': settings.default, 'games': settings.games})}",
+        ]
+        for path in sorted(self.cache.glob("status-*.json")):
+            parts.append(f"last status, {path.stem.removeprefix('status-')}: {read(path)}")
+        parts += ["", "== layer.log", "\n".join(read(self.log).splitlines()[-2000:]) or "(empty)"]
+        write_text(self.diagnostics, "\n".join(parts).replace(str(self.home), "~") + "\n")
+        return self.diagnostics

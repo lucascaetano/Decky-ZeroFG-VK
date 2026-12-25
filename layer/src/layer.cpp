@@ -79,6 +79,11 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* info, 
 
   auto instance = std::make_shared<Instance>();
   instance->handle = *out;
+  if (app.pEngineName) {
+    instance->engine = std::string(app.pEngineName) + " " + std::to_string(VK_API_VERSION_MAJOR(app.engineVersion)) + "." +
+                       std::to_string(VK_API_VERSION_MINOR(app.engineVersion)) + "." +
+                       std::to_string(VK_API_VERSION_PATCH(app.engineVersion));
+  }
   instance->gipa = gipa;
   instance->api_version = api_version;
 #define X(name) instance->name = PFN_vk##name(gipa(*out, "vk" #name));
@@ -136,8 +141,19 @@ std::vector<VkExtensionProperties> DeviceExtensions(const Instance& instance, Vk
   return list;
 }
 
+const char* Name(Feedback feedback) {
+  switch (feedback) {
+    case Feedback::kGame: return "the game's present_wait";
+    case Feedback::kGame2: return "the game's present_wait2";
+    case Feedback::kLayer: return "present_wait";
+    case Feedback::kNone: break;
+  }
+  return "no present_wait";
+}
+
 void DescribeDevice(Device& device) {
-  VkPhysicalDeviceVulkan13Properties v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+  VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+  VkPhysicalDeviceVulkan13Properties v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES, &driver};
   VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES, &v13};
   VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &subgroup};
   device.instance->GetPhysicalDeviceProperties2(device.physical, &properties);
@@ -151,6 +167,9 @@ void DescribeDevice(Device& device) {
   caps.subgroup_supported_stages = subgroup.supportedStages;
   caps.subgroup_supported_operations = subgroup.supportedOperations;
   device.instance->GetPhysicalDeviceMemoryProperties(device.physical, &device.memory);
+  Log("device ready: %s, %s %s, subgroup %u, %s, %s", properties.properties.deviceName, driver.driverName, driver.driverInfo,
+      caps.subgroup_size, device.instance->engine.empty() ? "unnamed engine" : device.instance->engine.c_str(),
+      Name(device.feedback));
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,
@@ -227,7 +246,12 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical, const VkD
                         HasExtension(*info, VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
     const bool app_v2 = HasExtension(*info, VK_KHR_PRESENT_ID_2_EXTENSION_NAME) ||
                         HasExtension(*info, VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME);
-    device->app_present_id = app_id && app_id->presentId && app_wait && app_wait->presentWait;
+    auto* app_id2 = FindFeatures<VkPhysicalDevicePresentId2FeaturesKHR>(
+        *info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR);
+    auto* app_wait2 = FindFeatures<VkPhysicalDevicePresentWait2FeaturesKHR>(
+        *info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR);
+    if (app_id && app_id->presentId && app_wait && app_wait->presentWait) device->feedback = Feedback::kGame;
+    else if (app_id2 && app_id2->presentId2 && app_wait2 && app_wait2->presentWait2) device->feedback = Feedback::kGame2;
     VkPhysicalDevicePresentIdFeaturesKHR add_id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
     VkPhysicalDevicePresentWaitFeaturesKHR add_wait{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
     add_id.presentId = add_wait.presentWait = VK_TRUE;
@@ -243,7 +267,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical, const VkD
         add_id.pNext = const_cast<void*>(extra);
         add_wait.pNext = &add_id;
         extra = &add_wait;
-        device->layer_present_id = true;
+        device->feedback = Feedback::kLayer;
       }
     }
 
@@ -253,7 +277,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical, const VkD
     link->u.pLayerInfo = chain->pNext;
     result = create(physical, &raised, allocator, out);
     if (result != VK_SUCCESS) {
-      device->capable = device->app_present_id = device->layer_present_id = false;
+      device->capable = false;
+      device->feedback = Feedback::kNone;
       device->reason = "the driver refused the features ZeroFG needs (" + std::to_string(int(result)) + ")";
     }
   }
@@ -269,7 +294,6 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical, const VkD
 #undef X
   if (device->capable) {
     DescribeDevice(*device);
-    Log("device ready: %s, subgroup %u", properties.deviceName, device->caps.subgroup_size);
   } else {
     Log("frame generation off on %s: %s", properties.deviceName, device->reason.c_str());
   }
@@ -484,6 +508,25 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue handle, const VkPresentIn
   return device->QueuePresentKHR(handle, info);
 }
 
+// The game may wait for a present that the present thread still has to do.
+VKAPI_ATTR VkResult VKAPI_CALL WaitForPresentKHR(VkDevice handle, VkSwapchainKHR swapchain, uint64_t id, uint64_t timeout) {
+  const auto device = FindDevice(handle);
+  const auto wait = [&](uint64_t left) { return device->WaitForPresentKHR(handle, swapchain, id, left); };
+  const auto ours = device->FindSwapchain(swapchain);
+  return ours ? ours->WaitForGame(id, timeout, wait) : wait(timeout);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL WaitForPresent2KHR(VkDevice handle, VkSwapchainKHR swapchain, const VkPresentWait2InfoKHR* info) {
+  const auto device = FindDevice(handle);
+  const auto wait = [&](uint64_t left) {
+    VkPresentWait2InfoKHR with = *info;
+    with.timeout = left;
+    return device->WaitForPresent2KHR(handle, swapchain, &with);
+  };
+  const auto ours = device->FindSwapchain(swapchain);
+  return ours ? ours->WaitForGame(info->presentId, info->timeout, wait) : wait(info->timeout);
+}
+
 template <typename Call>
 VkResult WithSwapchain(Device& device, VkSwapchainKHR handle, Call&& call) {
   const auto ours = device.FindSwapchain(handle);
@@ -538,6 +581,8 @@ const Hook kDeviceHooks[] = {
     HOOK(DestroySwapchainKHR),
     HOOK(AcquireNextImageKHR),
     HOOK(AcquireNextImage2KHR),
+    HOOK(WaitForPresentKHR),
+    HOOK(WaitForPresent2KHR),
     HOOK(GetSwapchainStatusKHR),
     HOOK(ReleaseSwapchainImagesEXT),
     HOOK(ReleaseSwapchainImagesKHR),

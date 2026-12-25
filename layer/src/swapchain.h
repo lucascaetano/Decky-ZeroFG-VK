@@ -3,6 +3,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <memory>
@@ -54,6 +55,10 @@ class Swapchain {
   // overlaps a present on the same swapchain.
   template <typename Acquire>
   VkResult AcquireForGame(uint64_t timeout_ns, Acquire&& acquire);
+
+  // vkWaitForPresent*KHR of the game: `wait(timeout)` calls the driver, once the present thread did the present with that number.
+  template <typename Wait>
+  VkResult WaitForGame(uint64_t id, uint64_t timeout_ns, Wait&& wait);
 
   std::mutex& swapchain_mutex() { return swapchain_mutex_; }
 
@@ -123,6 +128,7 @@ class Swapchain {
   void FenceLoop();
   void PresentLoop();
   void ObserveLoop();
+  VkResult WaitUntilShown(uint64_t id);
   void PresentJob(const Job& job);
   void WaitPending(uint32_t pending);
   void NoteResult(VkResult result);
@@ -131,6 +137,7 @@ class Swapchain {
   const VkSwapchainKHR handle_;
   const VkExtent2D extent_;
   const VkFormat unorm_format_;
+  const Feedback feedback_;
   const bool srgb_;  // blitting into an sRGB image would encode twice: generate into a UNORM image and copy
 
   ConfigWatcher config_;
@@ -157,6 +164,7 @@ class Swapchain {
   std::condition_variable job_submitted_, job_ready_, job_done_;
   std::deque<Job> submitted_, ready_;
   uint32_t pending_ = 0;  // jobs in either, or being presented
+  uint64_t game_id_done_ = 0, game_id_failed_ = 0;  // the game's last present numbers that the display took, and refused
   bool stop_ = false;
   std::thread fence_waiter_, presenter_;
 
@@ -174,10 +182,17 @@ class Swapchain {
   std::array<int64_t, 128> delays_{};
   uint32_t delay_count_ = 0, late_run_ = 0;
   bool drain_ = false;
+  uint32_t on_time_ = 0, late_ = 0;  // what the display said of the real frames, for the log
 
   std::atomic<uint32_t> shown_count_{0};
   uint32_t real_count_ = 0, skipped_count_ = 0;
   uint64_t stats_since_ns_ = 0, latency_ns_ = 0;
+  // Adds up a few status reports into one line of the log.
+  struct Play {
+    double seconds = 0, gpu_ms = 0, gpu_most_ms = 0, latency_ms = 0;
+    uint32_t reports = 0, real = 0, shown = 0, skipped = 0;
+  } play_;
+  void LogPlay(const Settings& settings, const StatusInfo& status, double seconds, uint32_t real, uint32_t shown);
 
 #ifdef ZFGL_DUMP
   struct DumpBuffer {
@@ -216,6 +231,22 @@ VkResult Swapchain::AcquireForGame(uint64_t timeout_ns, Acquire&& acquire) {
     if (timeout_ns != UINT64_MAX && waited >= timeout_ns) return VK_TIMEOUT;
     SleepUntilNs(NowNs() + 200000);
   }
+}
+
+template <typename Wait>
+VkResult Swapchain::WaitForGame(uint64_t id, uint64_t timeout_ns, Wait&& wait) {
+  const uint64_t start = NowNs();
+  {
+    std::unique_lock<std::mutex> lock(job_mutex_);
+    const auto ready = [&] { return pending_ == 0 || game_id_done_ >= id || game_id_failed_ >= id; };
+    // Beyond an hour the sum could overflow, and a game that waits that long waits for ever.
+    if (timeout_ns > 3600000000000ull) job_done_.wait(lock, ready);
+    else if (!job_done_.wait_for(lock, std::chrono::nanoseconds(timeout_ns), ready)) return VK_TIMEOUT;
+    // The game was told that this present went well. It will never be shown, and the driver never heard of its number.
+    if (game_id_done_ < id && game_id_failed_ >= id) return VK_ERROR_OUT_OF_DATE_KHR;
+  }
+  const uint64_t waited = NowNs() - start;
+  return wait(timeout_ns == UINT64_MAX ? UINT64_MAX : (timeout_ns > waited ? timeout_ns - waited : 0));
 }
 
 }  // namespace zfgl

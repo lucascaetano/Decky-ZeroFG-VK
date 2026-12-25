@@ -1,6 +1,6 @@
 {
   "name": "decky-zerofg-vk",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "ZeroFG frame generation for Vulkan games, made for ArmadaOS handhelds.",
   "type": "module",
   "private": true,

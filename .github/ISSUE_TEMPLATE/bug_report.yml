@@ -29,6 +29,6 @@ body:
   - type: textarea
     id: log
     attributes:
-      label: Layer log
-      description: Advanced → Show the layer's log. The same text is in ~/.cache/decky-zerofg-vk/layer.log
+      label: Diagnostics
+      description: Advanced → Export diagnostics saves zerofg-diagnostics.txt in your home folder. Paste its text here.
       render: text

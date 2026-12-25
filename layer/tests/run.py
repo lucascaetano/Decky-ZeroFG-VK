@@ -35,6 +35,8 @@ CASES = [
     ("x2-resize", ["--fps", "30", "--resize", "--size", "640x360"], {"multiplier": 2}, {"ratio": 2, "least": 0.6, "settled": False}),
     ("x2-display", ["--fps", "30"], {"multiplier": 2}, {"ratio": 2, "display": True}),
     ("x2-present-id", ["--fps", "30", "--present-id"], {"multiplier": 2}, {"ratio": 2, "display": True}),
+    ("x2-present-id2", ["--fps", "30", "--present-id2"], {"multiplier": 2}, {"ratio": 2, "display": True}),
+    ("x2-lost", ["--fps", "30", "--present-id2"], {"multiplier": 2}, {"ratio": 2, "least": 0.6, "settled": False, "lost": 90}),
     ("x2-cap", ["--fps", "0"], {"multiplier": 2, "fps_cap": 30}, {"ratio": 2, "fps": 30}),
     ("x2-no-refresh", ["--fps", "30"], {"multiplier": 2, "refresh_hz": 0}, {"ratio": 2}),
     ("too-small", ["--fps", "60", "--size", "320x200"], {"multiplier": 2}, {"state": None}),
@@ -124,7 +126,9 @@ def run(case, args, game):
             layers.append("VK_LAYER_KHRONOS_validation")
             paths.append(args.validation)
             env["VK_LAYER_VALIDATE_SYNC"] = "1"
-        if expect.get("display"):
+        if expect.get("lost"):
+            env["ZEROFG_FAKE_LOST"] = str(expect["lost"])
+        if expect.get("display") or expect.get("lost"):
             layers.append("VK_LAYER_TEST_fake_display")
         env |= {"VK_LAYER_PATH": ":".join(paths), "VK_INSTANCE_LAYERS": ":".join(layers)}
         command = [str(game), "--frames", str(args.frames), "--size", "480x270", *options, *(["--x11"] if args.x11 else [])]
@@ -135,6 +139,8 @@ def run(case, args, game):
         if done.returncode == 77:
             return "skipped", output.strip().splitlines()[-1]
         problems = []
+        if expect.get("lost") and "remade=1\n" not in output:
+            problems.append("the game was not told that the swapchain was lost")
         if done.returncode != 0:
             problems.append(f"exit code {done.returncode}\n{summary(output)}")
         status_file = folder / "status.json"
@@ -162,6 +168,8 @@ def run(case, args, game):
                     if abs(pacing["gap"] - wanted) > 2 or pacing["least"] <= 0 or pacing["late"] > 6:
                         problems.append(f"the pacing is off: {note} {pacing}")
             if expect.get("display"):
+                if "vsync feedback yes" not in output:
+                    problems.append(f"the layer does not hear from the display\n{summary(output)}")
                 share = check_display(folder)
                 note += f", {share:.0%} of the vsyncs"
                 if paced and share < 0.85:

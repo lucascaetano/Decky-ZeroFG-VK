@@ -42,7 +42,7 @@ else to buy or download.
 
 ## Install
 
-1. Download `Decky-ZeroFG-VK-v0.1.2.zip` from the [latest release](https://github.com/sherkovpt/Decky-ZeroFG-VK/releases/latest).
+1. Download `Decky-ZeroFG-VK-v0.1.3.zip` from the [latest release](https://github.com/sherkovpt/Decky-ZeroFG-VK/releases/latest).
 2. In Decky's settings, turn on **Developer mode**.
 3. Go to **Developer → Install Plugin from ZIP File** and pick the file.
 
@@ -87,7 +87,7 @@ else to buy or download.
 
 ## Troubleshooting
 
-The panel tells you what is happening in the running game. **Advanced → Show the layer's log** has the details.
+The panel tells you what is happening in the running game. **Advanced → Show the layer's log** has the details, and **Export diagnostics** saves them to `zerofg-diagnostics.txt` in your home folder.
 
 | Panel or symptom | What to do |
 |---|---|
@@ -96,7 +96,7 @@ The panel tells you what is happening in the running game. **Advanced → Show t
 | "Not possible in this game" | The reason is shown below it |
 | Many skipped frames | The GPU cannot keep up: lower the limit, the multiplier or the resolution |
 | Broken picture | Turn on **Compatibility mode** |
-| The game does not start | Turn off **Generate frames** for it and [open an issue](https://github.com/sherkovpt/Decky-ZeroFG-VK/issues) with the log |
+| The game does not start | Turn off **Generate frames** for it and [open an issue](https://github.com/sherkovpt/Decky-ZeroFG-VK/issues) with the diagnostics file |
 
 To start a game without the layer, use `DISABLE_ZEROFG_VK=1 %command%` as its launch options.
 
@@ -116,7 +116,7 @@ flowchart LR
 1. The layer sits between the game and the driver, asks for extra swapchain images and presents in FIFO mode.
 2. On each `vkQueuePresentKHR` it copies the game's frame, and ZeroFG records the new frames straight into the extra images.
 3. ZeroFG's `InlinePacer` decides which refresh each frame belongs to. A separate thread presents them, so the game does not wait.
-4. With `VK_KHR_present_wait`, another thread sees when frames really reached the screen and corrects the timing.
+4. With `VK_KHR_present_wait` or `VK_KHR_present_wait2`, another thread sees when frames really reached the screen and corrects the timing.
 
 | Folder | Contents |
 |---|---|
@@ -133,7 +133,7 @@ pinned versions.
 ```sh
 bash scripts/build-layer.sh      # bin/aarch64 and bin/x86_64
 npm ci && npm run build          # dist/index.js
-python3 scripts/package.py       # out/Decky-ZeroFG-VK-v0.1.2.zip
+python3 scripts/package.py       # out/Decky-ZeroFG-VK-v0.1.3.zip
 ```
 
 <details>

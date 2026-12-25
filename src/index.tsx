@@ -61,6 +61,7 @@ const setSetting = callable<[appid: AppId, key: string, value: number | boolean]
 const setProfile = callable<[appid: string, name: string, own: boolean], State>("set_profile");
 const reinstall = callable<[appid: AppId], State>("reinstall");
 const getLog = callable<[], string>("get_log");
+const exportDiagnostics = callable<[], string>("export_diagnostics");
 
 const CAPS = [0, 20, 24, 30, 36, 40, 45, 48, 60];
 const REFRESHES = [60, 90, 120, 144];
@@ -109,6 +110,14 @@ function capDescription(settings: GameSettings, refresh: number): string | undef
   }
   if (!refresh) return undefined;
   return t("capAdvice", { base: Math.floor(Math.round(refresh) / settings.multiplier), hz: Math.round(refresh) });
+}
+
+async function saveDiagnostics() {
+  try {
+    toaster.toast({ title: "ZeroFG", body: t("exported", { file: await exportDiagnostics() }) });
+  } catch (error) {
+    toaster.toast({ title: "ZeroFG", body: String(error) });
+  }
 }
 
 async function copyText(text: string) {
@@ -327,6 +336,11 @@ function Content() {
             onClick={() => void getLog().then((text) => showModal(<LogModal text={text} />))}
           >
             {t("log")}
+          </ButtonItem>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem layout="below" description={t("exportHint")} onClick={() => void saveDiagnostics()}>
+            {t("export")}
           </ButtonItem>
         </PanelSectionRow>
         <PanelSectionRow>

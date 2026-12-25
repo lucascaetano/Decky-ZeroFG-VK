@@ -2,7 +2,7 @@
 // A small Vulkan 1.1 "game" to run the layer under: a textured scene with a moving box, drawn by the CPU and copied into the
 // swapchain. Run it through layer/tests/run.py, which sets the layer, the validation layers and the checks.
 //
-//   test_game [--frames N] [--fps N] [--size WxH] [--srgb] [--10bit] [--x11] [--resize] [--worker] [--present-id] [--mailbox] [--late N]
+//   test_game [--frames N] [--fps N] [--size WxH] [--srgb] [--10bit] [--x11] [--resize] [--worker] [--present-id] [--present-id2] [--mailbox] [--late N]
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +10,7 @@
 #include <time.h>
 
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <mutex>
 #include <string>
@@ -33,13 +34,15 @@ typedef unsigned long VisualID;
   X(QueueSubmit) X(CreateFence) X(DestroyFence) X(WaitForFences) X(ResetFences) X(CreateSemaphore) X(DestroySemaphore)     \
   X(CreateCommandPool) X(DestroyCommandPool) X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer)           \
   X(CmdPipelineBarrier) X(CmdCopyBufferToImage) X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements)            \
-  X(AllocateMemory) X(FreeMemory) X(BindBufferMemory) X(MapMemory) X(WaitForPresentKHR)
+  X(AllocateMemory) X(FreeMemory) X(BindBufferMemory) X(MapMemory) X(WaitForPresentKHR)            \
+  X(WaitForPresent2KHR)
 
 #define X(name) static PFN_vk##name vk##name;
 FUNCTIONS(X)
 #undef X
 
 static std::atomic<int> g_errors{0};
+static bool g_waits2 = false;
 
 #define CHECK(call)                                                       \
   do {                                                                    \
@@ -55,6 +58,9 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL OnMessage(VkDebugUtilsMessageSeverityFlagB
   // Validation layers 1.4.341 lose the chain acquire -> submit -> present when two other submissions come before the present.
   // It is legal, and this game alone shows the same error with "--late 2" and no layer; the layer's present thread does it.
   if (strstr(data->pMessage, "WRITE_AFTER_PRESENT hazard") && !getenv("ALL_ERRORS")) return VK_FALSE;
+  // vkWaitForPresent2KHR formally wants the swapchain for itself. Waiting on one thread while another presents is what it is for
+  // (DXVK does it, and drivers allow it): only a game that uses it gets this error.
+  if (g_waits2 && strstr(data->pMessage, "THREADING ERROR : object of type VkSwapchainKHR") && !getenv("ALL_ERRORS")) return VK_FALSE;
   fprintf(stderr, "VALIDATION: %s\n", data->pMessage);
   ++g_errors;
   return VK_FALSE;
@@ -88,6 +94,7 @@ static void Draw(uint8_t* out, int width, int height, uint32_t frame, bool ten_b
 int main(int argc, char** argv) {
   int frames = 120, fps = 30, width = 640, height = 360;
   bool srgb = false, ten_bit = false, x11 = false, resize = false, worker = false, use_present_id = false, mailbox = false;
+  bool use_present_id2 = false;
   size_t late = 0;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -100,6 +107,7 @@ int main(int argc, char** argv) {
     else if (arg == "--resize") resize = true;
     else if (arg == "--worker") worker = true;
     else if (arg == "--present-id") use_present_id = true;
+    else if (arg == "--present-id2") use_present_id2 = g_waits2 = true;
     else if (arg == "--mailbox") mailbox = true;
     else if (arg == "--late") late = size_t(atoi(argv[++i]));  // submissions between a frame's own and its present
     else return fprintf(stderr, "unknown option %s\n", argv[i]), 2;
@@ -115,6 +123,7 @@ int main(int argc, char** argv) {
   app.apiVersion = VK_API_VERSION_1_1;
   std::vector<const char*> extensions = {VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_DEBUG_UTILS_EXTENSION_NAME,
                                          x11 ? VK_KHR_XLIB_SURFACE_EXTENSION_NAME : VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME};
+  if (use_present_id2) extensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
   VkInstanceCreateInfo instance_info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
   instance_info.pApplicationInfo = &app;
   instance_info.enabledExtensionCount = uint32_t(extensions.size());
@@ -177,6 +186,15 @@ int main(int argc, char** argv) {
     device_extensions.push_back(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
     device_info.pNext = &id_feature;
   }
+  VkPhysicalDevicePresentWait2FeaturesKHR wait2_feature{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR, nullptr,
+                                                        VK_TRUE};
+  VkPhysicalDevicePresentId2FeaturesKHR id2_feature{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR, &wait2_feature,
+                                                    VK_TRUE};
+  if (use_present_id2) {
+    device_extensions.push_back(VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
+    device_extensions.push_back(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME);
+    device_info.pNext = &id2_feature;
+  }
   device_info.queueCreateInfoCount = 1;
   device_info.pQueueCreateInfos = &queue_info;
   device_info.enabledExtensionCount = uint32_t(device_extensions.size());
@@ -211,6 +229,7 @@ int main(int argc, char** argv) {
     vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, &caps);
     VkSwapchainCreateInfoKHR info{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     info.surface = surface;
+    if (use_present_id2) info.flags = VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
     info.minImageCount = caps.minImageCount > 3 ? caps.minImageCount : 3;
     info.minImageCount += uint32_t(late);
     info.imageFormat = format.format;
@@ -298,6 +317,30 @@ int main(int argc, char** argv) {
     });
   }
 
+  // Waits for every present to be shown, while the main thread goes on.
+  std::atomic<uint64_t> presented{0}, waited{0};
+  int remade = 0;
+  std::thread waiter_thread;
+  if (use_present_id || use_present_id2) {
+    waiter_thread = std::thread([&] {
+      for (uint64_t next = 1; !stop || next <= presented; ) {
+        if (next > presented) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          continue;
+        }
+        constexpr uint64_t kTimeout = 1000000000;
+        const VkPresentWait2InfoKHR info{VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, nullptr, next, kTimeout};
+        const VkResult result = use_present_id2 ? vkWaitForPresent2KHR(device, swapchain, &info)
+                                                : vkWaitForPresentKHR(device, swapchain, next, kTimeout);
+        if (result != VK_SUCCESS && result != VK_ERROR_OUT_OF_DATE_KHR) {
+          fprintf(stderr, "FAILED the wait for present %llu = %d\n", static_cast<unsigned long long>(next), result);
+          ++g_errors;
+        }
+        waited = next++;
+      }
+    });
+  }
+
   const uint64_t start = Now();
   uint64_t blocked = 0;
   std::deque<uint32_t> waiting;
@@ -351,9 +394,12 @@ int main(int argc, char** argv) {
     submit.pCommandBuffers = &cmd;
     submit.signalSemaphoreCount = 1;
     submit.pSignalSemaphores = &rendered[image];
-    const uint64_t id = uint64_t(frame) + 1;
+    const uint64_t id = presented + 1;
     const VkPresentIdKHR present_id{VK_STRUCTURE_TYPE_PRESENT_ID_KHR, nullptr, 1, &id};
-    VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, use_present_id ? &present_id : nullptr};
+    const VkPresentId2KHR present_id2{VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR, nullptr, 1, &id};
+    VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    if (use_present_id) present.pNext = &present_id;
+    if (use_present_id2) present.pNext = &present_id2;
     present.waitSemaphoreCount = 1;
     present.pWaitSemaphores = &rendered[image];
     present.swapchainCount = 1;
@@ -367,7 +413,16 @@ int main(int argc, char** argv) {
         image = waiting.front();
         waiting.pop_front();
         present.pWaitSemaphores = &rendered[image];
-        CHECK(vkQueuePresentKHR(queue, &present));
+        const VkResult shown = vkQueuePresentKHR(queue, &present);
+        if (shown != VK_ERROR_OUT_OF_DATE_KHR) {
+          CHECK(shown);
+          presented = id;
+        } else {
+          // The numbers go on from the last one waited for; the old swapchain goes once nobody waits on it.
+          while (waiter_thread.joinable() && waited < presented) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          create_swapchain();
+          ++remade;
+        }
       }
     }
     blocked += Now() - before;
@@ -376,6 +431,7 @@ int main(int argc, char** argv) {
   const double seconds = double(Now() - start) * 1e-9;
   stop = true;
   if (worker_thread.joinable()) worker_thread.join();
+  if (waiter_thread.joinable()) waiter_thread.join();
   vkDeviceWaitIdle(device);
   vkDestroySwapchainKHR(device, swapchain, nullptr);
   for (VkSemaphore s : rendered) vkDestroySemaphore(device, s, nullptr);
@@ -391,6 +447,7 @@ int main(int argc, char** argv) {
   vkDestroySurfaceKHR(instance, surface, nullptr);
   vkDestroyDebugUtilsMessengerEXT(instance, messenger, nullptr);
   vkDestroyInstance(instance, nullptr);
+  if (remade) printf("remade=%d\n", remade);
   printf("frames=%d fps=%.1f frame_ms=%.2f validation_errors=%d\n", frames, frames / seconds, double(blocked) * 1e-6 / frames,
          g_errors.load());
   return g_errors ? 1 : 0;

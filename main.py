@@ -80,3 +80,7 @@ class Plugin:
 
     async def get_log(self):
         return self.files.read_log()
+
+    async def export_diagnostics(self):
+        path = self.files.write_diagnostics(decky.DECKY_PLUGIN_VERSION, self.settings, self.refresh_hz)
+        return path.name

@@ -97,6 +97,17 @@ class FilesTest(Case):
         left = [path for path in self.home.rglob("*") if path.is_file()]
         self.assertEqual(left, [other])
 
+    def test_diagnostics_are_complete_and_do_not_name_the_home(self):
+        self.files.install()
+        self.settings.set("570", "multiplier", 3)
+        self.files.cache.mkdir(parents=True)
+        self.files.log.write_text(f"a line about {self.home}/file\n")
+        (self.files.cache / "status-570.json").write_text('{"state":"active"}\n')
+        text = self.files.write_diagnostics("1.2.3", self.settings, 60.0).read_text()
+        for part in ("Decky-ZeroFG-VK 1.2.3", '"multiplier": 3', 'last status, 570: {"state":"active"}', "a line about ~/file"):
+            self.assertIn(part, text)
+        self.assertNotIn(str(self.home), text)
+
     def test_every_known_game_gets_the_settings_it_should(self):
         self.settings.set_profile("570", "", True)
         games = self.files.config / "games"
@@ -232,6 +243,7 @@ class PluginTest(Case):
             self.assertNotIn("name", state["settings"])
             self.assertFalse((await plugin.get_state(None))["settings"]["enabled"])
             json.dumps(state)
+            self.assertTrue((self.home / await plugin.export_diagnostics()).is_file())
             await plugin._unload()
             await plugin._uninstall()
 
