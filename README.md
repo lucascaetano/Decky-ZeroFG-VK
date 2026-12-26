@@ -118,6 +118,8 @@ The consumption only appears away from the charger. A game that gets no generate
 - 32-bit games are not supported where the system runs them with 32-bit Vulkan, as Proton can do on SteamOS. The panel says so.
 - HDR is not supported, and is turned off by default in games that use frame generation. That includes the Steam Deck OLED.
 - Flatpak apps, which include many emulators, do not see the layer.
+- Together with the plugin Decky Launch Options in a version before 1.19.0, a connected game may not start. Update that plugin, see
+  [Troubleshooting](#troubleshooting).
 - The whole picture is interpolated, HUD included, so moving text can shimmer.
 
 > [!WARNING]
@@ -136,6 +138,7 @@ The panel tells you what is happening in the running game. **Advanced → Show t
 | "Not possible in this game" | The reason is shown below it |
 | Many skipped frames | The GPU cannot keep up: use **Automatic**, or lower the limit, the multiplier or the resolution |
 | The wrong refresh rate | Set it in **Advanced → Screen refresh** |
+| A connected game does not start, and Decky Launch Options is installed | Update that plugin to 1.19.0 or later. In its page for the game, remove the line with `.dlo/run` from **Original launch options** |
 | `~/.dlo/run` in the launch options | It belongs to the plugin Decky Launch Options. If you removed that plugin, connect and disconnect the game in **Choose games** to clear it |
 | Broken picture | Turn on **Compatibility mode** |
 | The game does not start | Turn off **Generate frames** for it and [open an issue](https://github.com/sherkovpt/Decky-ZeroFG-VK/issues) with the diagnostics file |
