@@ -124,7 +124,7 @@ class Files:
 
     # ---- for a problem report ----
 
-    def write_diagnostics(self, version, settings, refresh_hz):
+    def write_diagnostics(self, version, settings, refresh_hz, gamescope=""):
         """Puts all that a problem report needs in one text file in the home. Returns its path."""
         def read(path):
             try:
@@ -139,6 +139,7 @@ class Files:
             "system: " + " ".join(system[key].strip('"') for key in ("PRETTY_NAME", "BUILD_ID", "OSTREE_VERSION") if key in system),
             f"kernel: {platform.release()} {platform.machine()}",
             f"installed: {self.installed()}, wrapper run by the system: {self.armada_runs_wrapper()}, refresh: {refresh_hz:.2f} Hz",
+            f"gamescope: {gamescope}",
             f"settings: {json.dumps({'default': settings.default, 'games': settings.games})}",
         ]
         for path in sorted(self.cache.glob("status-*.json")):

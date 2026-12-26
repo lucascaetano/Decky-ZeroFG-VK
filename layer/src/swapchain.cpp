@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <utility>
 #include <cmath>
+#include <cstring>
 #include <initializer_list>
 
 namespace zfgl {
@@ -21,6 +22,10 @@ constexpr uint32_t kReportsPerLogLine = 10;
 // shader compiled in the middle of the game would hold everything after it.
 constexpr uint64_t kSlowestNs = 70000000ull;
 constexpr uint32_t kLateRun = 16;
+constexpr uint64_t kProbeAgainNs = 20000000000ull;  // after a measuring that gave nothing, twice at most
+constexpr uint64_t kProbeLateNs = 60000000000ull;   // the least between two because most frames are late; 4 times as long after each
+constexpr double kKeepsUp = 0.8;  // a display that takes this part of the refresh in frames does run at about that refresh
+constexpr uint32_t kRecent = 128;
 
 VkImageMemoryBarrier Barrier(VkImage image, VkAccessFlags src, VkAccessFlags dst, VkImageLayout from, VkImageLayout to) {
   VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -271,12 +276,12 @@ void Swapchain::Retire() {
   retired_ = true;
 }
 
-void Swapchain::ApplyFpsCap(uint32_t cap) {
-  if (!cap) {
+void Swapchain::ApplyFpsCap(double cap) {
+  if (cap <= 0) {
     next_real_ns_ = 0;
     return;
   }
-  const uint64_t period = 1000000000ull / cap;
+  const uint64_t period = uint64_t(1e9 / cap);
   const uint64_t now = NowNs();
   if (next_real_ns_ > now && next_real_ns_ <= now + period) {
     SleepUntilNs(next_real_ns_);
@@ -289,15 +294,121 @@ void Swapchain::ApplyFpsCap(uint32_t cap) {
 }
 
 VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
-  const Settings& settings = config_.Poll(NowNs());
-  const bool generate =
-      !retired_ && settings.Active() && last_result_.load() >= 0 && EnsureEngine(queue, settings);
+  const uint64_t arrived = NowNs();
+  Settings settings = config_.Poll(arrived);
+  const bool wanted = !retired_ && !yielded_ && settings.Active() && last_result_.load() >= 0;
+  const bool automatic = wanted && settings.automatic;
+  probing_ = false;
+  if (wanted) {
+    settings.refresh_hz = Refresh(settings, arrived);
+    if (automatic) {
+      // While the refresh is measured no frame is generated, and nothing is known about the modes.
+      settings.multiplier = probing_ ? 2 : tuner_.mode().multiplier;
+      settings.fps_cap = probing_ ? 0 : tuner_.mode().cap;
+    }
+  }
+  const bool generate = wanted && settings.Active() && EnsureEngine(queue, settings);
+  const bool native = automatic && !settings.Active();
   if (generate) ApplyFpsCap(settings.fps_cap);
   const uint64_t now = NowNs();
   ++real_count_;
   const VkResult result = generate ? Generate(queue, info, settings, now) : Passthrough(queue, info);
-  if (now - stats_since_ns_ >= kStatusNs) ReportStatus(settings, now, generate);
+  if (automatic && !probing_ && (generate || native) &&
+      tuner_.Observe(now, double(settings.refresh_hz), std::exchange(pair_skipped_, 0))) {
+    const AutoTuner::Mode& mode = tuner_.mode();
+    if (mode.multiplier == 1) Log("auto: no generated frames, the game did %.1f fps", tuner_.fps());
+    else Log("auto: %.4g fps x%u for %.4g Hz, the game did %.1f", mode.cap, mode.multiplier, double(settings.refresh_hz), tuner_.fps());
+    play_ = {};
+  }
+  if (now - stats_since_ns_ >= kStatusNs) {
+    // Right before this one writes its own status: what the file says is then from the other, which writes as often.
+    const bool yield = BiggerWindowElsewhere(extent_.width, extent_.height);
+    if (yield != yielded_) Log("%s", yield ? "left to the bigger window of the same game" : "no bigger window any more");
+    yielded_ = yield;
+    ReportStatus(settings, now, generate ? "active" : failed_ ? "unsupported" : native ? "native" : "passthrough");
+  }
   return result;
+}
+
+float Swapchain::Refresh(const Settings& settings, uint64_t now) {
+  // Only the display can tell, and the engine starts the thread that listens to it.
+  if (!observer_.joinable()) return settings.refresh_hz;
+  std::lock_guard<std::mutex> lock(pace_mutex_);
+  trimming_ = !settings.refresh_forced;
+  if (settings.refresh_forced) return settings.refresh_hz;
+  if (settings.refresh_hz != probed_for_) {
+    probed_for_ = settings.refresh_hz;
+    measured_hz_ = 0;
+    probe_failures_ = 0;
+    next_probe_ns_ = now;
+    late_wait_ns_ = kProbeLateNs;
+    trim_.Forget();
+  }
+  if (next_probe_ns_ && now >= next_probe_ns_ && !probe_.active()) {
+    next_probe_ns_ = 0;
+    probed_ns_ = now;
+    probe_.Start(now);
+  }
+  if (probe_.Expired(now)) {
+    probe_.Stop();
+    if (++probe_failures_ < 2) next_probe_ns_ = now + kProbeAgainNs;
+    Log("refresh: not measured, the display showed too few frames");
+  }
+  probing_ = probe_.active();
+  return measured_hz_ > 0 ? measured_hz_ : settings.refresh_hz;
+}
+
+void Swapchain::ObserveProbe(uint64_t actual_ns) {
+  std::vector<uint64_t> times;
+  {
+    std::lock_guard<std::mutex> lock(pace_mutex_);
+    if (!probe_.Observe(actual_ns)) return;
+    times = probe_.times();
+  }
+  const double hz = RefreshProbe::Solve(times);  // a few ms: not with the lock
+  std::lock_guard<std::mutex> lock(pace_mutex_);
+  if (!probe_.active()) return;
+  probe_.Stop();
+  recent_ = recent_late_ = 0;
+  trim_.Reset();
+  delay_count_ = late_run_ = 0;  // the delays were counted in the old refreshes
+  if (hz > 0) {
+    if (std::abs(hz - double(measured_hz_)) >= 0.01 * hz) {
+      // The system's own number is closer, when it is about the same. The decimals come later.
+      const bool agrees = std::abs(hz - double(probed_for_)) < 0.01 * hz;
+      if (measured_hz_ > 0) late_wait_ns_ = kProbeLateNs;
+      measured_hz_ = agrees ? probed_for_ : float(hz);
+      trim_.Forget();
+    }
+    probe_failures_ = 0;
+    Log("refresh: the display runs at %.2f Hz, the system says %.2f", hz, double(probed_for_));
+  } else {
+    if (++probe_failures_ < 2) next_probe_ns_ = actual_ns + kProbeAgainNs;
+    Log("refresh: not measured, the display's times fit no rate");
+  }
+}
+
+void Swapchain::ObserveTrim(uint64_t actual_ns) {
+  std::vector<uint64_t> times;
+  uint64_t period;
+  {
+    std::lock_guard<std::mutex> lock(pace_mutex_);
+    period = pacer_.period_ns();
+    if (!trimming_ || !period || probe_.active()) {
+      trim_.Reset();
+      return;
+    }
+    if (!trim_.Observe(actual_ns)) return;
+    times = trim_.Take();
+  }
+  const double hz = 1e9 / double(period);
+  const double found = RefreshTrim::Solve(times, hz);  // about a millisecond: not with the lock
+  std::lock_guard<std::mutex> lock(pace_mutex_);
+  if (!trimming_ || probe_.active() || pacer_.period_ns() != period) return;
+  if (const double exact = trim_.Accept(found, hz)) {
+    measured_hz_ = float(exact);
+    Log("refresh: %.3f Hz, after %.3f", exact, hz);
+  }
 }
 
 VkResult Swapchain::Passthrough(Queue& queue, const VkPresentInfoKHR& info) {
@@ -363,11 +474,12 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
   if (have_previous_ && now - last_real_ns_ > kBreakNs) ForgetPair();
   last_real_ns_ = now;
 
-  const uint64_t period = settings.refresh_hz > 0 ? uint64_t(1e9 / double(settings.refresh_hz)) : 0;
+  const uint64_t period = settings.refresh_hz > 0 && !probing_ ? uint64_t(1e9 / double(settings.refresh_hz)) : 0;
   auto plan = PlanPair(settings, now, period);
   latency_ns_ = plan.latency_ns;
-  if (have_previous_) {
+  if (have_previous_ && !probing_) {
     skipped_count_ += plan.skipped;
+    pair_skipped_ += plan.skipped;
   } else {
     plan.outputs[0] = plan.outputs[plan.count - 1];
     plan.count = 1;
@@ -388,6 +500,10 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
   job.fence = slot.fence;
   job.issue_ns = now;
   job.period_ns = period;
+  if (probing_) {
+    std::lock_guard<std::mutex> lock(pace_mutex_);
+    job.probe_delay_ns = 1 + probe_.NextDelayNs();
+  }
   std::array<float, kMaxGenerated> phases{};
   for (uint32_t i = 0; i + 1 < plan.count; ++i) {
     uint32_t image = 0;
@@ -560,6 +676,10 @@ void Swapchain::Record(Slot& slot, VkImage game_image, Job& job, const std::arra
 
 void Swapchain::LogPlay(const Settings& settings, const StatusInfo& status, double seconds, uint32_t real, uint32_t shown) {
   Play& p = play_;
+  // The limit's decimals follow the refresh: that is still the same mode.
+  if (p.multiplier != settings.multiplier || std::abs(p.cap - settings.fps_cap) > 0.01 * settings.fps_cap) {
+    p = {settings.multiplier, settings.fps_cap};
+  }
   p.seconds += seconds;
   p.gpu_ms += double(status.gpu_ms);
   p.gpu_most_ms = std::max(p.gpu_most_ms, double(status.gpu_ms));
@@ -574,25 +694,26 @@ void Swapchain::LogPlay(const Settings& settings, const StatusInfo& status, doub
     on_time = std::exchange(on_time_, 0);
     late = std::exchange(late_, 0);
   }
-  Log("play: x%u, limit %u: %.1f -> %.1f fps, GPU %.1f ms (most %.1f), delay %.1f ms, %u skipped, display: %u on time, %u late",
+  Log("play: x%u, limit %.4g: %.1f -> %.1f fps, GPU %.1f ms (most %.1f), delay %.1f ms, %u skipped, display: %u on time, %u late",
       settings.multiplier, settings.fps_cap, p.real / p.seconds, p.shown / p.seconds, p.gpu_ms / p.reports, p.gpu_most_ms,
       p.latency_ms / p.reports, p.skipped, on_time, late);
   p = {};
 }
 
-void Swapchain::ReportStatus(const Settings& settings, uint64_t now, bool active) {
+void Swapchain::ReportStatus(const Settings& settings, uint64_t now, const char* state) {
+  const bool active = !strcmp(state, "active");
   const uint32_t shown = shown_count_.exchange(0);
   const uint32_t real = real_count_, skipped = skipped_count_;
   real_count_ = skipped_count_ = 0;
   const uint64_t since = stats_since_ns_;
   stats_since_ns_ = now;
-  if (!since || now - since > 10 * kStatusNs) {
+  if (!since || now - since > 10 * kStatusNs || yielded_) {
     play_ = {};
     return;
   }
   const float seconds = float(double(now - since) * 1e-9);
   StatusInfo status;
-  status.state = active ? "active" : failed_ ? "unsupported" : "passthrough";
+  status.state = state;
   status.reason = reason_;
   status.width = extent_.width;
   status.height = extent_.height;
@@ -600,10 +721,13 @@ void Swapchain::ReportStatus(const Settings& settings, uint64_t now, bool active
   status.real_fps = float(real) / seconds;
   status.shown_fps = float(shown) / seconds;
   status.refresh_hz = settings.refresh_hz;
+  status.fps_cap = float(settings.fps_cap);
+  status.automatic = settings.automatic;
   status.backend = backend_;
   status.skipped = skipped;
   if (active) {
     std::lock_guard<std::mutex> lock(pace_mutex_);
+    status.measured = !settings.refresh_forced && measured_hz_ > 0;
     status.latency_ms = float(double(latency_ns_) * 1e-6);
     status.gpu_ms = float(double(readiness_.CompletionNs()) * 1e-6);
   }
@@ -718,6 +842,7 @@ void Swapchain::PresentJob(const Job& job) {
       // Just after the vsync before the planned one: the compositor picks it up for the planned one.
       SleepUntilNs(output.show_ns - job.period_ns + job.period_ns / 8);
     }
+    if (job.probe_delay_ns) SleepUntilNs(job.done_ns + job.probe_delay_ns);
     const void* chain = nullptr;
     uint64_t id = output.real && job.has_id ? job.id : 0;
     if (feedback_ == Feedback::kLayer) id = ++layer_present_id_;
@@ -756,8 +881,9 @@ void Swapchain::PresentJob(const Job& job) {
 #endif
     if (result < 0) continue;
     ++shown_count_;
+    ++presented_;
     if (feedback_ == Feedback::kGame2) id = output.real && job.has_id2 ? job.id2 : 0;
-    if (feedback_ != Feedback::kNone && output.real && id && output.show_ns) {
+    if (feedback_ != Feedback::kNone && output.real && id && (output.show_ns || job.probe_delay_ns)) {
       {
         std::lock_guard<std::mutex> lock(shown_mutex_);
         if (shown_.size() < 8) shown_.push_back({id, output.show_ns});
@@ -788,6 +914,11 @@ void Swapchain::ObserveLoop() {
     }
     if (WaitUntilShown(shown.id) != VK_SUCCESS) continue;
     const uint64_t actual = NowNs();
+    if (!shown.planned_ns) {
+      ObserveProbe(actual);
+      continue;
+    }
+    ObserveTrim(actual);
     std::lock_guard<std::mutex> lock(pace_mutex_);
     const uint64_t period = pacer_.period_ns();
     if (!period || !vsync_ns_) continue;
@@ -808,6 +939,20 @@ void Swapchain::ObserveLoop() {
     const int64_t least = *std::min_element(delays_.begin(), delays_.begin() + ptrdiff_t(samples));
     const bool late = delay - least > int64_t(period) * 3 / 4;
     ++(late ? late_ : on_time_);
+    if (!recent_) {
+      recent_since_ns_ = actual;
+      recent_presented_ = presented_.load();
+    }
+    recent_late_ += late;
+    if (++recent_ >= kRecent) {
+      // Mostly late: perhaps the display runs slower than it did. Measuring costs a second without generated frames.
+      const double took = double(presented_.load() - recent_presented_) * double(period) / double(actual - recent_since_ns_);
+      if (recent_late_ > kRecent / 2 && took < kKeepsUp && actual > probed_ns_ + late_wait_ns_ && !probe_.active()) {
+        next_probe_ns_ = actual;
+        late_wait_ns_ *= 4;
+      }
+      recent_ = recent_late_ = 0;
+    }
     late_run_ = late ? late_run_ + 1 : 0;
     if (late_run_ >= kLateRun) {
       late_run_ = 0;

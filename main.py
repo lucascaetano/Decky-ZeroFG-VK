@@ -3,7 +3,7 @@ import asyncio
 from pathlib import Path
 
 import decky
-from zerofg_vk import Files, Settings, detect_refresh
+from zerofg_vk import Files, Settings, describe_atoms, detect_refresh
 
 PLAYING_S, IDLE_S = 2, 15
 
@@ -82,5 +82,6 @@ class Plugin:
         return self.files.read_log()
 
     async def export_diagnostics(self):
-        path = self.files.write_diagnostics(decky.DECKY_PLUGIN_VERSION, self.settings, self.refresh_hz)
+        gamescope = await asyncio.to_thread(describe_atoms)
+        path = self.files.write_diagnostics(decky.DECKY_PLUGIN_VERSION, self.settings, self.refresh_hz, gamescope)
         return path.name

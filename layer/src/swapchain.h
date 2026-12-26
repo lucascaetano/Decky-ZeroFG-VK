@@ -12,8 +12,10 @@
 #include <thread>
 #include <vector>
 
+#include "auto_tuner.h"
 #include "config.h"
 #include "device.h"
+#include "refresh_probe.h"
 #include "zerofg/inline_pacer.h"
 #include "zerofg/zerofg.h"
 
@@ -93,6 +95,7 @@ class Swapchain {
     VkFence fence = VK_NULL_HANDLE;
     uint64_t issue_ns = 0, done_ns = 0;  // the present that made it, the end of its submission
     uint64_t period_ns = 0;
+    uint64_t probe_delay_ns = 0;  // measuring the refresh: the wait before the frame is presented
     uint32_t count = 0;
     std::array<Output, kMaxGenerated + 1> outputs{};
     // What the game chained to its present, kept for the real frame.
@@ -103,7 +106,7 @@ class Swapchain {
   };
   struct Shown {
     uint64_t id = 0;
-    uint64_t planned_ns = 0;
+    uint64_t planned_ns = 0;  // 0 = shown to measure the refresh
   };
 
   bool EnsureEngine(Queue& queue, const Settings& settings);
@@ -119,9 +122,13 @@ class Swapchain {
   zerofg::InlinePacer::Plan PlanPair(const Settings& settings, uint64_t now, uint64_t period);
   void Record(Slot& slot, VkImage game_image, Job& job, const std::array<float, kMaxGenerated>& phases);
   VkResult TryAcquire(VkSemaphore semaphore, uint32_t* index);
-  void ApplyFpsCap(uint32_t cap);
+  void ApplyFpsCap(double cap);
+  // The refresh to pace for: the user's, the measured one, or what the system says. Starts the measuring when it is due.
+  float Refresh(const Settings& settings, uint64_t now);
+  void ObserveProbe(uint64_t actual_ns);
+  void ObserveTrim(uint64_t actual_ns);
   void ForgetPair();
-  void ReportStatus(const Settings& settings, uint64_t now, bool active);
+  void ReportStatus(const Settings& settings, uint64_t now, const char* state);
 
   void StartThreads();
   void StopThreads();
@@ -183,12 +190,26 @@ class Swapchain {
   uint32_t delay_count_ = 0, late_run_ = 0;
   bool drain_ = false;
   uint32_t on_time_ = 0, late_ = 0;  // what the display said of the real frames, for the log
+  RefreshProbe probe_;
+  RefreshTrim trim_;
+  bool trimming_ = false;  // off while the user forces a refresh
+  float probed_for_ = -1.0f, measured_hz_ = 0.0f;  // the system's word when the measuring started, and the result
+  uint64_t next_probe_ns_ = 0, probed_ns_ = 0, late_wait_ns_ = 0;
+  uint32_t probe_failures_ = 0, recent_ = 0, recent_late_ = 0, recent_presented_ = 0;
+  uint64_t recent_since_ns_ = 0;
 
-  std::atomic<uint32_t> shown_count_{0};
+  // Game thread only.
+  AutoTuner tuner_;
+  bool yielded_ = false, probing_ = false;
+
+  std::atomic<uint32_t> shown_count_{0}, presented_{0};  // since the last status, and in all
   uint32_t real_count_ = 0, skipped_count_ = 0;
   uint64_t stats_since_ns_ = 0, latency_ns_ = 0;
+  uint32_t pair_skipped_ = 0;  // of the last pair, for the automatic mode
   // Adds up a few status reports into one line of the log.
   struct Play {
+    uint32_t multiplier = 0;
+    double cap = 0;
     double seconds = 0, gpu_ms = 0, gpu_most_ms = 0, latency_ms = 0;
     uint32_t reports = 0, real = 0, shown = 0, skipped = 0;
   } play_;

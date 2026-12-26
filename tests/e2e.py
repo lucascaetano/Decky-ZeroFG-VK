@@ -53,6 +53,7 @@ def main():
         files.write_settings(settings)
         expect("off", lambda s: s["state"] == "passthrough" and s["shown_fps"] < 1.1 * s["real_fps"])
         settings.set(APPID, "enabled", True)
+        settings.set(APPID, "auto", False)
         settings.set(APPID, "fps_cap", 20)
         files.write_settings(settings)
         expect("capped", lambda s: s["state"] == "active" and 18 < s["real_fps"] < 22 and s["shown_fps"] > 30)

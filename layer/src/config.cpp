@@ -101,7 +101,8 @@ void ConfigWatcher::Parse(const std::string& path, Settings& out) {
     const char* value = equals + 1;
     if (key == "enabled") out.enabled = atoi(value) != 0;
     else if (key == "multiplier") out.multiplier = uint32_t(std::clamp(atoi(value), 1, 4));
-    else if (key == "fps_cap") out.fps_cap = uint32_t(std::clamp(atoi(value), 0, 240));
+    else if (key == "fps_cap") out.fps_cap = std::clamp(atoi(value), 0, 240);
+    else if (key == "auto") out.automatic = atoi(value) != 0;
     else if (key == "compat") out.compat = atoi(value) != 0;
     else if (key == "refresh_hz") {
       const float hz = strtof(value, nullptr);
@@ -116,11 +117,13 @@ void ConfigWatcher::Reload() {
   // The game's file last: a refresh the user forces there wins over the detected one.
   Parse(runtime_.path, next);
   const float detected = next.refresh_hz;
+  next.refresh_hz = 0.0f;
   Parse(game_.path, next);
-  if (next.refresh_hz == 0.0f) next.refresh_hz = detected;
+  next.refresh_forced = next.refresh_hz != 0.0f;
+  if (!next.refresh_forced) next.refresh_hz = detected;
   settings_ = next;
-  Log("settings: enabled=%d multiplier=%u fps_cap=%u refresh=%.2f compat=%d", int(next.enabled), next.multiplier,
-      next.fps_cap, double(next.refresh_hz), int(next.compat));
+  Log("settings: enabled=%d auto=%d multiplier=%u fps_cap=%.0f refresh=%.2f%s compat=%d", int(next.enabled), int(next.automatic),
+      next.multiplier, next.fps_cap, double(next.refresh_hz), next.refresh_forced ? " (forced)" : "", int(next.compat));
 }
 
 const Settings& ConfigWatcher::Poll(uint64_t now_ns) {
@@ -132,8 +135,37 @@ const Settings& ConfigWatcher::Poll(uint64_t now_ns) {
   return settings_;
 }
 
-void WriteStatus(const StatusInfo& info) {
+static const std::string& StatusPath() {
   static const std::string path = EnvPath("ZEROFG_STATUS");
+  return path;
+}
+
+bool BiggerWindowElsewhere(uint32_t width, uint32_t height) {
+  constexpr double kFreshSeconds = 3;
+  if (StatusPath().empty()) return false;
+  FILE* file = fopen(StatusPath().c_str(), "re");
+  if (!file) return false;
+  struct stat st{};
+  timespec now{};
+  char text[2048];
+  const bool ok = fstat(fileno(file), &st) == 0 && clock_gettime(CLOCK_REALTIME, &now) == 0;
+  text[fread(text, 1, sizeof(text) - 1, file)] = 0;
+  fclose(file);
+  const double age = double(now.tv_sec - st.st_mtim.tv_sec) + double(now.tv_nsec - st.st_mtim.tv_nsec) * 1e-9;
+  if (!ok || age > kFreshSeconds) return false;
+  const auto number = [&](const char* key) {
+    const char* at = strstr(text, key);
+    return at ? strtoull(at + strlen(key), nullptr, 10) : 0;
+  };
+  const auto pid = number("\"pid\":");
+  if (!pid || pid == uint64_t(getpid())) return false;
+  const uint64_t theirs = number("\"width\":") * number("\"height\":"), ours = uint64_t(width) * height;
+  // The same size: the one that started later, as games start after their launchers.
+  return theirs > ours || (theirs == ours && pid > uint64_t(getpid()));
+}
+
+void WriteStatus(const StatusInfo& info) {
+  const std::string& path = StatusPath();
   static std::mutex mutex;
   if (path.empty()) return;
   std::lock_guard<std::mutex> lock(mutex);
@@ -142,10 +174,11 @@ void WriteStatus(const StatusInfo& info) {
   if (!file) return;
   fprintf(file,
           "{\"state\":\"%s\",\"reason\":\"%s\",\"width\":%u,\"height\":%u,\"multiplier\":%u,\"real_fps\":%.1f,"
-          "\"shown_fps\":%.1f,\"refresh_hz\":%.2f,\"latency_ms\":%.1f,\"gpu_ms\":%.1f,\"skipped\":%u,"
+          "\"shown_fps\":%.1f,\"fps_cap\":%.1f,\"auto\":%s,\"refresh_hz\":%.2f,\"measured\":%s,\"latency_ms\":%.1f,\"gpu_ms\":%.1f,\"skipped\":%u,"
           "\"backend\":\"%s\",\"pid\":%d,\"time\":%lld}\n",
           info.state, JsonEscape(info.reason).c_str(), info.width, info.height, info.multiplier, double(info.real_fps),
-          double(info.shown_fps), double(info.refresh_hz), double(info.latency_ms), double(info.gpu_ms), info.skipped,
+          double(info.shown_fps), double(info.fps_cap), info.automatic ? "true" : "false", double(info.refresh_hz),
+          info.measured ? "true" : "false", double(info.latency_ms), double(info.gpu_ms), info.skipped,
           info.backend, int(getpid()), static_cast<long long>(time(nullptr)));
   const bool ok = fclose(file) == 0;
   if (!ok || rename(temporary.c_str(), path.c_str()) != 0) unlink(temporary.c_str());

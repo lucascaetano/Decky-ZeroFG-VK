@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "py_modules")]
 
 from zerofg_vk import DEFAULTS, Files, Settings  # noqa: E402
-from zerofg_vk.refresh import clean_environment, detect_refresh, parse_refresh  # noqa: E402
+from zerofg_vk.refresh import clean_environment, describe_atoms, detect_refresh, parse_refresh  # noqa: E402
 from zerofg_vk.settings import render  # noqa: E402
 
 
@@ -58,10 +58,16 @@ class SettingsTest(Case):
                 self.settings.set_profile(appid, "", True)
 
     def test_a_damaged_file_gives_the_defaults(self):
-        for text in ("", "[]", '{"default": {"multiplier": 99}, "games": {"x": {}, "5": 1}}'):
+        for text in ("", "[]", '{"default": {"multiplier": 99, "auto": true}, "games": {"x": {}, "5": 1}}'):
             self.settings.path.write_text(text)
             loaded = Settings(self.settings.path)
             self.assertEqual((loaded.default, loaded.games), (DEFAULTS, {}))
+
+    def test_settings_from_before_the_automatic_mode_stay_manual(self):
+        self.settings.path.write_text('{"default": {"enabled": true, "multiplier": 3}, "games": {"5": {"fps_cap": 40}}}')
+        loaded = Settings(self.settings.path)
+        self.assertEqual((loaded.default["auto"], loaded.for_game("5")["auto"]), (False, False))
+        self.assertTrue(DEFAULTS["auto"])
 
     def test_render_leaves_an_automatic_refresh_out(self):
         self.assertNotIn("refresh_hz", render(DEFAULTS))
@@ -117,7 +123,7 @@ class FilesTest(Case):
         self.settings.set(None, "enabled", True)
         self.files.write_settings(self.settings)
         self.assertIn("multiplier=4\n", (games / "570.conf").read_text())
-        self.assertIn("enabled=1\nmultiplier=2\n", (games / "730.conf").read_text())
+        self.assertIn("enabled=1\nauto=1\nmultiplier=2\n", (games / "730.conf").read_text())
 
     def test_status_gets_old(self):
         self.files.cache.mkdir(parents=True)
@@ -139,7 +145,7 @@ class RefreshTest(unittest.TestCase):
 
         self.assertEqual(parse_refresh(atoms(120)), 120)
         self.assertEqual(parse_refresh(atoms(59940, 0)), 59.94)
-        self.assertEqual(parse_refresh(atoms(120, 60)), 60)
+        self.assertEqual(parse_refresh(atoms(120, 60)), 120)  # Steam's limit
         self.assertEqual(parse_refresh(atoms(60, 60)), 60)
         self.assertEqual(parse_refresh("GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK:  not found.\n"), 0)
 
@@ -150,6 +156,7 @@ class RefreshTest(unittest.TestCase):
             return types.SimpleNamespace(stdout="GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK(CARDINAL) = 60\n")
 
         self.assertEqual(detect_refresh(run), 60)
+        self.assertEqual(describe_atoms(run), ":1 GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK(CARDINAL) = 60")
 
     def test_deckys_libraries_are_not_passed_on(self):
         self.assertEqual(clean_environment({"LD_LIBRARY_PATH": "/tmp/_MEI", "A": "1"}), {"A": "1"})
@@ -184,7 +191,7 @@ class WrapperTest(Case):
         self.assertEqual(added["DXVK_HDR"], "0")
         self.assertEqual(Path(added["ZEROFG_CONFIG"]).read_text(), render(self.settings.default))
         self.assertTrue(added["ZEROFG_STATUS"].endswith("/status-570.json"))
-        self.assertRegex(self.files.read_log(), r"^\[zerofg-launch\] \d{4}-\S+ \S+ game 570: enabled=1 multiplier=2 ")
+        self.assertRegex(self.files.read_log(), r"^\[zerofg-launch\] \d{4}-\S+ \S+ game 570: enabled=1 auto=1 multiplier=2 ")
         # A profile made while the game runs reaches the file it reads.
         self.settings.set_profile("570", "", True)
         self.settings.set("570", "multiplier", 3)

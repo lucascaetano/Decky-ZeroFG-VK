@@ -9,7 +9,7 @@
     }
   },
   "publish": {
-    "tags": ["armada", "frame-generation", "vulkan"],
-    "description": "ZeroFG frame generation for Vulkan games, made for ArmadaOS handhelds."
+    "tags": ["armada", "steam-deck", "frame-generation", "vulkan"],
+    "description": "ZeroFG frame generation for Vulkan games, for Steam Deck and ArmadaOS handhelds."
   }
 }

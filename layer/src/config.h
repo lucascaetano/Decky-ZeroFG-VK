@@ -13,8 +13,10 @@ void SleepUntilNs(uint64_t when);  // CLOCK_MONOTONIC, absolute
 struct Settings {
   bool enabled = true;
   uint32_t multiplier = 2;  // 1 = passthrough, 2..4
-  uint32_t fps_cap = 0;     // cap on the game's real frames, 0 = none
+  double fps_cap = 0;       // cap on the game's real frames, 0 = none
+  bool automatic = false;   // the layer picks the two above
   float refresh_hz = 0.0f;  // the panel's refresh, 0 = unknown
+  bool refresh_forced = false;  // the user's word, not to be measured
   bool compat = false;      // force the engine's portable backend
 
   bool Active() const { return enabled && multiplier >= 2; }
@@ -44,15 +46,21 @@ class ConfigWatcher {
 };
 
 struct StatusInfo {
-  const char* state = "idle";  // active, passthrough, unsupported
+  const char* state = "idle";  // active, native (the game fills the screen by itself), passthrough, unsupported
   std::string reason;
   uint32_t width = 0, height = 0, multiplier = 1;
   float real_fps = 0, shown_fps = 0, refresh_hz = 0, latency_ms = 0, gpu_ms = 0;
+  float fps_cap = 0;
+  bool automatic = false, measured = false;  // measured: refresh_hz comes from the display itself
   uint32_t skipped = 0;
   const char* backend = "none";
 };
 
 // Atomically replaces ZEROFG_STATUS (JSON), which the plugin shows. No-op when the variable is unset.
 void WriteStatus(const StatusInfo& info);
+
+// Whether another process of the same game, by its status, shows a bigger picture right now. A launcher that stays open behind
+// the game would generate frames nobody sees, and its status would take turns with the game's.
+bool BiggerWindowElsewhere(uint32_t width, uint32_t height);
 
 }  // namespace zfgl

@@ -16,6 +16,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -37,6 +38,18 @@ CASES = [
     ("x2-present-id", ["--fps", "30", "--present-id"], {"multiplier": 2}, {"ratio": 2, "display": True}),
     ("x2-present-id2", ["--fps", "30", "--present-id2"], {"multiplier": 2}, {"ratio": 2, "display": True}),
     ("x2-lost", ["--fps", "30", "--present-id2"], {"multiplier": 2}, {"ratio": 2, "least": 0.6, "settled": False, "lost": 90}),
+    # What the system says of the refresh is wrong: the layer has to find the display's.
+    ("x2-measured", ["--fps", "30", "--present-id2"], {"multiplier": 2, "refresh_hz": 0},
+     {"ratio": 2, "display_hz": 90, "system_hz": 60, "refresh": 90, "settled": False, "frames": 210}),
+    ("x2-unknown", ["--fps", "30"], {"multiplier": 2, "refresh_hz": 0},
+     {"ratio": 2, "display_hz": 60, "refresh": 60, "settled": False, "frames": 210}),
+    # The system's number is rounded: the decimals come from the display, while it plays.
+    ("x2-decimals", ["--fps", "30", "--present-id2"], {"multiplier": 2, "refresh_hz": 0},
+     {"ratio": 2, "display_hz": 59.7, "system_hz": 60, "refresh": 59.7, "exact": 0.05, "settled": False, "frames": 420}),
+    # On 90 Hz a game of about 35 fps goes to 30 x3; on 60 Hz one of 60 needs nothing.
+    ("auto", ["--fps", "35", "--present-id2"], {"auto": 1, "refresh_hz": 0},
+     {"ratio": 3, "least": 0.6, "display_hz": 90, "system_hz": 60, "refresh": 90, "fps": 30, "settled": False, "frames": 330}),
+    ("auto-native", ["--fps", "60"], {"auto": 1}, {"state": "native", "frames": 700}),
     ("x2-cap", ["--fps", "0"], {"multiplier": 2, "fps_cap": 30}, {"ratio": 2, "fps": 30}),
     ("x2-no-refresh", ["--fps", "30"], {"multiplier": 2, "refresh_hz": 0}, {"ratio": 2}),
     ("too-small", ["--fps", "60", "--size", "320x200"], {"multiplier": 2}, {"state": None}),
@@ -126,12 +139,17 @@ def run(case, args, game):
             layers.append("VK_LAYER_KHRONOS_validation")
             paths.append(args.validation)
             env["VK_LAYER_VALIDATE_SYNC"] = "1"
+        if "system_hz" in expect:
+            (folder / "runtime.conf").write_text(f"refresh_hz={expect['system_hz']}\n")
+            env["ZEROFG_RUNTIME"] = str(folder / "runtime.conf")
+        if "display_hz" in expect:
+            env["ZEROFG_FAKE_HZ"] = str(expect["display_hz"])
         if expect.get("lost"):
             env["ZEROFG_FAKE_LOST"] = str(expect["lost"])
-        if expect.get("display") or expect.get("lost"):
+        if expect.get("display") or expect.get("lost") or "display_hz" in expect:
             layers.append("VK_LAYER_TEST_fake_display")
         env |= {"VK_LAYER_PATH": ":".join(paths), "VK_INSTANCE_LAYERS": ":".join(layers)}
-        command = [str(game), "--frames", str(args.frames), "--size", "480x270", *options, *(["--x11"] if args.x11 else [])]
+        command = [str(game), "--frames", str(expect.get("frames", args.frames)), "--size", "480x270", *options, *(["--x11"] if args.x11 else [])]
         done = subprocess.run(command, env=env, cwd=folder, capture_output=True, text=True, timeout=300)
         output = done.stdout + done.stderr
         if args.verbose:
@@ -156,6 +174,8 @@ def run(case, args, game):
             paced = not args.validation
             if paced and status["shown_fps"] < status["real_fps"] * expect["ratio"] * expect.get("least", 0.75):
                 problems.append(f"too few generated frames: {note}")
+            if "refresh" in expect and abs(status["refresh_hz"] - expect["refresh"]) > expect.get("exact", 0.5):
+                problems.append(f"the refresh is wrong: {status}\n{summary(output)}")
             if paced and "fps" in expect and abs(status["real_fps"] - expect["fps"]) > 2:
                 problems.append(f"the cap does not hold: {note}")
             pacing = check_pacing(folder)
@@ -182,6 +202,46 @@ def run(case, args, game):
         return ("FAILED", "\n".join(problems)) if problems else ("ok", note)
 
 
+def run_launcher(args, game):
+    """A launcher's window that stays open behind the game: it stops generating, and starts again when the game is gone."""
+    with tempfile.TemporaryDirectory(prefix="zerofg-") as temporary:
+        folder = Path(temporary)
+        (folder / "game.conf").write_text(f"refresh_hz={REFRESH}\nmultiplier=2\n")
+        env = {
+            **os.environ,
+            "VK_IMPLICIT_LAYER_PATH": str(game.parent),
+            "VK_DRIVER_FILES": args.icd,
+            "ZEROFG_VK": "1",
+            "ZEROFG_CONFIG": str(folder / "game.conf"),
+            "ZEROFG_STATUS": str(folder / "status.json"),
+        }
+
+        def start(size, frames):
+            command = [str(game), "--frames", str(frames), "--fps", "30", "--size", size, *(["--x11"] if args.x11 else [])]
+            return subprocess.Popen(command, env=env, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+        launcher = start("480x270", 390)
+        time.sleep(3)
+        bigger = start("640x360", 150)
+        time.sleep(3.5)
+        widths = set()
+        while bigger.poll() is None:
+            widths.add(json.loads((folder / "status.json").read_text())["width"])
+            time.sleep(0.1)
+        said, game_said = launcher.communicate()[0], bigger.communicate()[0]
+        last = json.loads((folder / "status.json").read_text())
+        problems = []
+        if "left to the bigger window" not in said or "left to the bigger" in game_said:
+            problems.append("the wrong window generates")
+        if widths != {640}:
+            problems.append(f"the status is not the game's alone: {widths}")
+        if (last["width"], last["state"]) != (480, "active"):
+            problems.append(f"the launcher did not start again: {last}")
+        if problems:
+            return "FAILED", "\n".join([*problems, summary(said), summary(game_said)])
+        return "ok", ""
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("build", type=Path)
@@ -200,6 +260,10 @@ def main():
         result, note = run(case, args, (args.build / "test_game").resolve())
         failed += result == "FAILED"
         print(f"{result:8}{case[0]:16}{note}", flush=True)
+    if args.only in (None, "launcher"):
+        result, note = run_launcher(args, (args.build / "test_game").resolve())
+        failed += result == "FAILED"
+        print(f"{result:8}{'launcher':16}{note}", flush=True)
     return 1 if failed else 0
 
 

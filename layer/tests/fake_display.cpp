@@ -20,7 +20,12 @@
 
 namespace {
 
-constexpr uint64_t kPeriod = 16683350, kPhase = 5000000, kLatch = 3000000;  // the compositor's deadline before a vsync
+constexpr uint64_t kPhase = 5000000, kLatch = 3000000;  // the compositor's deadline before a vsync
+// ZEROFG_FAKE_HZ: another refresh.
+const uint64_t kPeriod = [] {
+  const char* value = getenv("ZEROFG_FAKE_HZ");
+  return value ? uint64_t(1e9 / atof(value)) : 16683350;
+}();
 
 PFN_vkGetInstanceProcAddr g_gipa;
 PFN_vkGetDeviceProcAddr g_gdpa;

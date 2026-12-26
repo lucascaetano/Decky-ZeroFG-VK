@@ -425,7 +425,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice handle, const VkSwapc
     status.reason = why_not;
     status.width = info->imageExtent.width;
     status.height = info->imageExtent.height;
-    if (info->imageExtent.width >= kMinWidth) WriteStatus(status);
+    if (info->imageExtent.width >= kMinWidth && !BiggerWindowElsewhere(status.width, status.height)) WriteStatus(status);
     return device->CreateSwapchainKHR(handle, info, allocator, out);
   }
 

@@ -96,6 +96,8 @@ if [[ ${1:-} == --test ]]; then
   "$zig" c++ -target "x86_64-linux-gnu.$GLIBC" "${common[@]}" -g "$root/layer/tests/test_game.cpp" -ldl -lpthread \
     -o "$out/test_game"
   "$zig" c++ -target "x86_64-linux-gnu.$GLIBC" "${common[@]}" -g -shared "$root/layer/tests/fake_display.cpp" -Wl,-z,nodelete -o "$out/libVkLayer_fake_display.so"
+  "$zig" c++ -target "x86_64-linux-gnu.$GLIBC" "${common[@]}" -I"$root/layer/src" "$root/layer/tests/units.cpp" -o "$out/units"
+  "$out/units"
   mkdir -p "$out/explicit"
   sed 's#@LIBRARY@#../libVkLayer_fake_display.so#; s#VK_LAYER_ZEROFG_frame_generation@SUFFIX@#VK_LAYER_TEST_fake_display#;
     /able_environment/,/}/d; s#^    },$#    }#' "$root/layer/VkLayer_ZEROFG.json.in" >"$out/explicit/VkLayer_fake_display.json"

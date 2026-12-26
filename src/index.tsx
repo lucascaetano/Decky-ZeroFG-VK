@@ -16,17 +16,23 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { FaForward } from "react-icons/fa";
 
+import { GamesModal } from "./games";
 import { t } from "./strings";
 import { addWrapper, hasWrapper, removeWrapper, watchLaunchOptions, writeLaunchOptions } from "./launchOptions";
 
 interface LayerStatus {
-  state: "active" | "passthrough" | "unsupported";
+  state: "active" | "native" | "passthrough" | "unsupported";
   reason: string;
   fresh: boolean;
   width: number;
   height: number;
   real_fps: number;
   shown_fps: number;
+  multiplier: number;
+  fps_cap: number;
+  auto: boolean;
+  refresh_hz: number;
+  measured: boolean;
   latency_ms: number;
   gpu_ms: number;
   skipped: number;
@@ -34,6 +40,7 @@ interface LayerStatus {
 
 interface GameSettings {
   enabled: boolean;
+  auto: boolean;
   multiplier: number;
   fps_cap: number;
   refresh_hz: number;
@@ -84,10 +91,14 @@ function describe(state: State, game: Game, unlinked: boolean): { label: string;
   if (!game.id) return { label: t("noGame") };
   if (status?.fresh) {
     if (status.state === "unsupported") return { label: t("unsupported"), detail: status.reason };
+    if (status.state === "native") {
+      return { label: t("native", { real: Math.round(status.real_fps) }), detail: t("nativeDetail") };
+    }
     if (status.state === "passthrough") return { label: t("paused", { real: Math.round(status.real_fps) }) };
+    const mode = status.auto ? `${t("autoMode", { cap: Math.round(status.fps_cap), multiplier: status.multiplier })} · ` : "";
     return {
       label: t("active", { real: Math.round(status.real_fps), shown: Math.round(status.shown_fps) }),
-      detail: t("activeDetail", {
+      detail: mode + t("activeDetail", {
         width: status.width,
         height: status.height,
         gpu: Math.round(status.gpu_ms),
@@ -213,8 +224,13 @@ function Content() {
   const known = manual && game.id !== null && options !== null;
   const linked = known && hasWrapper(options);
   const status = describe(state, game, known && !linked);
-  const refreshHz = settings.refresh_hz || state.refresh_hz;
-  const automatic = state.refresh_hz ? `${t("refreshAuto")} (${Math.round(state.refresh_hz)} Hz)` : t("refreshUnknown");
+  // The layer measures the display while a game runs: that is better than what the system says.
+  const measured = state.status?.fresh && state.status.measured ? state.status.refresh_hz : 0;
+  const found = measured || state.refresh_hz;
+  const refreshHz = settings.refresh_hz || found;
+  const automatic = found
+    ? `${t(measured ? "refreshMeasured" : "refreshAuto")} (${Math.round(found)} Hz)`
+    : t("refreshUnknown");
 
   return (
     <>
@@ -239,33 +255,52 @@ function Content() {
         )}
         {manual && !game.id && (
           <PanelSectionRow>
-            <Field label={t("manual")} description={t("manualHint")} focusable highlightOnFocus />
+            <ButtonItem
+              layout="below"
+              description={t("manualHint")}
+              onClick={() => showModal(<GamesModal wrapper={state.launch_wrapper} />)}
+            >
+              {t("manual")}
+            </ButtonItem>
           </PanelSectionRow>
         )}
         <PanelSectionRow>
-          <SliderField
-            label={t("multiplier")}
-            value={settings.multiplier}
-            min={2}
-            max={4}
-            step={1}
-            notchCount={3}
-            notchTicksVisible
-            notchLabels={[2, 3, 4].map((value, index) => ({ notchIndex: index, label: `${value}×`, value }))}
+          <ToggleField
+            label={t("auto")}
+            description={t("autoHint")}
+            checked={settings.auto}
             disabled={!settings.enabled}
-            onChange={(value) => change("multiplier", value)}
+            onChange={(value) => change("auto", value)}
           />
         </PanelSectionRow>
-        <PanelSectionRow>
-          <DropdownItem
-            label={t("cap")}
-            description={capDescription(settings, refreshHz)}
-            rgOptions={CAPS.map((value) => ({ data: value, label: value ? `${value} fps` : t("capNone") }))}
-            selectedOption={settings.fps_cap}
-            disabled={!settings.enabled}
-            onChange={(option) => change("fps_cap", option.data)}
-          />
-        </PanelSectionRow>
+        {!settings.auto && (
+          <PanelSectionRow>
+            <SliderField
+              label={t("multiplier")}
+              value={settings.multiplier}
+              min={2}
+              max={4}
+              step={1}
+              notchCount={3}
+              notchTicksVisible
+              notchLabels={[2, 3, 4].map((value, index) => ({ notchIndex: index, label: `${value}×`, value }))}
+              disabled={!settings.enabled}
+              onChange={(value) => change("multiplier", value)}
+            />
+          </PanelSectionRow>
+        )}
+        {!settings.auto && (
+          <PanelSectionRow>
+            <DropdownItem
+              label={t("cap")}
+              description={capDescription(settings, refreshHz)}
+              rgOptions={CAPS.map((value) => ({ data: value, label: value ? `${value} fps` : t("capNone") }))}
+              selectedOption={settings.fps_cap}
+              disabled={!settings.enabled}
+              onChange={(option) => change("fps_cap", option.data)}
+            />
+          </PanelSectionRow>
+        )}
         {game.id && (
           <PanelSectionRow>
             <ToggleField
@@ -312,6 +347,13 @@ function Content() {
             onChange={(value) => change("compat", value)}
           />
         </PanelSectionRow>
+        {manual && game.id && (
+          <PanelSectionRow>
+            <ButtonItem layout="below" onClick={() => showModal(<GamesModal wrapper={state.launch_wrapper} />)}>
+              {t("manual")}
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
         {linked && (
           <PanelSectionRow>
             <ButtonItem layout="below" onClick={() => void link(false)}>

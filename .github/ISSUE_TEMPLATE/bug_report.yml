@@ -5,7 +5,7 @@ body:
     id: device
     attributes:
       label: Device and system version
-      placeholder: AYN Odin 3 Portal, ArmadaOS 20261109
+      placeholder: Steam Deck OLED, SteamOS 20261217.1
     validations:
       required: true
   - type: input

@@ -9,6 +9,8 @@ from .atomic import write_text
 DEFAULTS = {
     # Off until the user asks: turning it on changes how a game presents.
     "enabled": False,
+    # The layer picks the multiplier and the cap as the game needs. The two below are for when it does not.
+    "auto": True,
     "multiplier": 2,
     "fps_cap": 0,  # cap on the frames the game renders, 0 = none
     "refresh_hz": 0,  # 0 = read from gamescope
@@ -56,7 +58,11 @@ class Settings:
             return
         if not isinstance(data, dict):
             return
-        self.default = self._clean(data.get("default"), DEFAULTS)
+        default = data.get("default")
+        self.default = self._clean(default, DEFAULTS)
+        if isinstance(default, dict) and "auto" not in default:
+            # From before the automatic mode: what the user picked goes on.
+            self.default["auto"] = False
         games = data.get("games")
         for appid, profile in (games if isinstance(games, dict) else {}).items():
             try:
