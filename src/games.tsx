@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { toaster } from "@decky/api";
-import { DialogButton, Field, Focusable, ModalRoot, ToggleField } from "@decky/ui";
+import { ConfirmModal, DialogButton, Field, Focusable, ModalRoot, ToggleField, showModal } from "@decky/ui";
 import { useEffect, useRef, useState } from "react";
 
 import { addWrapper, hasWrapper, removeWrapper } from "./launchOptions";
@@ -48,13 +48,25 @@ export function GamesModal({ wrapper, closeModal }: { wrapper: string; closeModa
     });
     if (open.current) setBusy(false);
     if (failed.length) toaster.toast({ title: "ZeroFG", body: t("gamesFailed", { names: failed.join(", ") }) });
-    else if (chosen.length > 1) toaster.toast({ title: "ZeroFG", body: t("gamesDone", { count: chosen.length }) });
+    else if (chosen.length > 1) toaster.toast({ title: "ZeroFG", body: t(on ? "gamesDone" : "gamesUndone", { count: chosen.length }) });
   };
 
   const linked = (id: string) => hasWrapper(options[id] ?? "");
   // Shortcuts can be anything: only one by one.
   const left = games.filter((game) => !game.shortcut && typeof options[game.id] === "string" && !linked(game.id));
+  const connected = games.filter((game) => linked(game.id));
   const asking = games.some((game) => options[game.id] === undefined);
+
+  // Asked first: which games were connected is not kept anywhere else.
+  const disconnectAll = () =>
+    showModal(
+      <ConfirmModal
+        strTitle={t("disconnectAsk", { count: connected.length })}
+        strDescription={t("disconnectHint")}
+        strOKButtonText={t("disconnect")}
+        onOK={() => void run(connected, false)}
+      />,
+    );
 
   return (
     <ModalRoot closeModal={closeModal} onCancel={closeModal}>
@@ -62,6 +74,9 @@ export function GamesModal({ wrapper, closeModal }: { wrapper: string; closeModa
       <Focusable style={{ display: "flex", gap: "8px", marginBottom: "8px" }}>
         <DialogButton disabled={busy || asking || !left.length} onClick={() => void run(left, true)}>
           {left.length || asking ? t("connectAll", { count: left.length }) : t("allConnected")}
+        </DialogButton>
+        <DialogButton disabled={busy || asking || !connected.length} onClick={disconnectAll}>
+          {t("disconnectAll", { count: connected.length })}
         </DialogButton>
         <DialogButton onClick={closeModal}>{t("close")}</DialogButton>
       </Focusable>

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "swapchain.h"
 
+#include "overlay_text.h"
+
 #include <pthread.h>
 
 #include <algorithm>
@@ -26,18 +28,6 @@ constexpr uint64_t kProbeAgainNs = 20000000000ull;  // after a measuring that ga
 constexpr uint64_t kProbeLateNs = 60000000000ull;   // the least between two because most frames are late; 4 times as long after each
 constexpr double kKeepsUp = 0.8;  // a display that takes this part of the refresh in frames does run at about that refresh
 constexpr uint32_t kRecent = 128;
-
-VkImageMemoryBarrier Barrier(VkImage image, VkAccessFlags src, VkAccessFlags dst, VkImageLayout from, VkImageLayout to) {
-  VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-  barrier.srcAccessMask = src;
-  barrier.dstAccessMask = dst;
-  barrier.oldLayout = from;
-  barrier.newLayout = to;
-  barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-  barrier.image = image;
-  barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-  return barrier;
-}
 
 }  // namespace
 
@@ -80,11 +70,16 @@ Swapchain::Swapchain(Device& device, VkSwapchainKHR handle, const VkSwapchainCre
   device_.GetSwapchainImagesKHR(device_.handle, handle_, &count, images.data());
   targets_.resize(count);
   for (uint32_t i = 0; i < count; ++i) targets_[i].image = images[i];
+  overlay_ = std::make_unique<Overlay>(device_, extent_, unorm_format_,
+                                       info.imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT, count);
 }
 
 Swapchain::~Swapchain() {
   StopThreads();
   DestroyResources();
+#ifdef ZFGL_DUMP
+  DestroyDumps();  // a game that never needed the engine
+#endif
 }
 
 // ---- resources ------------------------------------------------------------------------------------------------------
@@ -312,7 +307,9 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
   if (generate) ApplyFpsCap(settings.fps_cap);
   const uint64_t now = NowNs();
   ++real_count_;
-  const VkResult result = generate ? Generate(queue, info, settings, now) : Passthrough(queue, info);
+  const bool overlay = settings.enabled && settings.overlay && !retired_ && !yielded_ && last_result_.load() >= 0 &&
+                       overlay_->Prepare(queue);
+  const VkResult result = generate ? Generate(queue, info, settings, now, overlay) : Passthrough(queue, info, overlay);
   if (automatic && !probing_ && (generate || native) &&
       tuner_.Observe(now, double(settings.refresh_hz), std::exchange(pair_skipped_, 0), settings.saver)) {
     const AutoTuner::Mode& mode = tuner_.mode();
@@ -411,7 +408,7 @@ void Swapchain::ObserveTrim(uint64_t actual_ns) {
   }
 }
 
-VkResult Swapchain::Passthrough(Queue& queue, const VkPresentInfoKHR& info) {
+VkResult Swapchain::Passthrough(Queue& queue, const VkPresentInfoKHR& info, bool overlay) {
   Flush();
   if (have_previous_) ForgetPair();
   ++shown_count_;
@@ -421,10 +418,23 @@ VkResult Swapchain::Passthrough(Queue& queue, const VkPresentInfoKHR& info) {
       info.pNext, VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT));
   const VkPresentModeKHR* const wanted = mode ? mode->pPresentModes : nullptr;
   if (mode) mode->pPresentModes = &kFifo;
+  VkPresentInfoKHR present = info;
+  VkSemaphore drawn = VK_NULL_HANDLE;
+  if (overlay) {
+    const uint32_t index = info.pImageIndices[0];
+    drawn = overlay_->Submit(queue, index, targets_[index].image, info.waitSemaphoreCount, info.pWaitSemaphores);
+  }
+  if (drawn) {
+    present.waitSemaphoreCount = 1;
+    present.pWaitSemaphores = &drawn;
+#ifdef ZFGL_DUMP
+    DumpPresented(queue, targets_[info.pImageIndices[0]].image);
+#endif
+  }
   VkResult result;
   {
     std::scoped_lock lock(swapchain_mutex_, queue.mutex);
-    result = device_.QueuePresentKHR(queue.handle, &info);
+    result = device_.QueuePresentKHR(queue.handle, &present);
   }
   if (mode) mode->pPresentModes = wanted;
   return result;
@@ -460,7 +470,8 @@ zerofg::InlinePacer::Plan Swapchain::PlanPair(const Settings& settings, uint64_t
   return plan;
 }
 
-VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const Settings& settings, uint64_t now) {
+VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const Settings& settings, uint64_t now,
+                             bool overlay) {
   const VkDevice dev = device_.handle;
   if (multiplier_ != settings.multiplier) {
     // The slots in use depend on the multiplier: start the new one with none in flight.
@@ -520,7 +531,7 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
   const uint32_t generated = job.count;
   job.outputs[job.count++] = {info.pImageIndices[0], plan.outputs[plan.count - 1].present_ns, true};
 
-  Record(slot, targets_[info.pImageIndices[0]].image, job, phases);
+  Record(slot, targets_[info.pImageIndices[0]].image, job, phases, overlay);
 
   // One submission: it waits for the game's frame and the acquired images, and releases every present.
   std::vector<VkSemaphore> waits(info.pWaitSemaphores, info.pWaitSemaphores + info.waitSemaphoreCount);
@@ -549,6 +560,9 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
     return result;
   }
   have_previous_ = true;
+#ifdef ZFGL_DUMP
+  if (overlay) DumpPresented(queue, targets_[info.pImageIndices[0]].image);
+#endif
 
   const auto* id = FindInChain<VkPresentIdKHR>(info.pNext, VK_STRUCTURE_TYPE_PRESENT_ID_KHR);
   if (id && id->pPresentIds) {
@@ -578,7 +592,8 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
 }
 
 // The real frame into the ring, then every generated frame into its swapchain image.
-void Swapchain::Record(Slot& slot, VkImage game_image, Job& job, const std::array<float, kMaxGenerated>& phases) {
+void Swapchain::Record(Slot& slot, VkImage game_image, Job& job, const std::array<float, kMaxGenerated>& phases,
+                       bool overlay) {
   const VkDevice dev = device_.handle;
   const VkCommandBuffer cmd = slot.cmd;
   const uint64_t sequence = ++frame_;
@@ -607,9 +622,18 @@ void Swapchain::Record(Slot& slot, VkImage game_image, Job& job, const std::arra
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)});
   device_.CmdCopyImage(cmd, game_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, current.image,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+  // The overlay goes on what is shown and never into the ring: the engine would take it for a part of the game.
+  VkAccessFlags game_access = VK_ACCESS_TRANSFER_READ_BIT;
+  VkImageLayout game_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  if (overlay) {
+    barriers(kTransfer, kTransfer,
+             {Barrier(game_image, game_access, VK_ACCESS_TRANSFER_WRITE_BIT, game_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)});
+    game_access = VK_ACCESS_TRANSFER_WRITE_BIT;
+    game_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    overlay_->Record(cmd, game_image, game_layout);
+  }
   barriers(kTransfer, kAll,
-           {Barrier(game_image, VK_ACCESS_TRANSFER_READ_BIT, 0, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
+           {Barrier(game_image, game_access, 0, game_layout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
             Barrier(current.image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)});
 
@@ -661,6 +685,11 @@ void Swapchain::Record(Slot& slot, VkImage game_image, Job& job, const std::arra
       barriers(kTransfer, kAll,
                {Barrier(source, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                         layout)});
+    }
+    if (overlay) {
+      barriers(kAll, kTransfer,
+               {Barrier(target.image, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, kGeneral, kGeneral)});
+      overlay_->Record(cmd, target.image, kGeneral);
     }
 #ifdef ZFGL_DUMP
     if (i == 0) {
@@ -732,6 +761,7 @@ void Swapchain::ReportStatus(const Settings& settings, uint64_t now, const char*
     status.gpu_ms = float(double(readiness_.CompletionNs()) * 1e-6);
   }
   WriteStatus(status);
+  if (settings.overlay) overlay_->SetText(OverlayText(status, settings.overlay, settings.watts));
   if (active) LogPlay(settings, status, double(seconds), real, shown);
   else play_ = {};
 }

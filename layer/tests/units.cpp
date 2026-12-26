@@ -7,6 +7,7 @@
 #include <string>
 
 #include "auto_tuner.h"
+#include "overlay_text.h"
 #include "refresh_probe.h"
 
 using namespace zfgl;
@@ -219,7 +220,41 @@ static void TestTuner() {
   }
 }
 
+static void TestOverlay() {
+  StatusInfo status;
+  status.state = "active";
+  status.real_fps = 44.9f;
+  status.shown_fps = 89.2f;
+  status.fps_cap = 44.95f;
+  status.multiplier = 2;
+  status.latency_ms = 29.4f;
+  const auto says = [&](uint32_t level, float watts, const char* expected) {
+    const std::string text = OverlayText(status, level, watts);
+    EXPECT(text == expected, "the overlay says '%s', not '%s'", text.c_str(), expected);
+    for (const char c : text) EXPECT(c == ' ' || c == kAccent || Glyph(c), "no shape for '%c'", c);
+  };
+  says(1, 11, "45 > \t89\t FPS");
+  says(2, 11.24f, "45 > \t89\t FPS  45x2  29 MS  11.2 W");
+  says(2, 0, "45 > \t89\t FPS  45x2  29 MS");
+  status.fps_cap = status.latency_ms = 0;
+  says(2, 0, "45 > \t89\t FPS  x2");
+  status.state = "native";
+  says(1, 0, "45 FPS");
+  says(2, 8, "45 FPS  8.0 W");
+  for (char digit = '0'; digit <= '9'; ++digit) EXPECT(Glyph(digit), "no shape for %c", digit);
+
+  EXPECT(TextScale(270) == 1 && TextScale(720) == 2 && TextScale(800) == 2 && TextScale(1080) == 3 && TextScale(2160) == 5, "scales");
+  const TextBox box = DrawText("1\t1", 2);
+  EXPECT(box.width == 2 * (2 * 6 - 1 + 2 * kTextPad) && box.height == 2 * kTextHeight && box.ink.size() == size_t(box.width) * box.height,
+         "the box is %u x %u", box.width, box.height);
+  size_t inks[3] = {};
+  for (const uint8_t ink : box.ink) ++inks[ink];
+  EXPECT(inks[TextBox::kText] == 10 * 4 && inks[TextBox::kSecond] == 10 * 4, "%zu and %zu dots", inks[1], inks[2]);
+  EXPECT(DrawText("", 2).width == 0 && DrawText("\t", 2).width == 0, "a box for nothing");
+}
+
 int main() {
+  TestOverlay();
   TestProbe();
   TestTrim();
   TestTuner();

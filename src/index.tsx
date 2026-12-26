@@ -47,6 +47,7 @@ interface GameSettings {
   fps_cap: number;
   refresh_hz: number;
   compat: boolean;
+  overlay: number;
   gamescope_wsi: boolean;
   hdr: boolean;
 }
@@ -347,6 +348,20 @@ function Content() {
             />
           </PanelSectionRow>
         )}
+        <PanelSectionRow>
+          <DropdownItem
+            label={t("overlay")}
+            description={t(settings.overlay === 2 ? "overlayDetailHint" : "overlayHint")}
+            rgOptions={[
+              { data: 0, label: t("overlayOff") },
+              { data: 1, label: t("overlayFps") },
+              { data: 2, label: t("overlayDetails") },
+            ]}
+            selectedOption={settings.overlay}
+            disabled={!settings.enabled}
+            onChange={(option) => change("overlay", option.data)}
+          />
+        </PanelSectionRow>
         {game.id && (
           <PanelSectionRow>
             <ToggleField

@@ -93,8 +93,12 @@ class Files:
         for appid in appids:
             write_text(games / f"{appid}.conf", render(settings.for_game(appid)))
 
-    def write_refresh(self, refresh_hz):
-        write_text(self.cache / "runtime.conf", f"refresh_hz={refresh_hz:.3f}\n")
+    def write_runtime(self, refresh_hz, watts=0.0):
+        """What the plugin finds out for the layer. `watts` is for the overlay."""
+        text = f"refresh_hz={refresh_hz:.3f}\n" if refresh_hz else ""
+        if watts:
+            text += f"watts={watts:.1f}\n"
+        write_text(self.cache / "runtime.conf", text)
 
     # ---- what the layer writes ----
 

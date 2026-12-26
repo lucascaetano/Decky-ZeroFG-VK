@@ -69,6 +69,12 @@ class Swapchain;
   X(EndCommandBuffer)             \
   X(CmdPipelineBarrier)           \
   X(CmdCopyImage)                 \
+  X(CmdCopyBufferToImage)         \
+  X(CreateBuffer)                 \
+  X(DestroyBuffer)                \
+  X(GetBufferMemoryRequirements)  \
+  X(BindBufferMemory)             \
+  X(MapMemory)                    \
   X(CreateFence)                  \
   X(DestroyFence)                 \
   X(WaitForFences)                \
@@ -126,6 +132,18 @@ struct Device {
   Queue* FindQueue(VkQueue queue);
   std::shared_ptr<Swapchain> FindSwapchain(VkSwapchainKHR swapchain);
 };
+
+inline VkImageMemoryBarrier Barrier(VkImage image, VkAccessFlags src, VkAccessFlags dst, VkImageLayout from, VkImageLayout to) {
+  VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+  barrier.srcAccessMask = src;
+  barrier.dstAccessMask = dst;
+  barrier.oldLayout = from;
+  barrier.newLayout = to;
+  barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.image = image;
+  barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  return barrier;
+}
 
 // The vkGetInstanceProcAddr given to the engine: resolves past this layer.
 PFN_vkVoidFunction VKAPI_CALL NextGetInstanceProcAddr(VkInstance instance, const char* name);

@@ -16,12 +16,13 @@ DEFAULTS = {
     "fps_cap": 0,  # cap on the frames the game renders, 0 = none
     "refresh_hz": 0,  # 0 = read from gamescope
     "compat": False,  # ZeroFG's portable backend
+    "overlay": 0,  # on the picture: 1 = fps, 2 = with the mode, the delay and the consumption
     # Read by the launch wrapper: they take effect the next time the game starts.
     "gamescope_wsi": False,
     "hdr": False,
 }
 
-_RANGES = {"multiplier": (2, 4), "fps_cap": (0, 240), "refresh_hz": (0, 500)}
+_RANGES = {"multiplier": (2, 4), "fps_cap": (0, 240), "refresh_hz": (0, 500), "overlay": (0, 2)}
 
 
 def clean_value(key, value):

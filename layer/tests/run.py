@@ -51,6 +51,12 @@ CASES = [
      {"ratio": 3, "least": 0.6, "display_hz": 90, "system_hz": 60, "refresh": 90, "fps": 30, "settled": False, "frames": 330}),
     ("auto-saver", ["--fps", "60"], {"auto": 1, "saver": 1}, {"ratio": 2, "least": 0.6, "fps": 30, "settled": False, "frames": 330}),
     ("auto-native", ["--fps", "60"], {"auto": 1}, {"state": "native", "frames": 700}),
+    # The overlay is on every picture that goes to the display, as it was drawn: the engine did not touch it.
+    ("overlay", ["--fps", "30"], {"multiplier": 2, "overlay": 2}, {"ratio": 2, "motion": True, "overlay": True, "settled": False}),
+    ("overlay-srgb", ["--fps", "30", "--srgb"], {"multiplier": 2, "overlay": 1}, {"ratio": 2, "overlay": True, "settled": False}),
+    ("overlay-x4", ["--fps", "15"], {"multiplier": 4, "overlay": 2}, {"ratio": 4, "least": 0.5, "overlay": True, "settled": False}),
+    ("overlay-native", ["--fps", "60"], {"auto": 1, "overlay": 2}, {"state": "native", "frames": 700, "overlay": True}),
+    ("overlay-off", ["--fps", "60"], {"multiplier": 1, "overlay": 1}, {"state": "passthrough", "overlay": True}),
     ("x2-cap", ["--fps", "0"], {"multiplier": 2, "fps_cap": 30}, {"ratio": 2, "fps": 30}),
     ("x2-no-refresh", ["--fps", "30"], {"multiplier": 2, "refresh_hz": 0}, {"ratio": 2}),
     ("too-small", ["--fps", "60", "--size", "320x200"], {"multiplier": 2}, {"state": None}),
@@ -78,6 +84,39 @@ def check_motion(folder):
     middle = statistics.median(offsets)
     if not 2 <= middle <= 6:
         return f"the generated box is not between the real ones: {offsets}"
+    return None
+
+
+def check_overlay(folder, generated):
+    """The text's box is in the top right corner of the dumped pictures, in its own three colours and no other."""
+    # Nothing is drawn before the first second is over.
+    kinds = {"shown": sorted(folder.glob("shown*.ppm"))}
+    if generated:
+        kinds["gen"] = [file for file in (folder / f"gen{i}.ppm" for i in range(36, 48)) if file.exists()]
+    margin, height = 4, 13  # dots, of one pixel at this size
+    allowed = {(10, 18, 31), (242, 242, 242), (46, 212, 191)}
+    for kind, files in kinds.items():
+        if len(files) < 4:
+            return f"only {len(files)} pictures of the kind {kind!r}"
+        for file in files:
+            header, pixels = file.read_bytes().split(b"\n", 1)
+            width = int(header.split()[1])
+
+            def at(x, y):
+                return tuple(pixels[(y * width + x) * 3 : (y * width + x) * 3 + 3])
+
+            left = right = width - margin
+            while left and at(left - 1, margin) == (10, 18, 31):
+                left -= 1
+            if right - left < 6 * 6:
+                return f"{file.name}: no box, {at(right - 1, margin)} in the corner"
+            colours = Counter(at(x, y) for y in range(margin, margin + height) for x in range(left, right))
+            if set(colours) - allowed or colours[242, 242, 242] < 40:
+                return f"{file.name}: the box is not as it was drawn: {colours.most_common(6)}"
+            if generated and not colours[46, 212, 191]:
+                return f"{file.name}: the shown fps are missing"
+            if at(right, margin) == (10, 18, 31) or at(right - 1, margin + height) == (10, 18, 31):
+                return f"{file.name}: the box is too big"
     return None
 
 
@@ -135,6 +174,8 @@ def run(case, args, game):
             "ZEROFG_STATUS": str(folder / "status.json"),
             "ZEROFG_DUMP": str(folder),
         }
+        if expect.get("overlay"):
+            env["ZEROFG_DUMP_PRESENTED"] = "1"
         layers, paths = [], [str(game.parent / "explicit")]
         if args.validation:
             layers.append("VK_LAYER_KHRONOS_validation")
@@ -197,9 +238,12 @@ def run(case, args, game):
                     problems.append(f"the display missed frames: {note}")
             if expect.get("motion") and (problem := check_motion(folder)):
                 problems.append(problem)
-        if args.keep and (folder / "gen10.ppm").exists():
-            Path(args.keep).mkdir(parents=True, exist_ok=True)
-            (Path(args.keep) / f"{name}.ppm").write_bytes((folder / "gen10.ppm").read_bytes())
+        if expect.get("overlay") and (problem := check_overlay(folder, state == "active")):
+            problems.append(problem)
+        for kept in ("gen10", "gen40", "shown10"):
+            if args.keep and (folder / f"{kept}.ppm").exists():
+                Path(args.keep).mkdir(parents=True, exist_ok=True)
+                (Path(args.keep) / f"{name}-{kept}.ppm").write_bytes((folder / f"{kept}.ppm").read_bytes())
         return ("FAILED", "\n".join(problems)) if problems else ("ok", note)
 
 

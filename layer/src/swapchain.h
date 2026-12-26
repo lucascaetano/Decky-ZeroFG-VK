@@ -15,6 +15,7 @@
 #include "auto_tuner.h"
 #include "config.h"
 #include "device.h"
+#include "overlay.h"
 #include "refresh_probe.h"
 #include "zerofg/inline_pacer.h"
 #include "zerofg/zerofg.h"
@@ -117,10 +118,10 @@ class Swapchain {
   void DestroyOwnedImage(OwnedImage& image);
   void Fail(const std::string& reason);
 
-  VkResult Passthrough(Queue& queue, const VkPresentInfoKHR& info);
-  VkResult Generate(Queue& queue, const VkPresentInfoKHR& info, const Settings& settings, uint64_t now);
+  VkResult Passthrough(Queue& queue, const VkPresentInfoKHR& info, bool overlay = false);
+  VkResult Generate(Queue& queue, const VkPresentInfoKHR& info, const Settings& settings, uint64_t now, bool overlay);
   zerofg::InlinePacer::Plan PlanPair(const Settings& settings, uint64_t now, uint64_t period);
-  void Record(Slot& slot, VkImage game_image, Job& job, const std::array<float, kMaxGenerated>& phases);
+  void Record(Slot& slot, VkImage game_image, Job& job, const std::array<float, kMaxGenerated>& phases, bool overlay);
   VkResult TryAcquire(VkSemaphore semaphore, uint32_t* index);
   void ApplyFpsCap(double cap);
   // The refresh to pace for: the user's, the measured one, or what the system says. Starts the measuring when it is due.
@@ -159,6 +160,7 @@ class Swapchain {
   OwnedImage staging_;
   std::vector<TargetImage> targets_;
   std::unique_ptr<zerofg::Interpolator> engine_;
+  std::unique_ptr<Overlay> overlay_;
   uint32_t next_slot_ = 0, next_context_ = 0, multiplier_ = 0;
   uint64_t frame_ = 0;  // real frames copied into the ring; also the engine's sequence
   bool have_previous_ = false;
@@ -221,10 +223,12 @@ class Swapchain {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     void* data = nullptr;
   };
-  std::array<DumpBuffer, kSlots> dumps_{};
-  uint32_t dump_files_ = 0;
+  std::array<DumpBuffer, kSlots + 1> dumps_{};  // the last is DumpPresented's
+  uint32_t dump_files_ = 0, presented_files_ = 0;
   void RecordDump(VkCommandBuffer cmd, uint32_t slot, VkImage image);
   void WriteDump(uint32_t slot);
+  void DumpPresented(Queue& queue, VkImage image);
+  void WriteImage(const std::string& path, uint32_t slot);
   void DestroyDumps();
   void WriteTrace(const Job& job, const Output& output, uint64_t started, uint64_t ended);
 #endif

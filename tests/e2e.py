@@ -28,7 +28,7 @@ def main():
         files.install()
         settings.set(None, "enabled", True)
         files.write_settings(settings)
-        files.write_refresh(60.0)
+        files.write_runtime(60.0)
         env = {key: value for key, value in os.environ.items() if not key.startswith(("XDG_DATA", "VK_", "ZEROFG"))}
         env |= {"HOME": home, "SteamAppId": APPID, "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/lvp_icd.json"}
         command = [str(files.wrapper), str(game), "--size", "480x270", "--fps", "30", "--frames", "360", *options]
@@ -69,7 +69,12 @@ def main():
         settings.set(APPID, "fps_cap", 20)
         files.write_settings(settings)
         expect("capped", lambda s: s["state"] == "active" and 18 < s["real_fps"] < 22 and s["shown_fps"] > 30)
+        settings.set(APPID, "overlay", 2)
+        files.write_settings(settings)
+        files.write_runtime(60.0, 9.5)
         output = process.communicate()[0]
+        if "overlay=2" not in output:
+            sys.exit(f"the overlay's setting did not reach the layer\n{output}")
         print("\n".join(seen))
         print(output)
         if process.returncode:

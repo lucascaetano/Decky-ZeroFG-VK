@@ -19,8 +19,11 @@ struct Settings {
   float refresh_hz = 0.0f;  // the panel's refresh, 0 = unknown
   bool refresh_forced = false;  // the user's word, not to be measured
   bool compat = false;      // force the engine's portable backend
+  uint32_t overlay = 0;     // 1 = fps on the picture, 2 = with the mode, the delay and the consumption
+  float watts = 0;          // what the device takes from its battery, as the plugin reads it, 0 = unknown
 
   bool Active() const { return enabled && multiplier >= 2; }
+  bool operator==(const Settings&) const = default;
 };
 
 // The settings files the plugin writes: ZEROFG_CONFIG (the game's) and ZEROFG_RUNTIME (what the plugin reads from gamescope).
@@ -44,6 +47,7 @@ class ConfigWatcher {
   File game_, runtime_;
   Settings settings_;
   uint64_t next_poll_ns_ = 0;
+  bool loaded_ = false;
 };
 
 struct StatusInfo {

@@ -11,6 +11,7 @@ import tempfile
 import time
 import types
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -91,7 +92,7 @@ class FilesTest(Case):
     def test_uninstall_leaves_other_layers(self):
         self.files.install()
         self.files.write_settings(self.settings)
-        self.files.write_refresh(60)
+        self.files.write_runtime(60)
         other = self.files.manifests / "other.json"
         other.write_text("{}")
         # Games may have the wrapper in their launch options: without it they would not start.
@@ -324,7 +325,7 @@ class PowerTest(Case):
 
 
 class PluginTest(Case):
-    def test_the_calls_of_the_interface(self):
+    def plugin_class(self):
         import logging
 
         sys.modules["decky"] = types.SimpleNamespace(
@@ -338,8 +339,45 @@ class PluginTest(Case):
         self.addCleanup(sys.modules.pop, "main", None)
         from main import Plugin
 
+        return Plugin
+
+    def test_the_overlay_gets_the_consumption(self):
+        plugin_class = self.plugin_class()
+        import main
+
+        status = {"state": "active", "multiplier": 2, "fps_cap": 45, "real_fps": 45, "shown_fps": 90}
+        now = [1000.0]
+
         async def scenario():
-            plugin = Plugin()
+            plugin = plugin_class()
+            await plugin._main()
+            runtime = plugin.files.cache / "runtime.conf"
+            for overlay, expected in ((1, "refresh_hz=90.000\n"), (2, "refresh_hz=90.000\nwatts=9.5\n"), (0, "refresh_hz=90.000\n")):
+                await plugin.set_setting(None, "overlay", overlay)
+                write_status = plugin.files.cache / "status-570.json"
+                write_status.parent.mkdir(parents=True, exist_ok=True)
+                write_status.write_text(json.dumps(status))
+                for _ in range(15):
+                    now[0] += 2
+                    await asyncio.sleep(0.02)
+                self.assertEqual(runtime.read_text(), expected)
+            with self.assertRaises(ValueError):
+                await plugin.set_setting(None, "overlay", 3)
+            await plugin._unload()
+
+        with (
+            mock.patch.object(main, "detect_refresh", lambda: 90.0),
+            mock.patch.object(main, "read_watts", lambda: 9.5),
+            mock.patch.object(main, "PLAYING_S", 0.005),
+            mock.patch.object(main, "time", types.SimpleNamespace(monotonic=lambda: now[0])),
+        ):
+            asyncio.run(scenario())
+
+    def test_the_calls_of_the_interface(self):
+        plugin_class = self.plugin_class()
+
+        async def scenario():
+            plugin = plugin_class()
             await plugin._main()
             state = await plugin.get_state("570")
             self.assertTrue(state["installed"])

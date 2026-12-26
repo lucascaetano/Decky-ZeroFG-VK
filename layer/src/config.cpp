@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <mutex>
+#include <utility>
 
 namespace zfgl {
 
@@ -105,6 +106,8 @@ void ConfigWatcher::Parse(const std::string& path, Settings& out) {
     else if (key == "auto") out.automatic = atoi(value) != 0;
     else if (key == "saver") out.saver = atoi(value) != 0;
     else if (key == "compat") out.compat = atoi(value) != 0;
+    else if (key == "overlay") out.overlay = uint32_t(std::clamp(atoi(value), 0, 2));
+    else if (key == "watts") out.watts = std::clamp(strtof(value, nullptr), 0.0f, 500.0f);
     else if (key == "refresh_hz") {
       const float hz = strtof(value, nullptr);
       out.refresh_hz = hz >= 20.0f && hz <= 500.0f ? hz : 0.0f;
@@ -122,9 +125,13 @@ void ConfigWatcher::Reload() {
   Parse(game_.path, next);
   next.refresh_forced = next.refresh_hz != 0.0f;
   if (!next.refresh_forced) next.refresh_hz = detected;
+  // The consumption changes every few seconds: nothing for the log.
+  settings_.watts = next.watts;
+  if (std::exchange(loaded_, true) && settings_ == next) return;
   settings_ = next;
-  Log("settings: enabled=%d auto=%d saver=%d multiplier=%u fps_cap=%.0f refresh=%.2f%s compat=%d", int(next.enabled), int(next.automatic), int(next.saver),
-      next.multiplier, next.fps_cap, double(next.refresh_hz), next.refresh_forced ? " (forced)" : "", int(next.compat));
+  Log("settings: enabled=%d auto=%d saver=%d multiplier=%u fps_cap=%.0f refresh=%.2f%s compat=%d overlay=%u", int(next.enabled),
+      int(next.automatic), int(next.saver), next.multiplier, next.fps_cap, double(next.refresh_hz),
+      next.refresh_forced ? " (forced)" : "", int(next.compat), next.overlay);
 }
 
 const Settings& ConfigWatcher::Poll(uint64_t now_ns) {

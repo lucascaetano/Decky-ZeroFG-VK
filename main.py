@@ -41,10 +41,14 @@ class Plugin:
                     if refresh != self.refresh_hz:
                         decky.logger.info("refresh %.3f Hz", refresh)
                     self.refresh_hz = refresh
-                    self.files.write_refresh(refresh)
                 playing = self.files.games_running()
+                watts = 0.0  # written only for an overlay that shows it: it changes all the time
                 if now_playing := self.files.playing():
                     self.power.add(time.monotonic(), *now_playing, await asyncio.to_thread(read_watts))
+                    if self.settings.for_game(now_playing[0])["overlay"] == 2:
+                        watts = self.power.watts(time.monotonic())
+                if self.refresh_hz or watts:
+                    self.files.write_runtime(self.refresh_hz, watts)
             except OSError as error:
                 decky.logger.warning("refresh: %s", error)
                 playing = False

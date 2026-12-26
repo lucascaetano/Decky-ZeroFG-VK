@@ -34,6 +34,7 @@ else to buy or download.
 - **Live controls.** Turn it on or off, and change the multiplier or the frame limit, while you play.
 - **Settings for each game**, or one set for all of them.
 - **Live readout** of real and shown fps, GPU time, delay and skipped frames.
+- **Overlay in the game**, if you want it: real and shown fps, or those with the mode, the delay and the consumption.
 - **Paced to the screen.** Each frame is planned for a refresh of the display instead of being shown as soon as it is ready. The
   layer measures the real refresh rate where the game lets it.
 - **Says why.** When a game gets no generated frames, the panel tells the likely reason.
@@ -53,7 +54,7 @@ the Odin 3 Portal. What you get depends on the game.
 
 ## Install
 
-1. Download `Decky-ZeroFG-VK-v0.3.0.zip` from the [latest release](https://github.com/sherkovpt/Decky-ZeroFG-VK/releases/latest).
+1. Download `Decky-ZeroFG-VK-v0.4.0.zip` from the [latest release](https://github.com/sherkovpt/Decky-ZeroFG-VK/releases/latest).
 2. In Decky's settings, turn on **Developer mode**.
 3. Go to **Developer → Install Plugin from ZIP File** and pick the file.
 
@@ -68,8 +69,8 @@ the Odin 3 Portal. What you get depends on the game.
 > [!NOTE]
 > **Choose games** adds the plugin to those games' launch options and keeps what is already there. It is needed once per game on
 > SteamOS, and on ArmadaOS versions that do not run plugin wrappers by themselves, such as the 9 November 2026 release. Where the
-> system does it, the button does not appear. To undo it, turn the game off in the same list. While a game runs, the panel also has a
-> **Connect to this game** button.
+> system does it, the button does not appear. To undo it, turn the game off in the same list, or use **Disconnect all**. While a
+> game runs, the panel also has a **Connect to this game** button.
 
 ### Automatic mode
 
@@ -80,6 +81,17 @@ gets no generated frames, as real ones are better.
 **Save battery** keeps the game at the lowest frame rate that still fills the screen: 30 × 4 on 120 Hz, 30 × 3 on 90 Hz and 30 × 2 on
 60 Hz. Controls respond later than with more real frames. How much it saves depends on the game: away from the charger, the panel
 shows the device's consumption in watts, so you can compare.
+
+### Overlay
+
+**Show fps in the game** puts a line in the top right corner, away from Steam's own overlay:
+
+| Choice | Example | Meaning |
+|---|---|---|
+| Fps | `45 → 89 FPS` | Frames the game renders → frames on the screen |
+| Details | `45 → 89 FPS  45×2  29 MS  11.2 W` | The same, frame limit × multiplier, delay, the device's consumption |
+
+The consumption only appears away from the charger. A game that gets no generated frames shows a single number.
 
 ### Best settings by hand
 
@@ -167,7 +179,7 @@ pinned versions.
 ```sh
 bash scripts/build-layer.sh      # bin/aarch64 and bin/x86_64
 npm ci && npm run build          # dist/index.js
-python3 scripts/package.py       # out/Decky-ZeroFG-VK-v0.3.0.zip
+python3 scripts/package.py       # out/Decky-ZeroFG-VK-v0.4.0.zip
 ```
 
 <details>
@@ -183,7 +195,7 @@ python3 tests/e2e.py build/test/test_game                       # plugin → wra
 ```
 
 The layer tests need lavapipe (`mesa-vulkan-drivers`). They cover 2×, 3× and 4×, sRGB, resizing, submits from another thread,
-the game's own `present_id`, a launcher behind the game, the automatic mode, and simulated screens of several refresh rates. 10-bit formats are not covered, as lavapipe does not offer them.
+the game's own `present_id`, a launcher behind the game, the automatic mode, the overlay, and simulated screens of several refresh rates. 10-bit formats are not covered, as lavapipe does not offer them.
 
 </details>
 

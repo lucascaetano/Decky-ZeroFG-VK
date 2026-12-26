@@ -3,12 +3,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <utility>
+
 #include "swapchain.h"
 
 namespace zfgl {
 
 namespace {
-constexpr uint32_t kMaxFiles = 24;
+constexpr uint32_t kMaxFiles = 48;
 template <typename F>
 F Load(const Device& device, const char* name) {
   return reinterpret_cast<F>(device.gdpa(device.handle, name));
@@ -50,7 +52,10 @@ void Swapchain::RecordDump(VkCommandBuffer cmd, uint32_t slot, VkImage image) {
 void Swapchain::WriteDump(uint32_t slot) {
   const char* folder = getenv("ZEROFG_DUMP");
   if (!folder || dump_files_ >= kMaxFiles) return;
-  const std::string path = std::string(folder) + "/gen" + std::to_string(dump_files_++) + ".ppm";
+  WriteImage(std::string(folder) + "/gen" + std::to_string(dump_files_++) + ".ppm", slot);
+}
+
+void Swapchain::WriteImage(const std::string& path, uint32_t slot) {
   FILE* file = fopen(path.c_str(), "wb");
   if (!file) return;
   fprintf(file, "P6 %u %u 255\n", extent_.width, extent_.height);
@@ -76,6 +81,50 @@ void Swapchain::WriteTrace(const Job& job, const Output& output, uint64_t starte
   }
   fputc(10, file);
   fflush(file);
+}
+
+// With ZEROFG_DUMP_PRESENTED: a picture as it goes to the display, the game's own frames included. The commands that made it
+// are submitted already, and it is not presented yet. Slow: it waits for the GPU.
+void Swapchain::DumpPresented(Queue& queue, VkImage image) {
+  const char* folder = getenv("ZEROFG_DUMP");
+  if (!folder || !getenv("ZEROFG_DUMP_PRESENTED") || presented_files_ >= kMaxFiles) return;
+  const VkDevice dev = device_.handle;
+  VkCommandPool pool;
+  VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+  pool_info.queueFamilyIndex = queue.family;
+  device_.CreateCommandPool(dev, &pool_info, nullptr, &pool);
+  VkCommandBuffer cmd;
+  VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+  device_.AllocateCommandBuffers(dev, &allocate, &cmd);
+  device_.set_loader_data(dev, cmd);
+  const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  device_.BeginCommandBuffer(cmd, &begin);
+  constexpr VkPipelineStageFlags kAll = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+  VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+  barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+  barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+  barrier.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+  barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+  barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.image = image;
+  barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  device_.CmdPipelineBarrier(cmd, kAll, kAll, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+  RecordDump(cmd, kSlots, image);
+  std::swap(barrier.oldLayout, barrier.newLayout);
+  barrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+  barrier.dstAccessMask = 0;
+  device_.CmdPipelineBarrier(cmd, kAll, kAll, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+  device_.EndCommandBuffer(cmd);
+  VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  submit.commandBufferCount = 1;
+  submit.pCommandBuffers = &cmd;
+  {
+    std::lock_guard<std::mutex> lock(queue.mutex);
+    device_.QueueSubmit(queue.handle, 1, &submit, VK_NULL_HANDLE);
+    device_.QueueWaitIdle(queue.handle);
+  }
+  WriteImage(std::string(folder) + "/shown" + std::to_string(presented_files_++) + ".ppm", kSlots);
+  device_.DestroyCommandPool(dev, pool, nullptr);
 }
 
 void Swapchain::DestroyDumps() {
