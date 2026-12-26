@@ -15,6 +15,7 @@ struct Settings {
   uint32_t multiplier = 2;  // 1 = passthrough, 2..4
   double fps_cap = 0;       // cap on the game's real frames, 0 = none
   bool automatic = false;   // the layer picks the two above
+  bool saver = false;       // and picks them for the battery: as few real frames as still fill the screen
   float refresh_hz = 0.0f;  // the panel's refresh, 0 = unknown
   bool refresh_forced = false;  // the user's word, not to be measured
   bool compat = false;      // force the engine's portable backend

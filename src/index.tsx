@@ -18,6 +18,7 @@ import { FaForward } from "react-icons/fa";
 
 import { GamesModal } from "./games";
 import { t } from "./strings";
+import { available, check, checking, install, setChecking } from "./update";
 import { addWrapper, hasWrapper, removeWrapper, watchLaunchOptions, writeLaunchOptions } from "./launchOptions";
 
 interface LayerStatus {
@@ -41,6 +42,7 @@ interface LayerStatus {
 interface GameSettings {
   enabled: boolean;
   auto: boolean;
+  saver: boolean;
   multiplier: number;
   fps_cap: number;
   refresh_hz: number;
@@ -59,6 +61,10 @@ interface State {
   own_profile: boolean;
   settings: GameSettings;
   status: LayerStatus | null;
+  /** Why a running game shows nothing yet, or "". */
+  why: string;
+  /** What the device takes from the battery, 0 = unknown. */
+  watts: number;
 }
 
 type AppId = string | null;
@@ -73,6 +79,17 @@ const exportDiagnostics = callable<[], string>("export_diagnostics");
 const CAPS = [0, 20, 24, 30, 36, 40, 45, 48, 60];
 const REFRESHES = [60, 90, 120, 144];
 const POLL_MS = 1500;
+const CHECK_MS = 60 * 60 * 1000;
+const FIRST_CHECK_MS = 30 * 1000;
+
+// Reasons for which the game will not get generated frames, whatever the user waits.
+const REASONS: Record<string, Parameters<typeof t>[0]> = {
+  bits32: "whyBits32",
+  opengl: "whyOpengl",
+  no_vulkan: "whyNoVulkan",
+  not_loaded: "whyNotLoaded",
+  no_picture: "whyNoPicture",
+};
 
 interface Game {
   id: AppId;
@@ -89,12 +106,13 @@ function describe(state: State, game: Game, unlinked: boolean): { label: string;
   if (state.error) return { label: t("problem"), detail: state.error };
   if (!state.installed) return { label: t("problem"), detail: t("notInstalled") };
   if (!game.id) return { label: t("noGame") };
+  const watts = state.watts ? t("watts", { watts: state.watts.toFixed(1) }) : "";
   if (status?.fresh) {
     if (status.state === "unsupported") return { label: t("unsupported"), detail: status.reason };
     if (status.state === "native") {
-      return { label: t("native", { real: Math.round(status.real_fps) }), detail: t("nativeDetail") };
+      return { label: t("native", { real: Math.round(status.real_fps) }), detail: t("nativeDetail") + watts };
     }
-    if (status.state === "passthrough") return { label: t("paused", { real: Math.round(status.real_fps) }) };
+    if (status.state === "passthrough") return { label: t("paused", { real: Math.round(status.real_fps) }) + watts };
     const mode = status.auto ? `${t("autoMode", { cap: Math.round(status.fps_cap), multiplier: status.multiplier })} · ` : "";
     return {
       label: t("active", { real: Math.round(status.real_fps), shown: Math.round(status.shown_fps) }),
@@ -104,11 +122,14 @@ function describe(state: State, game: Game, unlinked: boolean): { label: string;
         gpu: Math.round(status.gpu_ms),
         latency: Math.round(status.latency_ms),
         skipped: status.skipped,
-      }),
+      }) + watts,
     };
   }
   if (!settings.enabled) return { label: t("off") };
   if (unlinked) return { label: t("unlinked"), detail: t("unlinkedDetail") };
+  const reason = REASONS[state.why];
+  if (reason) return { label: t("noFrames"), detail: t(reason) };
+  if (state.why) return { label: t(state.why === "waiting" ? "waiting" : "restart") };
   return { label: t(status ? "waiting" : "restart") };
 }
 
@@ -154,6 +175,7 @@ function Content() {
   const [game, setGame] = useState<Game>(runningGame);
   const [state, setState] = useState<State | null>(null);
   const [options, setOptions] = useState<string | null>(null);
+  const [looks, setLooks] = useState(checking);
   // Answers to polls sent before a change would show the old value for a moment.
   const generation = useRef(0);
 
@@ -221,6 +243,7 @@ function Content() {
   };
 
   const { settings } = state;
+  const update = looks ? available(state.version) : null;
   const known = manual && game.id !== null && options !== null;
   const linked = known && hasWrapper(options);
   const status = describe(state, game, known && !linked);
@@ -238,6 +261,18 @@ function Content() {
         <PanelSectionRow>
           <Field label={status.label} description={status.detail} focusable highlightOnFocus />
         </PanelSectionRow>
+        {update && (
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              disabled={game.id !== null}
+              description={t(game.id ? "updateLater" : "updateHint", { version: state.version })}
+              onClick={() => void install(update).catch((error) => toaster.toast({ title: "ZeroFG", body: String(error) }))}
+            >
+              {t("update", { version: update.version })}
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
         <PanelSectionRow>
           <ToggleField
             label={t("generate")}
@@ -273,6 +308,17 @@ function Content() {
             onChange={(value) => change("auto", value)}
           />
         </PanelSectionRow>
+        {settings.auto && (
+          <PanelSectionRow>
+            <ToggleField
+              label={t("saver")}
+              description={t("saverHint")}
+              checked={settings.saver}
+              disabled={!settings.enabled}
+              onChange={(value) => change("saver", value)}
+            />
+          </PanelSectionRow>
+        )}
         {!settings.auto && (
           <PanelSectionRow>
             <SliderField
@@ -386,6 +432,17 @@ function Content() {
           </ButtonItem>
         </PanelSectionRow>
         <PanelSectionRow>
+          <ToggleField
+            label={t("updateCheck")}
+            description={t("updateCheckHint")}
+            checked={looks}
+            onChange={(value) => {
+              setChecking(value);
+              setLooks(value);
+            }}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
           <ButtonItem layout="below" description={`v${state.version}`} onClick={() => void run(reinstall(game.id))}>
             {t("reinstall")}
           </ButtonItem>
@@ -395,9 +452,26 @@ function Content() {
   );
 }
 
-export default definePlugin(() => ({
-  name: "Decky-ZeroFG-VK",
-  titleView: <div className={staticClasses.Title}>ZeroFG</div>,
-  content: <Content />,
-  icon: <FaForward />,
-}));
+async function lookForUpdate() {
+  try {
+    const release = await check((await getState(null)).version);
+    if (release) toaster.toast({ title: "ZeroFG", body: t("updateNew", { version: release.version }) });
+  } catch (error) {
+    console.warn("ZeroFG: no answer about new versions", error);
+  }
+}
+
+export default definePlugin(() => {
+  const first = setTimeout(() => void lookForUpdate(), FIRST_CHECK_MS);
+  const timer = setInterval(() => void lookForUpdate(), CHECK_MS);
+  return {
+    name: "Decky-ZeroFG-VK",
+    titleView: <div className={staticClasses.Title}>ZeroFG</div>,
+    content: <Content />,
+    icon: <FaForward />,
+    onDismount() {
+      clearTimeout(first);
+      clearInterval(timer);
+    },
+  };
+});

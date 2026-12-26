@@ -33,9 +33,15 @@ class AutoTuner {
   static constexpr double kHeld = 0.95, kHeldNative = 0.97, kMostSkipped = 0.5;
   static constexpr double kLeastFps = 23.5;
 
-  static std::vector<Mode> Modes(double refresh_hz) {
+  static std::vector<Mode> Modes(double refresh_hz, bool saver = false) {
     std::vector<Mode> modes = {{0, 1}, {refresh_hz / 2, 2}};
     for (uint32_t n = 3; n <= 4 && refresh_hz / n >= kLeastFps; ++n) modes.push_back({refresh_hz / n, n});
+    // For the battery only the last one that fills the screen, however much more the game could do.
+    if (saver) {
+      modes = {modes.back()};
+      if (modes[0].multiplier > 2) modes.push_back({modes[0].cap, 2});
+      return modes;
+    }
     // Three generated frames take their GPU time too: the same limit with one, for a game that is slower than that.
     if (modes.back().multiplier == 4) modes.push_back({refresh_hz / 4, 2});
     return modes;
@@ -46,17 +52,21 @@ class AutoTuner {
 
   // One real frame, presented at `now` (after the wait for the limit), with the generated frames its pair had to leave out.
   // Gives true when mode() changed.
-  bool Observe(uint64_t now, double refresh_hz, uint32_t skipped) {
+  bool Observe(uint64_t now, double refresh_hz, uint32_t skipped, bool saver = false) {
     if (refresh_hz <= 0) refresh_hz = 60;
+    if (saver != saver_) {
+      saver_ = saver;
+      refresh_hz_ = 0;
+    }
     if (refresh_hz != refresh_hz_) {
       const bool decimals = std::abs(refresh_hz - refresh_hz_) < 0.01 * refresh_hz;
       const size_t before = modes_.size();
       refresh_hz_ = refresh_hz;
-      modes_ = Modes(refresh_hz);
+      modes_ = Modes(refresh_hz, saver);
       if (decimals && modes_.size() == before) return Observe(now, refresh_hz, skipped);  // the same modes, better measured
       tries_.assign(modes_.size(), {now + kFirstWaitNs, kFirstWaitNs});
-      tries_[0].wait_ns = kNativeWaitNs;
-      Enter(1, now, false);
+      if (!saver) tries_[0].wait_ns = kNativeWaitNs;
+      Enter(saver ? 0 : 1, now, false);
       last_ns_ = now;
       return true;
     }
@@ -84,7 +94,7 @@ class AutoTuner {
         // It holds, but the next one up has to wait for its turn: one step at a time.
         if (level_) tries_[level_ - 1].next_ns = std::max(tries_[level_ - 1].next_ns, now + kFirstWaitNs);
       }
-      if (now - entered_ns_ > kProvenNs) tries_[level_].wait_ns = level_ ? kFirstWaitNs : kNativeWaitNs;
+      if (now - entered_ns_ > kProvenNs) tries_[level_].wait_ns = native ? kNativeWaitNs : kFirstWaitNs;
       if (!level_ || now < tries_[level_ - 1].next_ns) return false;
       Enter(level_ - 1, now, true);
       return true;
@@ -125,7 +135,7 @@ class AutoTuner {
   std::vector<Mode> modes_ = Modes(60);
   std::vector<Try> tries_;
   size_t level_ = 1;
-  bool trial_ = false;
+  bool trial_ = false, saver_ = false;
   uint32_t good_ = 0, bad_ = 0, frames_ = 0, skipped_ = 0;
   uint64_t last_ns_ = 0, entered_ns_ = 0, settled_ns_ = 0, window_ns_ = 0;
 };

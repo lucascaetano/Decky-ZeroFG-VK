@@ -49,6 +49,7 @@ CASES = [
     # On 90 Hz a game of about 35 fps goes to 30 x3; on 60 Hz one of 60 needs nothing.
     ("auto", ["--fps", "35", "--present-id2"], {"auto": 1, "refresh_hz": 0},
      {"ratio": 3, "least": 0.6, "display_hz": 90, "system_hz": 60, "refresh": 90, "fps": 30, "settled": False, "frames": 330}),
+    ("auto-saver", ["--fps", "60"], {"auto": 1, "saver": 1}, {"ratio": 2, "least": 0.6, "fps": 30, "settled": False, "frames": 330}),
     ("auto-native", ["--fps", "60"], {"auto": 1}, {"state": "native", "frames": 700}),
     ("x2-cap", ["--fps", "0"], {"multiplier": 2, "fps_cap": 30}, {"ratio": 2, "fps": 30}),
     ("x2-no-refresh", ["--fps", "30"], {"multiplier": 2, "refresh_hz": 0}, {"ratio": 2}),

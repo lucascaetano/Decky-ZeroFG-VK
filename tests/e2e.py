@@ -16,7 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "py_modules"))
 
-from zerofg_vk import Files, Settings  # noqa: E402
+from zerofg_vk import Files, Settings, running  # noqa: E402
 
 APPID = "480"
 
@@ -48,6 +48,18 @@ def main():
             sys.exit(f"never {what}: {files.status(APPID)}\n{process.communicate()[0]}\n{files.read_log()}")
 
         expect("generating", lambda s: s["state"] == "active" and s["shown_fps"] > 1.5 * s["real_fps"])
+        # What the plugin would find in this game's processes if no status came, and in one that uses no Vulkan.
+        later = time.time() + 2 * running.PATIENCE_S
+        found = running.inspect(APPID), running.inspect(APPID, now=later), running.inspect("481")
+        if found != (running.WAITING, running.NO_PICTURE, running.NOT_STARTED):
+            sys.exit(f"wrong reasons: {found}")
+        sleeper = subprocess.Popen([str(files.wrapper), "sleep", "30"], env=env | {"SteamAppId": "482"})
+        time.sleep(0.5)
+        reason = running.inspect("482", now=later)
+        sleeper.kill()
+        if reason != running.NO_VULKAN:
+            sys.exit(f"wrong reason without Vulkan: {reason}")
+        seen.append("reasons: right")
         settings.set_profile(APPID, "test", True)
         settings.set(APPID, "enabled", False)
         files.write_settings(settings)

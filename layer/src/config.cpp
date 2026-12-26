@@ -103,6 +103,7 @@ void ConfigWatcher::Parse(const std::string& path, Settings& out) {
     else if (key == "multiplier") out.multiplier = uint32_t(std::clamp(atoi(value), 1, 4));
     else if (key == "fps_cap") out.fps_cap = std::clamp(atoi(value), 0, 240);
     else if (key == "auto") out.automatic = atoi(value) != 0;
+    else if (key == "saver") out.saver = atoi(value) != 0;
     else if (key == "compat") out.compat = atoi(value) != 0;
     else if (key == "refresh_hz") {
       const float hz = strtof(value, nullptr);
@@ -122,7 +123,7 @@ void ConfigWatcher::Reload() {
   next.refresh_forced = next.refresh_hz != 0.0f;
   if (!next.refresh_forced) next.refresh_hz = detected;
   settings_ = next;
-  Log("settings: enabled=%d auto=%d multiplier=%u fps_cap=%.0f refresh=%.2f%s compat=%d", int(next.enabled), int(next.automatic),
+  Log("settings: enabled=%d auto=%d saver=%d multiplier=%u fps_cap=%.0f refresh=%.2f%s compat=%d", int(next.enabled), int(next.automatic), int(next.saver),
       next.multiplier, next.fps_cap, double(next.refresh_hz), next.refresh_forced ? " (forced)" : "", int(next.compat));
 }
 

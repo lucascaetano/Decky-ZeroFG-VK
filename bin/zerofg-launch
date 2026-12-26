@@ -36,6 +36,8 @@ if [[ -n $appid && -f $config/default.conf ]]; then
     fi
     rm -f "$cache/status-$appid.json"
     export ZEROFG_VK=1
+    printf -v ZEROFG_STARTED '%(%s)T' -1 # for the plugin, which looks at the game's processes when no picture comes
+    export ZEROFG_STARTED
     export ZEROFG_CONFIG=$settings
     export ZEROFG_RUNTIME=$cache/runtime.conf
     export ZEROFG_STATUS=$cache/status-$appid.json

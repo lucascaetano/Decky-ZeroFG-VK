@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Decky-ZeroFG-VK">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1220"/>
+      <stop offset="1" stop-color="#132238"/>
+    </linearGradient>
+    <linearGradient id="real" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2dd4bf"/>
+      <stop offset="1" stop-color="#38bdf8"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="56" fill="url(#bg)"/>
+  <!-- The generated frame between two rendered ones. -->
+  <rect x="30" y="84" width="88" height="88" rx="16" fill="url(#real)"/>
+  <rect x="138" y="84" width="88" height="88" rx="16" fill="url(#real)"/>
+  <rect x="74" y="64" width="108" height="128" rx="20" fill="#0f2a33" stroke="#2dd4bf" stroke-width="7" stroke-dasharray="17 12"/>
+  <path d="M106 98l30 30-30 30zM136 98l30 30-30 30z" fill="#2dd4bf"/>
+</svg>

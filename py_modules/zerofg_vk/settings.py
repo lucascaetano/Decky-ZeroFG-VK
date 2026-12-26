@@ -11,6 +11,7 @@ DEFAULTS = {
     "enabled": False,
     # The layer picks the multiplier and the cap as the game needs. The two below are for when it does not.
     "auto": True,
+    "saver": False,  # it then picks for the battery
     "multiplier": 2,
     "fps_cap": 0,  # cap on the frames the game renders, 0 = none
     "refresh_hz": 0,  # 0 = read from gamescope

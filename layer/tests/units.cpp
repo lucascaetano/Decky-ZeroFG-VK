@@ -116,6 +116,7 @@ struct Played {
   AutoTuner tuner;
   double seconds = 0, shown = 0;
   int changes = 0;
+  bool saver = false;
   std::map<std::string, double> time;  // seconds in each mode
 };
 
@@ -128,7 +129,7 @@ static void Play(Played& p, double hz, double seconds, const std::function<doubl
     if (mode.cap) fps = std::min(fps, mode.cap);
     p.seconds += 1 / fps;
     p.time[std::to_string(int(std::lround(mode.cap))) + "x" + std::to_string(mode.multiplier)] += 1 / fps;
-    p.changes += p.tuner.Observe(uint64_t(1e12 + p.seconds * 1e9), hz, 0);
+    p.changes += p.tuner.Observe(uint64_t(1e12 + p.seconds * 1e9), hz, 0, p.saver);
   }
 }
 
@@ -180,6 +181,27 @@ static void TestTuner() {
     EXPECT(Name(p.tuner) == "40x3", "before the decimals: %s", Name(p.tuner).c_str());
     Play(p, 120, 1, [](double, uint32_t) { return 50.0; });
     EXPECT(Name(p.tuner) == "40x3" && p.changes == changes && p.tuner.mode().cap == 40, "after the decimals: %s", Name(p.tuner).c_str());
+  }
+  // For the battery: the fewest real frames that fill the screen, also when the game could do more, and no trials of others.
+  const struct { double hz, fps; const char* mode; } savers[] = {
+      {60, 200, "30x2"}, {90, 200, "30x3"}, {120, 300, "30x4"}, {120, 85, "30x4"}, {120, 22, "30x2"}, {144, 100, "36x4"}};
+  for (const auto& c : savers) {
+    Played p;
+    p.saver = true;
+    Play(p, c.hz, 300, [&](double, uint32_t) { return c.fps; });
+    EXPECT(p.time[c.mode] > 280, "saver, %.0f Hz, %.0f fps: %.0f of 300 s in %s", c.hz, c.fps, p.time[c.mode], c.mode);
+  }
+  {
+    // Turned on and off while playing.
+    Played p;
+    const auto most = [](double, uint32_t) { return 85.0; };
+    Play(p, 120, 5, most);
+    p.saver = true;
+    Play(p, 120, 1, most);
+    EXPECT(Name(p.tuner) == "30x4", "saver on: %s", Name(p.tuner).c_str());
+    p.saver = false;
+    Play(p, 120, 1, most);
+    EXPECT(Name(p.tuner) == "60x2", "saver off: %s", Name(p.tuner).c_str());
   }
   {
     // Loads say nothing about the game.

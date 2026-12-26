@@ -112,9 +112,28 @@ class Files:
         data["fresh"] = age < STATUS_FRESH_S or data.get("state") == "unsupported"
         return data
 
+    def playing(self, now=None):
+        """The id and status of the game that shows a picture right now, or None."""
+        now = time.time() if now is None else now
+        try:
+            times = [(path.stat().st_mtime, path) for path in self.cache.glob("status-*.json")]
+        except OSError:
+            return None
+        if not times or now - max(times)[0] >= STATUS_FRESH_S:
+            return None
+        appid = max(times)[1].stem.removeprefix("status-")
+        status = self.status(appid, now)
+        return (appid, status) if status else None
+
     def games_running(self, now=None):
         now = time.time() if now is None else now
         return any(now - path.stat().st_mtime < 60 for path in self.cache.glob("status-*.json"))
+
+    def write_log(self, text):
+        """A line of the plugin's own, among the layer's."""
+        self.cache.mkdir(parents=True, exist_ok=True)
+        with open(self.log, "a", encoding="utf-8") as file:
+            file.write(f"[zerofg-plugin] {time.strftime('%Y-%m-%d %H:%M:%S')} {text}\n")
 
     def read_log(self, lines=60):
         try:
@@ -124,7 +143,7 @@ class Files:
 
     # ---- for a problem report ----
 
-    def write_diagnostics(self, version, settings, refresh_hz, gamescope=""):
+    def write_diagnostics(self, version, settings, refresh_hz, gamescope="", extra=()):
         """Puts all that a problem report needs in one text file in the home. Returns its path."""
         def read(path):
             try:
@@ -142,6 +161,7 @@ class Files:
             f"gamescope: {gamescope}",
             f"settings: {json.dumps({'default': settings.default, 'games': settings.games})}",
         ]
+        parts += extra
         for path in sorted(self.cache.glob("status-*.json")):
             parts.append(f"last status, {path.stem.removeprefix('status-')}: {read(path)}")
         parts += ["", "== layer.log", "\n".join(read(self.log).splitlines()[-2000:]) or "(empty)"]

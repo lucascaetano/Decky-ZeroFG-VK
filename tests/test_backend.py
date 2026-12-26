@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -15,7 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "py_modules")]
 
-from zerofg_vk import DEFAULTS, Files, Settings  # noqa: E402
+from zerofg_vk import DEFAULTS, Files, PowerLog, Settings, read_watts, running  # noqa: E402
 from zerofg_vk.refresh import clean_environment, describe_atoms, detect_refresh, parse_refresh  # noqa: E402
 from zerofg_vk.settings import render  # noqa: E402
 
@@ -123,7 +124,7 @@ class FilesTest(Case):
         self.settings.set(None, "enabled", True)
         self.files.write_settings(self.settings)
         self.assertIn("multiplier=4\n", (games / "570.conf").read_text())
-        self.assertIn("enabled=1\nauto=1\nmultiplier=2\n", (games / "730.conf").read_text())
+        self.assertIn("enabled=1\nauto=1\nsaver=0\nmultiplier=2\n", (games / "730.conf").read_text())
 
     def test_status_gets_old(self):
         self.files.cache.mkdir(parents=True)
@@ -191,7 +192,8 @@ class WrapperTest(Case):
         self.assertEqual(added["DXVK_HDR"], "0")
         self.assertEqual(Path(added["ZEROFG_CONFIG"]).read_text(), render(self.settings.default))
         self.assertTrue(added["ZEROFG_STATUS"].endswith("/status-570.json"))
-        self.assertRegex(self.files.read_log(), r"^\[zerofg-launch\] \d{4}-\S+ \S+ game 570: enabled=1 auto=1 multiplier=2 ")
+        self.assertAlmostEqual(int(added["ZEROFG_STARTED"]), time.time(), delta=5)
+        self.assertRegex(self.files.read_log(), r"^\[zerofg-launch\] \d{4}-\S+ \S+ game 570: enabled=1 auto=1 saver=0 multiplier=2 ")
         # A profile made while the game runs reaches the file it reads.
         self.settings.set_profile("570", "", True)
         self.settings.set("570", "multiplier", 3)
@@ -223,6 +225,104 @@ class WrapperTest(Case):
         self.assertEqual((done.stdout, done.returncode), ("a b||*|", 7))
 
 
+class RunningTest(Case):
+    def setUp(self):
+        super().setUp()
+        self.proc = self.home.parent / "proc"
+        self.proc.mkdir()
+
+    def process(self, pid, appid="570", started=1000, libraries=(), bits=2):
+        folder = self.proc / str(pid)
+        folder.mkdir()
+        environment = {"HOME": "/home/deck"}
+        if appid:
+            environment |= {"ZEROFG_STATUS": f"/home/deck/.cache/decky-zerofg-vk/status-{appid}.json", "ZEROFG_STARTED": str(started)}
+        (folder / "environ").write_bytes(b"".join(f"{key}={value}\0".encode() for key, value in environment.items()))
+        maps = ["55d0c000-55d0d000 r--p 00000000 00:00 0", "7ffc0000-7ffc1000 rw-p 00000000 00:00 0      [stack]"]
+        for library in libraries:
+            maps.append(f"7f000000-7f001000 r-xp 00000000 08:01 1234      {library}")
+            file = folder / "root" / library.lstrip("/")
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(b"\x7fELF" + bytes([bits]))
+        (folder / "maps").write_text("\n".join(maps) + "\n")
+
+    def why(self, now=2000):
+        return running.inspect("570", self.proc, now)
+
+    def test_a_game_without_the_plugin(self):
+        (self.proc / "self").mkdir()
+        self.process(1, appid=None, libraries=["/usr/lib/libvulkan.so.1"])
+        self.process(2, appid="1570", libraries=["/usr/lib/libvulkan.so.1"])
+        self.assertEqual(self.why(), running.NOT_STARTED)
+
+    def test_a_game_that_starts_gets_time(self):
+        self.process(1, started=1990)
+        self.assertEqual(self.why(), running.WAITING)
+        self.assertEqual(self.why(now=2100), running.NO_VULKAN)
+
+    def test_the_reasons(self):
+        layer, vulkan, opengl = "/home/deck/x y/libVkLayer_ZEROFG.so", "/usr/lib/libvulkan.so.1.4.303", "/usr/lib/libGL.so.1"
+        for libraries, reason in (
+            ([], running.NO_VULKAN),
+            ([opengl], running.OPENGL),
+            ([opengl, vulkan], running.NOT_LOADED),
+            ([opengl, vulkan, layer], running.NO_PICTURE),
+        ):
+            with self.subTest(reason):
+                self.process(1)
+                self.process(2, libraries=libraries)
+                self.assertEqual(self.why(), reason)
+                for pid in ("1", "2"):
+                    shutil.rmtree(self.proc / pid)
+
+    def test_a_32_bit_game_with_a_64_bit_helper(self):
+        self.process(1, libraries=["/usr/lib/libvulkan.so.1", "/x/libVkLayer_ZEROFG.so"])
+        self.process(2, libraries=["/usr/lib/i386-linux-gnu/libvulkan.so.1"], bits=1)
+        self.assertEqual(self.why(), running.BITS32)
+
+
+class PowerTest(Case):
+    def supply(self, name, **values):
+        folder = self.home / "supplies" / name
+        folder.mkdir(parents=True, exist_ok=True)
+        for key, value in values.items():
+            (folder / key).write_text(f"{value}\n")
+
+    def watts(self):
+        return read_watts(self.home / "supplies")
+
+    def test_the_devices_battery_is_read(self):
+        self.assertIsNone(self.watts())
+        self.supply("AC", type="Mains", online=0)
+        self.supply("a-controller", type="Battery", scope="Device", status="Discharging", power_now=1000000)
+        self.assertIsNone(self.watts())
+        self.supply("bat", type="Battery", status="Discharging", current_now=-1500000, voltage_now=8000000)
+        self.assertAlmostEqual(self.watts(), 12)
+        self.supply("bat", power_now=9500000)
+        self.assertAlmostEqual(self.watts(), 9.5)
+        self.supply("bat", status="Charging")
+        self.assertIsNone(self.watts())
+
+    def test_each_mode_has_its_mean(self):
+        log = PowerLog()
+        fast = {"state": "active", "multiplier": 2, "fps_cap": 59.8, "real_fps": 60, "shown_fps": 120}
+        saver = {"state": "active", "multiplier": 4, "fps_cap": 29.9, "real_fps": 30, "shown_fps": 118}
+        for second in range(0, 100, 2):
+            log.add(second, "570", fast, 12.0)
+        self.assertAlmostEqual(log.watts(99), 12)
+        for second in range(100, 200, 2):
+            # What the meter says right after the change still belongs to the mode before.
+            log.add(second, "570", saver, 12.0 if second < 110 else 8.0)
+        self.assertAlmostEqual(log.watts(199), 8)
+        self.assertEqual(log.watts(300), 0)
+        self.assertEqual(
+            [line.split(" over ")[0] for line in log.report()], ["power, 570, 60 x2: 12.00 W", "power, 570, 30 x4: 8.00 W"]
+        )
+        self.assertTrue(log.report()[1].endswith("30 -> 118 fps"))
+        log.add(200, "570", saver, None)
+        self.assertEqual(log.watts(200), 0)
+
+
 class PluginTest(Case):
     def test_the_calls_of_the_interface(self):
         import logging
@@ -250,6 +350,8 @@ class PluginTest(Case):
             self.assertNotIn("name", state["settings"])
             self.assertFalse((await plugin.get_state(None))["settings"]["enabled"])
             json.dumps(state)
+            self.assertIn(state["why"], ("", running.NOT_STARTED))
+            self.assertEqual(state["watts"], 0)
             self.assertTrue((self.home / await plugin.export_diagnostics()).is_file())
             await plugin._unload()
             await plugin._uninstall()

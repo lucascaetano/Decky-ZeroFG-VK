@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
+import time
 from pathlib import Path
 
 import decky
-from zerofg_vk import Files, Settings, describe_atoms, detect_refresh
+from zerofg_vk import Files, PowerLog, Settings, describe_atoms, detect_refresh, read_watts, running
 
 PLAYING_S, IDLE_S = 2, 15
+INSPECT_S = 5
 
 
 class Plugin:
@@ -14,6 +16,9 @@ class Plugin:
         self.settings = Settings(Path(decky.DECKY_PLUGIN_SETTINGS_DIR) / "settings.json")
         self.refresh_hz = 0.0
         self.error = ""
+        self.power = PowerLog()
+        self.inspected = (None, 0.0, "")  # the game, when, and what was found
+        self.told = None
         self._install()
         self.watcher = asyncio.create_task(self._watch_refresh())
 
@@ -38,10 +43,31 @@ class Plugin:
                     self.refresh_hz = refresh
                     self.files.write_refresh(refresh)
                 playing = self.files.games_running()
+                if now_playing := self.files.playing():
+                    self.power.add(time.monotonic(), *now_playing, await asyncio.to_thread(read_watts))
             except OSError as error:
                 decky.logger.warning("refresh: %s", error)
                 playing = False
             await asyncio.sleep(PLAYING_S if playing else IDLE_S)
+
+    async def _why(self, appid, status):
+        """Why a running game shows no generated frames yet: one of the words of zerofg_vk.running, or ""."""
+        if not appid or (status and status["fresh"]) or not self.settings.for_game(appid)["enabled"]:
+            return ""
+        game, when, found = self.inspected
+        if game != appid or time.monotonic() - when > INSPECT_S:
+            try:
+                found = await asyncio.to_thread(running.inspect, appid)
+            except OSError as error:
+                decky.logger.warning("inspect: %s", error)
+                found = ""
+            if status and found in (running.OPENGL, running.NO_VULKAN, running.NOT_LOADED, running.NO_PICTURE):
+                found = running.WAITING  # it did show a picture before
+            self.inspected = (appid, time.monotonic(), found)
+            if found in running.PROBLEMS and self.told != (appid, found):
+                self.told = (appid, found)
+                self.files.write_log(f"game {appid} runs without generated frames: {found}")
+        return found
 
     async def _unload(self):
         self.watcher.cancel()
@@ -52,6 +78,7 @@ class Plugin:
     # ---- called by the interface ----
 
     async def get_state(self, appid=None):
+        status = self.files.status(appid) if appid else None
         return {
             "version": decky.DECKY_PLUGIN_VERSION,
             "installed": self.files.installed(),
@@ -61,7 +88,9 @@ class Plugin:
             "refresh_hz": self.refresh_hz,
             "own_profile": str(appid) in self.settings.games,
             "settings": {key: value for key, value in self.settings.for_game(appid).items() if key != "name"},
-            "status": self.files.status(appid) if appid else None,
+            "status": status,
+            "why": await self._why(appid, status),
+            "watts": self.power.watts(time.monotonic()) if appid else 0.0,
         }
 
     async def set_setting(self, appid, key, value):
@@ -83,5 +112,5 @@ class Plugin:
 
     async def export_diagnostics(self):
         gamescope = await asyncio.to_thread(describe_atoms)
-        path = self.files.write_diagnostics(decky.DECKY_PLUGIN_VERSION, self.settings, self.refresh_hz, gamescope)
+        path = self.files.write_diagnostics(decky.DECKY_PLUGIN_VERSION, self.settings, self.refresh_hz, gamescope, self.power.report())
         return path.name

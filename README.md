@@ -30,11 +30,13 @@ else to buy or download.
 - **2×, 3× and 4× frame generation** for Vulkan games, including Windows games that run through DXVK or VKD3D-Proton.
 - **Automatic mode.** It finds the frame limit and multiplier that fill the screen evenly, and follows the game as scenes get
   heavier or lighter.
+- **Battery saver.** Fewer real frames, and generated ones to fill the screen. The panel shows what the device consumes.
 - **Live controls.** Turn it on or off, and change the multiplier or the frame limit, while you play.
 - **Settings for each game**, or one set for all of them.
 - **Live readout** of real and shown fps, GPU time, delay and skipped frames.
 - **Paced to the screen.** Each frame is planned for a refresh of the display instead of being shown as soon as it is ready. The
   layer measures the real refresh rate where the game lets it.
+- **Says why.** When a game gets no generated frames, the panel tells the likely reason.
 - **No root, no system files.** Everything is installed in your home folder.
 
 ## Compatibility
@@ -51,7 +53,7 @@ the Odin 3 Portal. What you get depends on the game.
 
 ## Install
 
-1. Download `Decky-ZeroFG-VK-v0.2.0.zip` from the [latest release](https://github.com/sherkovpt/Decky-ZeroFG-VK/releases/latest).
+1. Download `Decky-ZeroFG-VK-v0.3.0.zip` from the [latest release](https://github.com/sherkovpt/Decky-ZeroFG-VK/releases/latest).
 2. In Decky's settings, turn on **Developer mode**.
 3. Go to **Developer → Install Plugin from ZIP File** and pick the file.
 
@@ -75,6 +77,10 @@ It uses the modes of the table below and starts with 2×. When the game does not
 Now and then it tries a better one for a second or two, more rarely each time that fails. A game that fills the screen by itself
 gets no generated frames, as real ones are better.
 
+**Save battery** keeps the game at the lowest frame rate that still fills the screen: 30 × 4 on 120 Hz, 30 × 3 on 90 Hz and 30 × 2 on
+60 Hz. Controls respond later than with more real frames. How much it saves depends on the game: away from the charger, the panel
+shows the device's consumption in watts, so you can compare.
+
 ### Best settings by hand
 
 | Screen | Limit the game to | Multiplier |
@@ -97,6 +103,7 @@ gets no generated frames, as real ones are better.
 ## Limitations
 
 - OpenGL games are not supported.
+- 32-bit games are not supported where the system runs them with 32-bit Vulkan, as Proton can do on SteamOS. The panel says so.
 - HDR is not supported, and is turned off by default in games that use frame generation. That includes the Steam Deck OLED.
 - Flatpak apps, which include many emulators, do not see the layer.
 - The whole picture is interpolated, HUD included, so moving text can shimmer.
@@ -113,6 +120,7 @@ The panel tells you what is happening in the running game. **Advanced → Show t
 | "Not connected to this game yet" | Press **Connect to this game**, then restart the game |
 | The frame rate changes now and then | **Automatic** is trying a better mode. Turn it off to keep one |
 | "Restart the game…" even after a restart | Open the log. Empty: the plugin was not started. Only `[zerofg-launch]` lines: the game does not use Vulkan, or did not load the layer |
+| "No generated frames in this game" | The likely reason is shown below it |
 | "Not possible in this game" | The reason is shown below it |
 | Many skipped frames | The GPU cannot keep up: use **Automatic**, or lower the limit, the multiplier or the resolution |
 | The wrong refresh rate | Set it in **Advanced → Screen refresh** |
@@ -120,6 +128,9 @@ The panel tells you what is happening in the running game. **Advanced → Show t
 | The game does not start | Turn off **Generate frames** for it and [open an issue](https://github.com/sherkovpt/Decky-ZeroFG-VK/issues) with the diagnostics file |
 
 To start a game without the layer, use `DISABLE_ZEROFG_VK=1 %command%` as its launch options.
+
+**Updating:** the panel tells when there is a new version, and Decky installs it after asking you. For that the plugin asks GitHub
+once a day which version is the latest. Turn it off in **Advanced → Look for new versions**.
 
 **Uninstalling:** Decky removes the layer. Where games are connected by hand, a small launch script stays behind and does
 nothing: without it, those games would not start.
@@ -156,7 +167,7 @@ pinned versions.
 ```sh
 bash scripts/build-layer.sh      # bin/aarch64 and bin/x86_64
 npm ci && npm run build          # dist/index.js
-python3 scripts/package.py       # out/Decky-ZeroFG-VK-v0.2.0.zip
+python3 scripts/package.py       # out/Decky-ZeroFG-VK-v0.3.0.zip
 ```
 
 <details>
@@ -164,7 +175,7 @@ python3 scripts/package.py       # out/Decky-ZeroFG-VK-v0.2.0.zip
 
 ```sh
 python3 -m unittest discover tests                              # backend and wrapper
-npm test                                                        # launch options and game list
+npm test                                                        # launch options, game list, updates
 bash scripts/build-layer.sh --test
 python3 layer/tests/run.py build/test --validation <folder>     # correctness, with the Khronos validation layers
 python3 layer/tests/run.py build/test                           # pacing

@@ -314,7 +314,7 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
   ++real_count_;
   const VkResult result = generate ? Generate(queue, info, settings, now) : Passthrough(queue, info);
   if (automatic && !probing_ && (generate || native) &&
-      tuner_.Observe(now, double(settings.refresh_hz), std::exchange(pair_skipped_, 0))) {
+      tuner_.Observe(now, double(settings.refresh_hz), std::exchange(pair_skipped_, 0), settings.saver)) {
     const AutoTuner::Mode& mode = tuner_.mode();
     if (mode.multiplier == 1) Log("auto: no generated frames, the game did %.1f fps", tuner_.fps());
     else Log("auto: %.4g fps x%u for %.4g Hz, the game did %.1f", mode.cap, mode.multiplier, double(settings.refresh_hz), tuner_.fps());
