@@ -3,6 +3,7 @@
 
 import json
 import platform
+import re
 import shlex
 import shutil
 import time
@@ -82,6 +83,17 @@ class Files:
     def launch_wrapper(self):
         """The wrapper as launch options need it written."""
         return shlex.quote(str(self.wrapper))
+
+    def launch_options_plugin(self):
+        """Whether the plugin Decky Launch Options is installed, so that the ~/.dlo/run it puts in games is of use.
+
+        That script names the plugin's own run.py, and stays in the home when the plugin goes.
+        """
+        try:
+            script = (self.home / ".dlo/run").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        return any(Path(path).is_file() for path in re.findall(r'"(/[^"]*/run\.py)"', script))
 
     # ---- the settings the layer reads ----
 

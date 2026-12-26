@@ -54,7 +54,7 @@ the Odin 3 Portal. What you get depends on the game.
 
 ## Install
 
-1. Download `Decky-ZeroFG-VK-v0.4.0.zip` from the [latest release](https://github.com/sherkovpt/Decky-ZeroFG-VK/releases/latest).
+1. Download `Decky-ZeroFG-VK-v0.4.1.zip` from the [latest release](https://github.com/sherkovpt/Decky-ZeroFG-VK/releases/latest).
 2. In Decky's settings, turn on **Developer mode**.
 3. Go to **Developer → Install Plugin from ZIP File** and pick the file.
 
@@ -136,6 +136,7 @@ The panel tells you what is happening in the running game. **Advanced → Show t
 | "Not possible in this game" | The reason is shown below it |
 | Many skipped frames | The GPU cannot keep up: use **Automatic**, or lower the limit, the multiplier or the resolution |
 | The wrong refresh rate | Set it in **Advanced → Screen refresh** |
+| `~/.dlo/run` in the launch options | It belongs to the plugin Decky Launch Options. If you removed that plugin, connect and disconnect the game in **Choose games** to clear it |
 | Broken picture | Turn on **Compatibility mode** |
 | The game does not start | Turn off **Generate frames** for it and [open an issue](https://github.com/sherkovpt/Decky-ZeroFG-VK/issues) with the diagnostics file |
 
@@ -179,7 +180,7 @@ pinned versions.
 ```sh
 bash scripts/build-layer.sh      # bin/aarch64 and bin/x86_64
 npm ci && npm run build          # dist/index.js
-python3 scripts/package.py       # out/Decky-ZeroFG-VK-v0.4.0.zip
+python3 scripts/package.py       # out/Decky-ZeroFG-VK-v0.4.1.zip
 ```
 
 <details>

@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { addWrapper, hasWrapper, removeWrapper } from "../src/launchOptions.ts";
+import { addWrapper, dropDlo, hasDlo, hasWrapper, removeWrapper } from "../src/launchOptions.ts";
 
 const W = "/home/armada/.local/share/decky-zerofg-vk/zerofg-launch";
 const A = "/usr/libexec/armada/armada-game-launch";
@@ -34,6 +34,20 @@ test("a path that needs quotes", () => {
   assert.equal(after, `${quoted} ${A} %command%`);
   assert.equal(removeWrapper(after), `${A} %command%`);
   assert.equal(removeWrapper(`"${W}" %command%`), "");
+});
+
+test("what another plugin left behind goes too, and nothing else", () => {
+  const dlo = "~/.dlo/run %command%";
+  assert.equal(addWrapper(dlo, W), `~/.dlo/run ${W} %command%`);
+  assert.equal(removeWrapper(addWrapper(dlo, W) as string), dlo);
+  assert.ok(hasDlo(dlo) && hasDlo("/home/deck/.dlo/run %command%"));
+  assert.equal(dropDlo(dlo), "");
+  assert.equal(dropDlo("/home/deck/.dlo/run %command%"), "");
+  assert.equal(dropDlo("FOO=1 ~/.dlo/run mangohud %command% -novid"), "FOO=1 mangohud %command% -novid");
+  for (const other of ["", "-novid", "~/lsfg %command%", "FOO=~/.dlo/run", "~/.dlo/runner %command%", `${W} %command%`]) {
+    assert.ok(!hasDlo(other));
+    assert.equal(dropDlo(other), other);
+  }
 });
 
 test("options it cannot change safely are left alone", () => {

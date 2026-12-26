@@ -16,10 +16,11 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { FaForward } from "react-icons/fa";
 
+import { copyText } from "./clipboard";
 import { GamesModal } from "./games";
 import { t } from "./strings";
 import { available, check, checking, install, setChecking } from "./update";
-import { addWrapper, hasWrapper, removeWrapper, watchLaunchOptions, writeLaunchOptions } from "./launchOptions";
+import { addWrapper, dropDlo, hasDlo, hasWrapper, removeWrapper, watchLaunchOptions, writeLaunchOptions } from "./launchOptions";
 
 interface LayerStatus {
   state: "active" | "native" | "passthrough" | "unsupported";
@@ -58,6 +59,8 @@ interface State {
   error: string;
   automatic: boolean;
   launch_wrapper: string;
+  /** The plugin Decky Launch Options is installed. */
+  launch_options_plugin: boolean;
   refresh_hz: number;
   own_profile: boolean;
   settings: GameSettings;
@@ -153,15 +156,6 @@ async function saveDiagnostics() {
   }
 }
 
-async function copyText(text: string) {
-  try {
-    await navigator.clipboard.writeText(text);
-    toaster.toast({ title: "ZeroFG", body: t("copied") });
-  } catch {
-    toaster.toast({ title: "ZeroFG", body: t("copyFailed", { text }) });
-  }
-}
-
 function LogModal({ text, closeModal }: { text: string; closeModal?: () => void }) {
   return (
     <ModalRoot closeModal={closeModal} onCancel={closeModal}>
@@ -172,11 +166,20 @@ function LogModal({ text, closeModal }: { text: string; closeModal?: () => void 
   );
 }
 
+async function copyLaunchOption(wrapper: string, page: Document) {
+  const text = `${wrapper} %command%`;
+  if (await copyText(text, page)) toaster.toast({ title: "ZeroFG", body: t("copied") });
+  else showModal(<LogModal text={`${t("copyFailed")}\n\n${text}`} />);
+}
+
 function Content() {
   const [game, setGame] = useState<Game>(runningGame);
   const [state, setState] = useState<State | null>(null);
   const [options, setOptions] = useState<string | null>(null);
   const [looks, setLooks] = useState(checking);
+  // Where the panel really is: the document of this code is not the one on the screen.
+  const anchor = useRef<HTMLDivElement>(null);
+  const copy = (wrapper: string) => copyLaunchOption(wrapper, anchor.current?.ownerDocument ?? document);
   // Answers to polls sent before a change would show the old value for a moment.
   const generation = useRef(0);
 
@@ -229,15 +232,16 @@ function Content() {
 
   const link = async (on: boolean) => {
     if (!game.id || options === null) return;
-    const next = on ? addWrapper(options, state.launch_wrapper) : removeWrapper(options);
+    const clean = state.launch_options_plugin ? options : dropDlo(options);
+    const next = on ? addWrapper(clean, state.launch_wrapper) : removeWrapper(clean);
     if (next === null) {
-      await copyText(`${state.launch_wrapper} %command%`);
+      await copy(state.launch_wrapper);
       return;
     }
     try {
       await writeLaunchOptions(game.id, next);
       setOptions(next);
-      toaster.toast({ title: "ZeroFG", body: t(on ? "linked" : "unlinkedDone") });
+      toaster.toast({ title: "ZeroFG", body: on ? t("linked") : `${t("unlinkedDone")}.${hasDlo(next) ? t("dloStays") : ""}` });
     } catch (error) {
       toaster.toast({ title: "ZeroFG", body: String(error) });
     }
@@ -258,6 +262,7 @@ function Content() {
 
   return (
     <>
+      <div ref={anchor} hidden />
       <PanelSection title={game.id ? game.name : t("allGames")}>
         <PanelSectionRow>
           <Field label={status.label} description={status.detail} focusable highlightOnFocus />
@@ -294,7 +299,7 @@ function Content() {
             <ButtonItem
               layout="below"
               description={t("manualHint")}
-              onClick={() => showModal(<GamesModal wrapper={state.launch_wrapper} />)}
+              onClick={() => showModal(<GamesModal wrapper={state.launch_wrapper} keepDlo={state.launch_options_plugin} />)}
             >
               {t("manual")}
             </ButtonItem>
@@ -410,7 +415,7 @@ function Content() {
         </PanelSectionRow>
         {manual && game.id && (
           <PanelSectionRow>
-            <ButtonItem layout="below" onClick={() => showModal(<GamesModal wrapper={state.launch_wrapper} />)}>
+            <ButtonItem layout="below" onClick={() => showModal(<GamesModal wrapper={state.launch_wrapper} keepDlo={state.launch_options_plugin} />)}>
               {t("manual")}
             </ButtonItem>
           </PanelSectionRow>
@@ -427,7 +432,7 @@ function Content() {
             <ButtonItem
               layout="below"
               description={t("launchOptionHint")}
-              onClick={() => void copyText(`${state.launch_wrapper} %command%`)}
+              onClick={() => void copy(state.launch_wrapper)}
             >
               {t("launchOption")}
             </ButtonItem>

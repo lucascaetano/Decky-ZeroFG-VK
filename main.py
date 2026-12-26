@@ -89,6 +89,7 @@ class Plugin:
             "error": self.error,
             "automatic": self.files.armada_runs_wrapper(),
             "launch_wrapper": self.files.launch_wrapper(),
+            "launch_options_plugin": self.files.launch_options_plugin(),
             "refresh_hz": self.refresh_hz,
             "own_profile": str(appid) in self.settings.games,
             "settings": {key: value for key, value in self.settings.for_game(appid).items() if key != "name"},

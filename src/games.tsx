@@ -3,12 +3,17 @@ import { toaster } from "@decky/api";
 import { ConfirmModal, DialogButton, Field, Focusable, ModalRoot, ToggleField, showModal } from "@decky/ui";
 import { useEffect, useRef, useState } from "react";
 
-import { addWrapper, hasWrapper, removeWrapper } from "./launchOptions";
+import { addWrapper, dropDlo, hasDlo, hasWrapper, removeWrapper } from "./launchOptions";
 import { changeLaunchOptions, forEachFew, installedGames, waitForLaunchOptions, type LibraryGame } from "./library";
 import { t } from "./strings";
 
 /** Every installed game, with a switch that puts the wrapper in its launch options. */
-export function GamesModal({ wrapper, closeModal }: { wrapper: string; closeModal?: () => void }) {
+export function GamesModal({ wrapper, keepDlo, closeModal }: {
+  wrapper: string;
+  /** The plugin Decky Launch Options is installed: its launcher is not a leftover. */
+  keepDlo: boolean;
+  closeModal?: () => void;
+}) {
   const [games] = useState<LibraryGame[]>(installedGames);
   // null: Steam did not say. Missing: still asking.
   const [options, setOptions] = useState<Record<string, string | null>>({});
@@ -29,26 +34,34 @@ export function GamesModal({ wrapper, closeModal }: { wrapper: string; closeModa
     };
   }, [games]);
 
-  /** Connects or disconnects one game. Gives whether it worked. */
-  const connect = async (game: LibraryGame, on: boolean): Promise<boolean> => {
+  /** Connects or disconnects one game. Gives its new options, or null when it did not work. */
+  const connect = async (game: LibraryGame, on: boolean): Promise<string | null> => {
     // The options now, not those of when the list opened: they may have been changed since.
     const before = await waitForLaunchOptions(game.id);
-    const next = before === null ? null : on ? addWrapper(before, wrapper) : removeWrapper(before);
-    if (before === null || next === null) return false;
+    if (before === null) return null;
+    const clean = keepDlo ? before : dropDlo(before);
+    const next = on ? addWrapper(clean, wrapper) : removeWrapper(clean);
+    if (next === null) return null;
     const ok = next === before || (await changeLaunchOptions(game.id, next).catch(() => false));
     note(game.id, ok ? next : await waitForLaunchOptions(game.id));
-    return ok;
+    return ok ? next : null;
   };
 
   const run = async (chosen: LibraryGame[], on: boolean) => {
     setBusy(true);
     const failed: string[] = [];
+    let stays = false;
     await forEachFew(chosen, 1, async (game) => {
-      if (!(await connect(game, on))) failed.push(game.name);
+      const now = await connect(game, on);
+      if (now === null) failed.push(game.name);
+      else if (!on) stays ||= hasDlo(now);
     });
     if (open.current) setBusy(false);
     if (failed.length) toaster.toast({ title: "ZeroFG", body: t("gamesFailed", { names: failed.join(", ") }) });
-    else if (chosen.length > 1) toaster.toast({ title: "ZeroFG", body: t(on ? "gamesDone" : "gamesUndone", { count: chosen.length }) });
+    else if (chosen.length > 1 || stays) {
+      const done = t(on ? "gamesDone" : "gamesUndone", { count: chosen.length });
+      toaster.toast({ title: "ZeroFG", body: done + (stays ? `.${t("dloStays")}` : "") });
+    }
   };
 
   const linked = (id: string) => hasWrapper(options[id] ?? "");

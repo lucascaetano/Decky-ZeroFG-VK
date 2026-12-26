@@ -4,7 +4,19 @@
 const COMMAND = "%command%";
 const MARK = "/decky-zerofg-vk/zerofg-launch";
 const OURS = /(?:"[^"]*\/decky-zerofg-vk\/zerofg-launch"|'[^']*\/decky-zerofg-vk\/zerofg-launch'|[^\s"']*\/decky-zerofg-vk\/zerofg-launch)[ \t]*/g;
+// The launcher of another plugin, Decky Launch Options, which it puts in the games it manages.
+const DLO = /(?:~|\/[^\s"']*)\/\.dlo\/run[ \t]+(?=.*%command%)/g;
 const ARMADA = /(["']?)\/usr\/libexec\/armada\/armada-game-launch\1(?=\s)/;
+
+export function hasDlo(options: string): boolean {
+  return options.search(DLO) >= 0;
+}
+
+/** The options without the launcher of Decky Launch Options. Only for when that plugin is gone: nothing else takes it out. */
+export function dropDlo(options: string): string {
+  const left = options.replace(DLO, "").trim();
+  return left === COMMAND ? "" : left;
+}
 
 export function hasWrapper(options: string): boolean {
   return options.includes(MARK);

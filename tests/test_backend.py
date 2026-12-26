@@ -226,6 +226,25 @@ class WrapperTest(Case):
         self.assertEqual((done.stdout, done.returncode), ("a b||*|", 7))
 
 
+class LaunchOptionsPluginTest(Case):
+    def test_whether_it_is_installed(self):
+        files = Files(self.home, self.plugin)
+        self.assertFalse(files.launch_options_plugin())
+        launcher = self.home / "homebrew/plugins/decky-launch-options/run.py"
+        script = self.home / ".dlo/run"
+        script.parent.mkdir()
+        script.write_text(
+            f'#!/bin/bash\nif command -v python &> /dev/null && [ -f "{launcher}" ]; then\n    exec python "{launcher}" "$@"\nelse\n    exec "$@"\nfi\n'
+        )
+        self.assertFalse(files.launch_options_plugin())
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text("")
+        self.assertTrue(files.launch_options_plugin())
+        # What it leaves when it is removed.
+        script.write_text('#!/bin/bash\nexec "$@"\n')
+        self.assertFalse(files.launch_options_plugin())
+
+
 class RunningTest(Case):
     def setUp(self):
         super().setUp()
