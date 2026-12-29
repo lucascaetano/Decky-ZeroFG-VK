@@ -13,6 +13,7 @@ void SleepUntilNs(uint64_t when);  // CLOCK_MONOTONIC, absolute
 struct Settings {
   bool enabled = true;
   bool deck_60 = false;     // explicitly selected by the Deck plugin, independent of the saved manual settings
+  bool predict_30 = false;  // opt into real-first scheduling near 30 fps
   uint32_t multiplier = 2;  // 1 = passthrough, 2..4
   double fps_cap = 0;       // cap on the game's real frames, 0 = none
   bool automatic = false;   // the layer picks the two above

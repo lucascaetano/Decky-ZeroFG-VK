@@ -39,13 +39,14 @@ interface LayerStatus {
   gpu_ms: number;
   skipped: number;
   target_fps?: number;
-  deck_mode?: "native" | "fill" | "busy" | "slow" | "warming";
+  deck_mode?: "native" | "fill" | "predict" | "busy" | "slow" | "warming";
   submit_p95_ms?: number;
 }
 
 interface GameSettings {
   enabled: boolean;
   deck_60: boolean;
+  predict_30: boolean;
   auto: boolean;
   saver: boolean;
   multiplier: number;
@@ -128,10 +129,12 @@ function describe(state: State, game: Game, unlinked: boolean): { label: string;
         return { label: t("realOnly", { real }), detail: t(hint, { target }) + watts };
       }
       if (status.state === "active") {
-        const delay = status.submit_p95_ms ? t("deckSubmit", { ms: Math.round(status.submit_p95_ms) }) : "";
+        const ms = status.submit_p95_ms;
+        const delay = ms ? t("deckSubmit", { ms: ms.toLocaleString(undefined, { maximumFractionDigits: ms < 10 ? 1 : 0 }) }) : "";
+        const mode = status.deck_mode === "predict" ? "deckPredicting" : "deckStatus";
         return {
           label: t("active", { real, shown: Math.round(status.shown_fps) }),
-          detail: t("deckStatus", { target, skipped: status.skipped }) + delay + watts,
+          detail: t(mode, { target, skipped: status.skipped }) + delay + watts,
         };
       }
     }
@@ -340,6 +343,17 @@ function Content() {
             onChange={(value) => change("deck_60", value)}
           />
         </PanelSectionRow>
+        {settings.deck_60 && (
+          <PanelSectionRow>
+            <ToggleField
+              label={t("predict30")}
+              description={t("predict30Hint")}
+              checked={settings.predict_30}
+              disabled={!settings.enabled}
+              onChange={(value) => change("predict_30", value)}
+            />
+          </PanelSectionRow>
+        )}
         {!settings.deck_60 && (
           <PanelSectionRow>
             <ToggleField

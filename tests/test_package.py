@@ -31,7 +31,18 @@ class DeckPackageTest(unittest.TestCase):
         self.header = bytearray(64)
         self.header[:7] = b"\x7fELF\x02\x01\x01"
         self.header[16:20] = b"\x03\x00\x3e\x00"
-        self.lib.write_bytes(self.header)
+        self.lib.write_bytes(self.header + b"predict_30")
+        (self.root / "dist/index.js").write_bytes(b"predict_30")
+
+    def test_rejects_stale_panel_or_layer(self):
+        panel = self.root / "dist/index.js"
+        panel.write_bytes(b"deck_60")
+        with self.assertRaisesRegex(SystemExit, "outdated panel"):
+            package.main()
+        panel.write_bytes(b"predict_30")
+        self.lib.write_bytes(self.header + b"deck_60")
+        with self.assertRaisesRegex(SystemExit, "outdated layer"):
+            package.main()
 
     def test_only_deck_files_with_unix_modes(self):
         with mock.patch("builtins.print"):
@@ -107,6 +118,40 @@ class DeckPackageTest(unittest.TestCase):
 
 
 class DeckReportTest(unittest.TestCase):
+    def test_comparison_requires_sustained_modes_and_target(self):
+        runs = []
+        for prediction, submit in [(False, 19), (True, 3), (True, 2), (False, 20)]:
+            sample = dict(real_fps=30, shown_fps=60, deck_mode="predict" if prediction else "fill",
+                          submit_p95_ms=submit, skipped=0)
+            runs.append(dict(entrada_fps=30, previsao=prediction, resumo=medir.summarize([sample] * 5)))
+        self.assertEqual(medir.compare_30(runs), {"reducao_envio_ms": 17, "reducao_apresentacao_ms": None})
+        self.assertIsNone(medir.compare_30(runs[:2]))
+        for key, value in [("modos", {"predict": 2, "busy": 1}), ("enviados_fps", 45),
+                           ("reais_fps", 22), ("envio_mediana_p95_ms", None)]:
+            data = runs[1]["resumo"]
+            with mock.patch.dict(data, {key: value}):
+                self.assertIsNone(medir.compare_30(runs))
+        for run in runs:
+            run["resumo"]["janelas_com_apresentacao"] = 3
+            run["resumo"]["apresentacao_mediana_p95_ms"] = 32 if run["previsao"] else 30
+        self.assertEqual(medir.compare_30(runs)["reducao_apresentacao_ms"], -2)
+        runs[0]["resumo"]["janelas_com_apresentacao"] = 2
+        self.assertIsNone(medir.compare_30(runs)["reducao_apresentacao_ms"])
+
+    def test_no_latency_claim_if_one_window_stalls_or_no_warmup(self):
+        for length in (3, 6):
+            runs = []
+            for i, enabled in enumerate((False, True, True, False)):
+                good = dict(real_fps=30, shown_fps=60, deck_mode="predict" if enabled else "fill",
+                            submit_p95_ms=1 if enabled else 20, skipped=0)
+                samples = [good] * length
+                if i == 2 and length == 6:
+                    samples[3] = dict(good, shown_fps=41)
+                result = medir.summarize(samples)
+                self.assertEqual(result["enviados_fps"], 60)
+                runs.append(dict(entrada_fps=30, previsao=enabled, resumo=result))
+            self.assertIsNone(medir.compare_30(runs))
+
     def test_excludes_startup_and_distinguishes_missing_samples(self):
         sample = dict(real_fps=30, shown_fps=60, deck_mode="fill", hold_p95_ms=15, skipped=1)
         startup = dict(sample, submit_p95_ms=100, shown_fps=30, skipped=20)

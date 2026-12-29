@@ -113,6 +113,7 @@ void ConfigWatcher::Parse(const std::string& path, Settings& out) {
     const char* value = equals + 1;
     if (key == "enabled") out.enabled = atoi(value) != 0;
     else if (key == "deck_60") out.deck_60 = atoi(value) != 0;
+    else if (key == "predict_30") out.predict_30 = atoi(value) != 0;
     else if (key == "multiplier") out.multiplier = uint32_t(std::clamp(atoi(value), 1, 4));
     else if (key == "fps_cap") out.fps_cap = std::clamp(atoi(value), 0, 240);
     else if (key == "auto") out.automatic = atoi(value) != 0;
@@ -141,8 +142,8 @@ void ConfigWatcher::Reload() {
   settings_.watts = next.watts;
   if (std::exchange(loaded_, true) && settings_ == next) return;
   settings_ = next;
-  Log("settings: enabled=%d deck_60=%d auto=%d saver=%d multiplier=%u fps_cap=%.0f refresh=%.2f%s compat=%d overlay=%u",
-      int(next.enabled), int(next.deck_60), int(next.automatic), int(next.saver), next.multiplier, next.fps_cap, double(next.refresh_hz),
+  Log("settings: enabled=%d deck_60=%d predict_30=%d auto=%d saver=%d multiplier=%u fps_cap=%.0f refresh=%.2f%s compat=%d overlay=%u",
+      int(next.enabled), int(next.deck_60), int(next.predict_30), int(next.automatic), int(next.saver), next.multiplier, next.fps_cap, double(next.refresh_hz),
       next.refresh_forced ? " (forced)" : "", int(next.compat), next.overlay);
 }
 
@@ -195,7 +196,7 @@ void WriteStatus(const StatusInfo& info) {
   fprintf(file,
           "{\"state\":\"%s\",\"reason\":\"%s\",\"width\":%u,\"height\":%u,\"multiplier\":%u,\"real_fps\":%.1f,"
           "\"shown_fps\":%.1f,\"fps_cap\":%.1f,\"auto\":%s,\"refresh_hz\":%.2f,\"measured\":%s,\"latency_ms\":%.1f,\"gpu_ms\":%.1f,\"skipped\":%u,"
-          "\"target_fps\":%.2f,\"deck_mode\":\"%s\",\"submit_p95_ms\":%.1f,\"hold_p95_ms\":%.1f,\"display_p95_ms\":%.1f,"
+          "\"target_fps\":%.2f,\"deck_mode\":\"%s\",\"submit_p95_ms\":%.3f,\"hold_p95_ms\":%.3f,\"display_p95_ms\":%.3f,"
           "\"backend\":\"%s\",\"pid\":%d,\"time\":%lld}\n",
           info.state, JsonEscape(info.reason).c_str(), info.width, info.height, info.multiplier, double(info.real_fps),
           double(info.shown_fps), double(info.fps_cap), info.automatic ? "true" : "false", double(info.refresh_hz),

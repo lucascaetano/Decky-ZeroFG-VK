@@ -49,9 +49,11 @@ void Swapchain::RecordDump(VkCommandBuffer cmd, uint32_t slot, VkImage image) {
                                                                       &region);
 }
 
-void Swapchain::WriteDump(uint32_t slot) {
+void Swapchain::WriteDump(uint32_t slot, bool prediction) {
   const char* folder = getenv("ZEROFG_DUMP");
   if (!folder || dump_files_ >= kMaxFiles) return;
+  if (prediction && getenv("ZEROFG_DUMP_PAIR"))
+    WriteImage(std::string(folder) + "/source" + std::to_string(dump_files_) + ".ppm", kSlots + 1 + slot);
   WriteImage(std::string(folder) + "/gen" + std::to_string(dump_files_++) + ".ppm", slot);
 }
 
@@ -84,14 +86,15 @@ void Swapchain::WriteImage(const std::string& path, uint32_t slot) {
 }
 
 // One line per present, in ns: driver call, planned vsync (Deck: planned driver call), 1 for a real frame,
-// when the present returned, when the game issued the pair and when the GPU finished it.
+// when the present returned, when the game issued the pair, when its fence signalled, prediction flag.
 void Swapchain::WriteTrace(const Job& job, const Output& output, uint64_t started, uint64_t ended) {
   static FILE* const file = [] {
     const char* folder = getenv("ZEROFG_DUMP");
     return folder ? fopen((std::string(folder) + "/presents.csv").c_str(), "w") : nullptr;
   }();
   if (!file) return;
-  for (const uint64_t value : {started, output.show_ns, uint64_t(output.real), ended, job.issue_ns, job.done_ns}) {
+  for (const uint64_t value : {started, output.show_ns, uint64_t(output.real), ended, job.issue_ns, job.done_ns,
+                               uint64_t(job.ahead > 0)}) {
     fprintf(file, "%llu,", static_cast<unsigned long long>(value));
   }
   fputc(10, file);

@@ -15,6 +15,7 @@ DEFAULTS = {
     "multiplier": 2,
     "fps_cap": 0,  # cap on the frames the game renders, 0 = none
     "deck_60": True,  # prefer real frames, interpolate only the missing ticks up to 60
+    "predict_30": True,  # near 30 fps, release the real first and predict the next tick
     "refresh_hz": 0,  # 0 = read from gamescope
     "compat": False,  # ZeroFG's portable backend
     "overlay": 0,  # on the picture: 1 = fps, 2 = with the mode, the delay and the consumption

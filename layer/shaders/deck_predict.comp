@@ -1,0 +1,114 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Steam Deck: predict B + h*(B-A) from ReallyZero's two dense flow fields.
+// No prediction feeds back into history. The host always provides two real images.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 13) uniform sampler2D realA;
+layout(binding = 14) uniform sampler2D realB;
+layout(binding = 15) uniform sampler2D forwardFlow;
+layout(binding = 16) uniform sampler2D backwardFlow;
+layout(binding = 20, rgb10_a2) uniform writeonly image2D picture;
+// df_cut.comp writes its decision at byte 56 of binding 25.
+layout(std430, binding = 25) readonly buffer Cut { layout(offset = 56) int cut; };
+layout(push_constant) uniform Push { ivec4 a; ivec4 b; ivec4 c; vec4 p; } pc;
+
+vec2 uv(vec2 point) {
+  return (point + 0.5) / vec2(pc.a.xy);
+}
+vec2 flow(sampler2D field, vec2 point) {
+  float scale = float(pc.a.w);
+  return textureLod(field, (point / scale + 0.5) / vec2(pc.b.xy), 0.0).xy * scale;
+}
+float distanceRGB(vec3 a, vec3 b) {
+  vec3 d = abs(a - b);
+  return max(max(d.r, d.g), d.b);
+}
+bool inside(vec2 q) {
+  return all(greaterThanEqual(q, vec2(0))) && all(lessThanEqual(q, vec2(pc.a.xy) - 1.0));
+}
+// A high-contrast edge has to be in the same place in both real images.
+// Checking just one side or just B would pin the trailing edge of an object.
+float fixedContrast(vec2 q, vec3 center) {
+  vec3 b = textureLod(realB, uv(q), 0.0).rgb;
+  float db = distanceRGB(center, b);
+  if (db < 0.17) return 0.0;
+  return min(db, distanceRGB(center, textureLod(realA, uv(q), 0.0).rgb));
+}
+float screenDetail(vec2 point, vec3 color, vec2 direction) {
+  // Test across the direction of transport. An edge parallel to the motion
+  // can be part of a moving texture even if it stays on the same scanline.
+  float edge = max(fixedContrast(point + direction, color), fixedContrast(point - direction, color));
+  return smoothstep(0.22, 0.42, edge);
+}
+
+// An arriving foreground may not cover this pixel in B yet. Use its motion
+// only when the candidate source really would land here. Prefer the closer
+// (faster) object when the background and the foreground both cover a pixel.
+void incoming(vec2 point, vec2 offset, inout vec2 v) {
+  vec2 candidate = flow(backwardFlow, point + offset);
+  if (dot(candidate, candidate) <= dot(v, v) + 4.0) return;
+  vec2 source = point + pc.p.w * candidate;
+  vec2 error = flow(backwardFlow, source) - candidate;
+  if (dot(error, error) < 3.0 && inside(source)) v = candidate;
+}
+
+vec3 predict(ivec2 pixel) {
+  vec3 now = texelFetch(realB, pixel, 0).rgb;
+  if (cut != 0) return now;
+  vec2 point = vec2(pixel);
+  vec2 v = flow(backwardFlow, point);
+  float h = pc.p.w;
+  // A background texel beside the object often has a partial vector after
+  // filtering. Also consider the dominant neighbour in that transition band.
+  if (dot(v, v) < 49.0) {
+    incoming(point, vec2(-5, 0), v);
+    incoming(point, vec2(5, 0), v);
+    incoming(point, vec2(0, -5), v);
+    incoming(point, vec2(0, 5), v);
+  }
+  float speed = length(v);
+  if (!(speed > 0.45 && speed < 48.0)) return now;
+  vec2 source = point + h * v;
+  if (!inside(source)) return now;
+  vec2 back = flow(backwardFlow, source);
+  vec3 warped = textureLod(realB, uv(source), 0.0).rgb;
+  // At the departing edge the source can already be uncovered background.
+  // The dense flow often bleeds a few texels past the silhouette. A colour
+  // mismatch in the uncovered region also warrants testing the outgoing edge.
+  float tolerance = 1.2 + 0.09 * speed;
+  vec2 a = source + back;
+  float cycle = length(flow(forwardFlow, a) + back);
+  vec3 old = textureLod(realA, uv(a), 0.0).rgb;
+  float difference = distanceRGB(old, warped);
+  if (distanceRGB(warped, now) > 0.16 &&
+      (cycle > tolerance || difference > 0.10 || length(back - v) > max(2.2, 0.32 * speed))) {
+    // Uncovered background has no reliable match of its own. Verify the
+    // outgoing edge in both directions before letting it vacate this pixel.
+    vec2 edge = point + v;
+    float edgeCycle = length(flow(forwardFlow, edge) + v);
+    float edgeDifference = distanceRGB(textureLod(realA, uv(edge), 0.0).rgb, now);
+    if (inside(edge) && edgeCycle < tolerance && edgeDifference < 0.10) {
+      a = edge;
+      cycle = edgeCycle;
+      difference = edgeDifference;
+    }
+  }
+  if (!inside(a)) return now;
+  float trust = 1.0 - smoothstep(tolerance, 2.5 * tolerance, cycle);
+  trust *= 1.0 - smoothstep(0.10, 0.31, difference);
+  // Hold static high-contrast details (reticles, captions, HUD) in place.
+  if (distanceRGB(now, warped) > 0.05) {
+    vec2 direction = v / max(abs(v.x), abs(v.y));
+    if (distanceRGB(now, texelFetch(realA, pixel, 0).rgb) < 0.012)
+      trust *= 1.0 - screenDetail(point, now, direction);
+    if (distanceRGB(warped, textureLod(realA, uv(source), 0.0).rgb) < 0.012)
+      trust *= 1.0 - screenDetail(source, warped, direction);
+  }
+  return mix(now, warped, trust);
+}
+
+void main() {
+  ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(pixel, pc.a.xy))) return;
+  imageStore(picture, pixel, vec4(predict(pixel), 1.0));
+}

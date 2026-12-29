@@ -27,7 +27,8 @@ inline std::string OverlayText(const StatusInfo& status, uint32_t level, float w
   if (level < 2) return text;
   if (active && status.target_fps > 0) {
     // A variable number of generated frames has no fixed cap x multiplier.
-    if (status.submit_p95_ms > 0) add("  P95 %.0f MS", double(status.submit_p95_ms));
+    if (status.submit_p95_ms > 0)
+      add(status.submit_p95_ms < 10 ? "  P95 %.1f MS" : "  P95 %.0f MS", double(status.submit_p95_ms));
   } else if (active) {
     if (status.fps_cap > 0) add("  %.0fx%u", double(status.fps_cap), status.multiplier);
     else add("  x%u", status.multiplier);

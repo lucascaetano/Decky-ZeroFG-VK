@@ -15,8 +15,11 @@ https://github.com/ZeroFGLabs/ZeroFG
 Copyright 2026 hy300leosquizz and the ZeroFG contributors
 Version: 1.3.0 (commit 1e4b887)
 Used under: Apache-2.0
-Local changes: one memory barrier added before the cleanup buffer is cleared,
-               in src/df/df_context.cc: see layer/patches/zerofg-cleanup-barrier.patch
+Local changes: memory barrier before clearing the cleanup buffer
+               (layer/patches/zerofg-cleanup-barrier.patch) and optional
+               prediction API and compute pipeline in the ReallyZero backend
+               (layer/patches/zerofg-deck-prediction.patch). The Deck-specific
+               prediction shader is in layer/shaders/deck_predict.comp.
 ```
 
 License: [LICENSES/ZeroFG.txt](LICENSES/ZeroFG.txt)

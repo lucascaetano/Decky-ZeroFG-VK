@@ -397,6 +397,59 @@ static void CompareSubmission() {
   }
 }
 
+// Model a FIFO compositor with a 3 ms latch, sweeping a full panel refresh.
+// The two paths have the same copy and synthesis costs. Only the order changes.
+static void CompareRealFirst() {
+  constexpr uint64_t tick = 16666667, latch = 3000000, copy = 300000, total = 4000000;
+  constexpr int phases = 16, warmup = 60, frames = 600;
+  for (bool fast : {false, true}) {
+    std::vector<uint64_t> submits, shown;
+    int outputs = 0;
+    for (int phase = 0; phase < phases; ++phase) {
+      DeckPacer clock;
+      const uint64_t offset = tick * (2 * phase + 1) / (2 * phases);
+      uint64_t last = 0, scanout = 0;
+      for (int i = 0; i < warmup + frames; ++i) {
+        const uint64_t issue = 1000000000000ull + 2 * tick * i;
+        if (clock.Observe(issue, 60) != DeckPacer::Mode::kFill) continue;
+        const auto p = clock.Schedule(issue, last != 0, last > issue, fast);
+        const auto send = [&](uint64_t when, bool real) {
+          const uint64_t next = ((when + latch - offset) / tick + 1) * tick + offset;
+          scanout = std::max(scanout + tick, next);
+          last = when;
+          if (i < warmup) return;
+          ++outputs;
+          if (real) {
+            submits.push_back(when - issue);
+            shown.push_back(scanout - issue);
+          }
+        };
+        const uint64_t copied = issue + copy, done = issue + total;
+        if (p.generated_ns) clock.Complete(issue, done);
+        if (p.ahead > 0) {
+          send(std::max(copied, p.real_ns), true);
+          send(std::max(done, DeckPacer::PredictionDeadline(issue, copied, p.generated_ns)), false);
+        } else {
+          if (p.generated_ns) send(std::max(done, p.generated_ns), false);
+          send(std::max(p.generated_ns ? done : copied, p.real_ns), true);
+        }
+      }
+    }
+    EXPECT(outputs == phases * frames * 2, "the 30 fps path did not fill every tick");
+    EXPECT(submits.size() == phases * frames, "lost a real frame");
+    if (submits.empty()) continue;
+    const auto p95 = [](std::vector<uint64_t>& values) {
+      std::sort(values.begin(), values.end());
+      return values[(values.size() * 95 - 1) / 100];
+    };
+    const uint64_t submit = p95(submits), display = p95(shown);
+    printf("model 30 -> 60, %s: submit p95 %.1f ms, FIFO p95 %.1f ms\n",
+           fast ? "real first" : "interpolation", double(submit) * 1e-6, double(display) * 1e-6);
+    EXPECT(submit == (fast ? copy : total + tick), "unexpected real submission time");
+    EXPECT(display > submit + latch && display <= submit + latch + tick, "queued more than one refresh");
+  }
+}
+
 static void TestOverlay() {
   StatusInfo status;
   status.state = "active";
@@ -418,6 +471,8 @@ static void TestOverlay() {
   status.fps_cap = status.target_fps = status.shown_fps = 60;
   status.submit_p95_ms = 21.3f;
   says(2, 0, "45 > \t60\t FPS  P95 21 MS");
+  status.submit_p95_ms = 0.4f;
+  says(2, 0, "45 > \t60\t FPS  P95 0.4 MS");
   status.state = "native";
   says(1, 0, "45 FPS");
   says(2, 8, "45 FPS  8.0 W");
@@ -433,9 +488,69 @@ static void TestOverlay() {
   EXPECT(DrawText("", 2).width == 0 && DrawText("\t", 2).width == 0, "a box for nothing");
 }
 
+// The 30 fps fast path shows the current image before predicting half a step
+// forward. A change to interpolation must never replay the same motion backwards.
+static void TestRealFirst() {
+  using Mode = DeckPacer::Mode;
+  EXPECT(DeckPacer::PredictionDeadline(100, 102, 116) == 118, "ignored the copy time");
+  EXPECT(DeckPacer::PredictionDeadline(100, 123, 116) == 120, "uncapped prediction delay");
+  EXPECT(DeckPacer::PredictionDeadline(100, 99, 116) == 116, "non-monotonic clock moved a prediction");
+  for (double hz : {0., 59.94, 60., 90.}) {
+    for (double fps : {29.97, 30., 31., 32., 35., 40., 45., 50.}) {
+      DeckPacer clock;
+      uint64_t now = 1000000000000, sent = 0, start = 0;
+      unsigned fills = 0, predictions = 0;
+      for (int frame = 0; frame < 1860; ++frame) {
+        if (frame == 60) start = now;
+        now += uint64_t(std::llround(1e9 / fps));
+        if (clock.Observe(now, hz) != Mode::kFill) continue;
+        const auto p = clock.Schedule(now, sent != 0, sent > now, true);
+        if (p.ahead > 0) {
+          EXPECT(p.real_ns == now && p.generated_ns == now + clock.period_ns(), "held the real frame");
+          EXPECT(p.ahead >= 0.4f && p.ahead <= 0.55f, "unbounded prediction");
+          EXPECT(std::abs(p.ahead - fps / DeckPacer::Target(hz)) < 0.002, "incorrect horizon");
+          if (frame >= 60) ++predictions;
+        }
+        if (p.generated_ns) {
+          if (frame >= 60) ++fills;
+          clock.Complete(now, now + 4000000);
+        }
+        sent = std::max({p.real_ns, p.generated_ns, now + 4000000});
+      }
+      const double target = std::min(DeckPacer::Target(hz), 2 * fps);
+      const double rate = (1800 + fills) * 1e9 / double(now - start);
+      EXPECT(std::abs(rate - target) < .15, "%.2f -> %.2f (expected %.2f)", fps, rate, target);
+      if (fps <= 31) EXPECT(predictions > 1600, "not predicting at %.2f fps", fps);
+      if (fps >= 35) EXPECT(!predictions, "predicted at %.2f fps", fps);
+    }
+  }
+  DeckPacer clock;
+  uint64_t now = 1000000000000;
+  const auto step = [&](int ms, bool enabled = true, bool backlog = false, double hz = 60) {
+    now += uint64_t(ms) * 1000000;
+    if (clock.Observe(now, hz) != Mode::kFill) return DeckPacer::Plan{};
+    return clock.Schedule(now, true, backlog, enabled);
+  };
+  for (int i = 0; i < 15; ++i) step(33);
+  EXPECT(step(33).ahead > 0, "no steady 30 fps prediction");
+  const auto bridge = step(33, false);
+  EXPECT(!bridge.generated_ns && !bridge.skipped && bridge.real_ns <= now, "time went backwards on toggle");
+  const auto plain = step(33, false);
+  EXPECT(!plain.ahead && plain.generated_ns && plain.real_ns > plain.generated_ns, "could not restore interpolation");
+  EXPECT(step(33).ahead > 0, "failed to re-enable");
+  EXPECT(!step(47).generated_ns, "extrapolated across a hitch");
+  for (int i = 0; i < 16; ++i) step(33);
+  const auto backed = step(33, true, true);
+  EXPECT(backed.skipped && !backed.generated_ns && !backed.real_ns, "queued a prediction behind a real");
+  for (int i = 0; i < 40; ++i) EXPECT(!step(33, true, false, 40).ahead, "prediction at 40 Hz");
+  for (int i = 0; i < 80; ++i) EXPECT(!step(i % 2 ? 23 : 44).ahead, "predicted unstable motion");
+}
+
 int main() {
   TestDeck();
+  TestRealFirst();
   CompareSubmission();
+  CompareRealFirst();
   TestOverlay();
   TestProbe();
   TestTrim();

@@ -11,6 +11,8 @@
 set -euo pipefail
 
 ZIG_VERSION=0.16.0
+GLSLANG_VERSION=16.7.0
+GLSLANG_SHA=d0b5b4e5c49555481787cbe609dc1852e5b3c2c077d2ff2c1c1286f2d8697b9c
 ZEROFG_COMMIT=1e4b887c535d68d94051a9603026d04f60994e0b # v1.3.0
 VULKAN_HEADERS_COMMIT=8d6039a455a7ecc7d2a592ff97f62db4e59b70bf # v1.4.356
 GLIBC=2.31
@@ -53,7 +55,7 @@ fi
 checkout https://github.com/KhronosGroup/Vulkan-Headers.git "$VULKAN_HEADERS_COMMIT" "$headers"
 
 common=(-std=c++20 -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Wno-missing-field-initializers -Wno-nullability-completeness -fno-sanitize=undefined
-  -I"$zerofg/include" -I"$headers/include")
+  -I"$zerofg/include" -I"$headers/include" -I"$build/generated")
 engine=(src/zerofg.cc src/df/df_context.cc src/rc7/rc7_context.cc src/hud/hud_layer.cc)
 
 compile() { # arch objects-directory extra-flags...
@@ -80,7 +82,7 @@ compile() { # arch objects-directory extra-flags...
 link() { # arch objects-directory output flags...
   local arch=$1 objects=$2 out=$3
   shift 3
-  "$zig" c++ -target "$arch-linux-gnu.$GLIBC" -shared "$@" -Wl,--no-undefined -Wl,-z,now -Wl,-z,nodelete \
+  "$zig" c++ -target "$arch-linux-gnu.$GLIBC" -Wno-nullability-completeness -shared "$@" -Wl,--no-undefined -Wl,-z,now -Wl,-z,nodelete \
     -Wl,--version-script="$root/layer/layer.map" "$objects"/*.o -lpthread -o "$out"
 }
 
@@ -92,6 +94,21 @@ if [[ ${1:-} == --benchmark ]]; then
   echo "Benchmark scene in $build/benchmark/scene"
   exit 0
 fi
+
+# glslang emits a header only in the build directory. Nothing is compiled or
+# downloaded on the Deck at install time. GLSLANG can name an existing compiler.
+glslang=${GLSLANG:-$deps/glslang-$GLSLANG_VERSION/bin/glslang}
+if [[ -z ${GLSLANG:-} && ! -x $glslang ]]; then
+  archive=$deps/glslang.tar.gz
+  curl -fsSL -o "$archive" "https://github.com/KhronosGroup/glslang/releases/download/$GLSLANG_VERSION/glslang-$GLSLANG_VERSION-linux-x86_64-release.tar.gz"
+  echo "$GLSLANG_SHA  $archive" | sha256sum -c -
+  mkdir -p "$deps/glslang-$GLSLANG_VERSION"
+  tar -xf "$archive" -C "$deps/glslang-$GLSLANG_VERSION"
+  rm "$archive"
+fi
+mkdir -p "$build/generated"
+"$glslang" -V --target-env vulkan1.1 --vn deck_predict_spv -o "$build/generated/deck_predict.h" "$root/layer/shaders/deck_predict.comp"
+
 if [[ ${1:-} == --test ]]; then
   test_sources=("$root/layer/tests/dump.cpp")
   out=$build/test

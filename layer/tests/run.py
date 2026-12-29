@@ -54,6 +54,22 @@ CASES = [
     # Dynamic 60: the panel clock, the real frame rate and the target are three distinct values.
     ("deck-lcd", ["--fps", "30"], {"deck_60": 1},
      {"ratio": 2, "target": 60, "fps": 30, "frames": 180, "display": True, "motion": True}),
+    ("deck-predict", ["--fps", "30"], {"deck_60": 1, "predict_30": 1},
+     {"ratio": 2, "target": 60, "fps": 30, "frames": 180, "display": True, "mode": "predict", "ahead": True}),
+    ("deck-predict-hud", ["--fps", "30", "--motion-test"], {"deck_60": 1, "predict_30": 1},
+     {"ratio": 2, "target": 60, "fps": 30, "frames": 180, "mode": "predict", "reversal": True}),
+    ("deck-predict-id", ["--fps", "30", "--present-id", "--worker"], {"deck_60": 1, "predict_30": 1},
+     {"ratio": 2, "target": 60, "fps": 30, "frames": 180, "display": True, "mode": "predict", "ahead": True}),
+    ("deck-predict-compat", ["--fps", "30", "--srgb"], {"deck_60": 1, "predict_30": 1, "compat": 1},
+     {"ratio": 2, "target": 60, "fps": 30, "frames": 180, "mode": "predict", "ahead": True}),
+    ("deck-predict-10bit", ["--fps", "30", "--10bit"], {"deck_60": 1, "predict_30": 1},
+     {"ratio": 2, "target": 60, "fps": 30, "frames": 180, "mode": "predict", "ahead": True}),
+    ("deck-predict-lost", ["--fps", "30", "--present-id2"], {"deck_60": 1, "predict_30": 1},
+     {"ratio": 2, "target": 60, "fps": 30, "frames": 210, "mode": "predict", "lost": 90, "display_hz": 60}),
+    ("deck-predict-overlay", ["--fps", "30", "--resize"], {"deck_60": 1, "predict_30": 1, "overlay": 2},
+     {"ratio": 2, "target": 60, "fps": 30, "frames": 240, "mode": "predict", "overlay": True}),
+    ("deck-predict-switch", ["--fps", "30,45,30,60,20,30", "--worker"], {"deck_60": 1, "predict_30": 1},
+     {"ratio": 2, "target": 60, "fps": 30, "frames": 780, "mode": "predict", "segments": [30, 45, 30, 60, 20, 30]}),
     ("deck-oled", ["--fps", "40", "--present-id2"], {"deck_60": 1, "refresh_hz": 0},
      {"ratio": 1.5, "target": 60, "fps": 40, "frames": 240, "display_hz": 90, "system_hz": 90, "refresh": 90}),
     ("deck-unknown", ["--fps", "45", "--srgb"], {"deck_60": 1, "refresh_hz": 0},
@@ -86,21 +102,22 @@ CASES = [
 ]
 
 
-def box_left(path):
-    """The left edge of the scene's bright box in a dumped frame, or None."""
+def box_edges(path):
+    """Both edges of the scene's bright box, or (None, None)."""
     data = path.read_bytes()
     header, pixels = data.split(b"\n", 1)
     width, height = map(int, header.split()[1:3])
     row = height // 3 + 60
     reds = pixels[row * width * 3 : (row + 1) * width * 3 : 3]
-    return next((x for x, red in enumerate(reds) if red > 145), None)
+    bright = [x for x, red in enumerate(reds) if red > 145]
+    return (bright[0], bright[-1]) if bright else (None, None)
 
 
 def check_motion(folder):
     """The box moves 8 px per real frame, so half way between two of them it is 4 px off every real position."""
     # The first pairs are irregular (the game starts, the shaders compile).
     files = [path for i in range(4, 24) if (path := folder / f"gen{i}.ppm").exists()]
-    edges = [box_left(file) for file in files]
+    edges = [box_edges(file)[0] for file in files]
     if len(edges) < 4 or None in edges:
         return f"no box in the generated frames: {edges}"
     offsets = [(edge - 40) % 8 for edge in edges]
@@ -117,6 +134,64 @@ def check_motion(folder):
         if red < 210 or not 125 <= green <= 245 or blue > 75:
             return f"{file.name} changed the box colour: {(red, green, blue)}"
     return None
+
+
+def check_prediction(folder):
+    """A moving box advances by eight pixels per pair. Require real forward progress, not a repeat."""
+    offsets = []
+    for i in range(4, 46):
+        source = folder / f"source{i}.ppm"
+        if not source.exists():
+            continue
+        current = box_edges(source)
+        future = box_edges(folder / f"gen{i}.ppm")
+        if None in current or None in future:
+            return f"missing predicted box at pair {i}"
+        offsets.append(tuple(b - a for a, b in zip(current, future)))
+    if len(offsets) < 15 or any(not 2 <= statistics.median(edge) <= 6 for edge in zip(*offsets)):
+        return f"prediction did not move past the current frame: {offsets}"
+    if sum(1 <= l <= 7 and 1 <= r <= 7 and abs(l - r) <= 2 for l, r in offsets) < 0.7 * len(offsets):
+        return f"unstable prediction: {offsets}"
+
+
+def check_reversal(folder):
+    """Test both directions and reject a stale object after a cut or damage to the fixed HUD."""
+    motion = {-8: [], 8: []}
+    hold = []
+    cuts = []
+    hud = []
+    previous = None
+    for i in range(48):
+        source = folder / f"source{i}.ppm"
+        if not source.exists():
+            previous = None
+            continue
+        predicted = folder / f"gen{i}.ppm"
+        left, right = box_edges(source)
+        next_left, next_right = box_edges(predicted)
+        header, pixels = predicted.read_bytes().split(b"\n", 1)
+        width, height = map(int, header.split()[1:3])
+        for y in range(height // 3 + 10, height // 3 + 45):
+            at = (y * width + 152) * 3
+            hud.append(min(pixels[at:at + 6]))
+        if left is None:
+            cuts.append(next_left is None and max(pixels[:width * 3:3]) < 26)
+        elif next_left is None:
+            return f"the predicted object disappeared at pair {i}"
+        elif previous is not None:
+            delta = left - previous
+            if delta in motion:
+                motion[delta].append((next_left - left, next_right - right))
+            elif not delta:
+                hold.append(max(abs(next_left - left), abs(next_right - right)))
+        previous = left
+    for delta, pairs in motion.items():
+        if len(pairs) < 5 or any(abs(statistics.median(edge) - delta / 2) > 1 for edge in zip(*pairs)):
+            return f"wrong direction after {delta}px motion: {pairs}"
+    if len(hold) < 2 or max(hold) > 1 or not cuts or not all(cuts):
+        return f"motion while stopped {hold} or ghost after cut {cuts}"
+    if min(hud) < 246:
+        return f"the stationary HUD moved or faded (minimum channel {min(hud)})"
 
 
 def check_overlay(folder, generated):
@@ -172,15 +247,24 @@ def check_pacing(folder, target=None):
 def check_deck_trace(folder, target, segments, output):
     """Independently check the contract at the actual vkQueuePresentKHR call boundary."""
     with open(folder / "presents.csv", newline="") as file:
-        rows = [list(map(int, row[:6])) for row in csv.reader(file)]
+        rows = [list(map(int, row[:7])) for row in csv.reader(file)]
     if len(rows) < 40:
         return "not enough Deck presents"
     period = round(1e9 / target)
     ages = []
-    for i, (sent, due, real, _, issued, finished) in enumerate(rows):
+    for i, (sent, due, real, _, issued, finished, predicted) in enumerate(rows):
         if sent < finished or sent < due:
             return "frame sent before its fence or planned submission"
-        if not real:
+        if predicted and real:
+            if due != issued or i + 1 == len(rows) or rows[i + 1][2] or not rows[i + 1][6]:
+                return "the current frame waited for its prediction or lost its partner"
+            deadline = issued + period + min(finished - issued, period // 4)
+            if rows[i + 1][4] != issued or rows[i + 1][1] != deadline:
+                return "wrong prediction deadline"
+        elif predicted:
+            if i == 0 or not rows[i - 1][2] or not rows[i - 1][6] or rows[i - 1][4] != issued:
+                return "prediction before the real frame"
+        elif not real:
             if i + 1 == len(rows) or not rows[i + 1][2] or rows[i + 1][4] != issued:
                 return "generated frame without its real partner"
             if rows[i + 1][1] - due != period:
@@ -199,6 +283,8 @@ def check_deck_trace(folder, target, segments, output):
             # Exclude the mode-change window, shader warm-up and the last boundary frame.
             low, high = start + (end - start) // 3, end - 20_000_000
             pairs = [row for row in rows if low <= row[4] < high]
+            if fps != 30 and any(row[6] for row in pairs):
+                return f"predicted outside the 30 fps band at {fps} fps"
             if fps in (60, 20):
                 if any(not row[2] for row in pairs):
                     return f"generated during native segment at {fps} fps"
@@ -250,6 +336,8 @@ def run(case, args, game):
         }
         if expect.get("overlay"):
             env["ZEROFG_DUMP_PRESENTED"] = "1"
+        if expect.get("ahead") or expect.get("reversal"):
+            env["ZEROFG_DUMP_PAIR"] = "1"
         layers, paths = [], [str(game.parent / "explicit")]
         if args.validation:
             layers.append("VK_LAYER_KHRONOS_validation")
@@ -277,6 +365,10 @@ def run(case, args, game):
             problems.append("the game was not told that the swapchain was lost")
         if done.returncode != 0:
             problems.append(f"exit code {done.returncode}\n{summary(output)}")
+        elif "VALIDATION: " in output:
+            # The fake display validates game IDs independently of test_game.
+            # Its diagnostics cannot change the process exit code.
+            problems.append(f"display validation failed\n{summary(output)}")
         status_file = folder / "status.json"
         status = json.loads(status_file.read_text()) if status_file.exists() else {}
         state = expect.get("state", "active")
@@ -335,9 +427,13 @@ def run(case, args, game):
                     problems.append(f"the display missed frames: {note}")
             if expect.get("motion") and (problem := check_motion(folder)):
                 problems.append(problem)
+            if expect.get("ahead") and (problem := check_prediction(folder)):
+                problems.append(problem)
+            if expect.get("reversal") and (problem := check_reversal(folder)):
+                problems.append(problem)
         if expect.get("overlay") and (problem := check_overlay(folder, state == "active")):
             problems.append(problem)
-        for kept in ("gen10", "gen40", "shown10"):
+        for kept in ("gen10", "gen40", "shown10", "source10", "source40"):
             if args.keep and (folder / f"{kept}.ppm").exists():
                 Path(args.keep).mkdir(parents=True, exist_ok=True)
                 (Path(args.keep) / f"{name}-{kept}.ppm").write_bytes((folder / f"{kept}.ppm").read_bytes())
@@ -414,11 +510,11 @@ def main():
             continue
         result, note = run(case, args, (args.build / "test_game").resolve())
         failed += result == "FAILED"
-        print(f"{result:8}{case[0]:16}{note}", flush=True)
+        print(f"{result:8}{case[0]:24}{note}", flush=True)
     if args.only in (None, "launcher"):
         result, note = run_launcher(args, (args.build / "test_game").resolve())
         failed += result == "FAILED"
-        print(f"{result:8}{'launcher':16}{note}", flush=True)
+        print(f"{result:8}{'launcher':24}{note}", flush=True)
     return 1 if failed else 0
 
 

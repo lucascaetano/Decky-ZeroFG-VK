@@ -39,15 +39,25 @@ class DeckPacer {
 
   static double Target(double hz) { return hz > 0 ? std::min(kTargetFps, hz) : kTargetFps; }
 
+  // The real can only be presented after its copy. If the copy consistently
+  // takes 2 ms, scheduling the prediction from entry yields alternating
+  // 14.7/18.7 ms gaps. Correct only the synthetic deadline, never the real.
+  static uint64_t PredictionDeadline(uint64_t issue, uint64_t copied, uint64_t due) {
+    if (due <= issue || copied <= issue) return due;
+    return due + std::min(copied - issue, (due - issue) / 4);
+  }
+
   enum class Mode { kNative, kFill, kSlow, kBusy };
 
   struct Plan {
     uint64_t generated_ns = 0;  // zero means no work for the interpolator
     uint64_t real_ns = 0;       // zero means forward as soon as the fence signals
     bool skipped = false;       // a needed frame was unsafe, not an intentionally empty slot
+    float ahead = 0;            // nonzero: show the real first, predict this fraction of the last pair
   };
 
   Mode mode() const { return mode_; }
+  bool predicting() const { return predicting_; }
   uint64_t period_ns() const { return period_; }
 
   // Observe the game at entry to present, before any work or wait imposed by the layer.
@@ -84,7 +94,7 @@ class DeckPacer {
   // Keep one evenly spaced output clock. At 40 fps the successive advances are one,
   // two, one, two ticks. At 30 fps they are two each. Beyond 2x, re-anchor instead of
   // accumulating a debt. Only the middle of a two-tick span is interpolated.
-  Plan Schedule(uint64_t now, bool have_previous, bool backlog) {
+  Plan Schedule(uint64_t now, bool have_previous, bool backlog, bool allow_prediction = false) {
     const uint64_t previous = issued_;
     issued_ = now;
     if (!have_previous || !previous || now <= previous || now - previous > kMaxPairNs) {
@@ -92,6 +102,23 @@ class DeckPacer {
       ResetPhase();
       return {};
     }
+
+    // Only predict from a stable pair at about half the target. The wider exit
+    // band keeps the order constant across normal frame-time noise. Never use
+    // a 30 fps threshold at 40/50 Hz, or let alternating hitches fool the mean.
+    const uint64_t span = now - previous;
+    const auto usable = [](uint64_t dt) { return dt >= 26500000 && dt <= 40000000; };
+    const bool predict = allow_prediction && period_ <= 17000000 && usable(span) &&
+        mean_ >= (predicting_ ? 30750000u : 32000000u) && mean_ <= (predicting_ ? 36500000u : 35000000u) &&
+        std::count_if(intervals_.begin(), intervals_.end(), usable) >= 7;
+    if (predicting_ && !predict) {
+      // The preceding prediction already covered this interval. Show its
+      // actual endpoint, then start interpolating the next pair.
+      cursor_ = now + period_;
+      ResetPhase();
+      return {};
+    }
+    predicting_ = predict;
 
     // The expected surplus over one tick tells us when the next tick belongs to a
     // generated image. A little tolerance keeps 29.97/30 and 59.94/60 from oscillating.
@@ -102,6 +129,7 @@ class DeckPacer {
     // ratio even a small cost change could swap two fills for two empty slots.
     if (next + kTolerance >= now + extra) {
       cursor_ = std::min(next, now + period_);
+      if (predict) return {};
       return {0, std::max(now, cursor_ + cost_ - advance_)};
     }
     if (backlog || drain_ || now - previous < period_ || now - previous > mean_ + period_ / 2) {
@@ -111,6 +139,11 @@ class DeckPacer {
     // Pull an expensive hold forward without moving the next tick forward with it.
     // Moving the clock as well would overfill it at 31-35 fps.
     cursor_ = std::max(next, now > kTolerance ? now - kTolerance : now) + period_;
+    if (predict) {
+      // Preserve the fractional fill accounting above. Never hold the real
+      // for a predicted frame, or project more than 55% of the measured step.
+      return {now + period_, now, false, std::clamp(float(period_) / float(span), 0.4f, 0.55f)};
+    }
     // A warm-up spike can leave e.g. 40 -> 60 permanently half a tick behind.
     // Reclaim only slack shared by the last several interpolations. Adjust the
     // actual submissions, never the clock which decides how many images to make.
@@ -180,6 +213,7 @@ class DeckPacer {
 
   void ResetPhase() {
     advance_ = 0;
+    predicting_ = false;
     slack_.fill(0);
   }
 
@@ -187,6 +221,7 @@ class DeckPacer {
     if (next != mode_) {
       mode_ = next;
       issued_ = cursor_ = 0;
+      ResetPhase();
       drain_ = false;
       queued_ = blocked_ = unavailable_ = 0;
     }
@@ -206,7 +241,7 @@ class DeckPacer {
   uint32_t slow_ = 0, good_ = 0, blocked_ = 0, unavailable_ = 0;
   uint64_t check_queue_ = 0, drain_backoff_ = kRetryNs / 2;
   uint32_t queued_ = 0;
-  bool drain_ = false;
+  bool drain_ = false, predicting_ = false;
 };
 
 }  // namespace zfgl

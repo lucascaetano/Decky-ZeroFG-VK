@@ -52,7 +52,7 @@ class SettingsTest(Case):
 
     def test_wrong_values_are_refused(self):
         for key, value in [("multiplier", 5), ("multiplier", True), ("enabled", 1), ("deck_60", "1"),
-                           ("fps_cap", "40"), ("nothing", 1)]:
+                           ("predict_30", 1), ("fps_cap", "40"), ("nothing", 1)]:
             with self.assertRaises(ValueError, msg=f"{key}={value!r}"):
                 self.settings.set(None, key, value)
         for appid in ("../x", "", "0", "12345678901"):
@@ -90,6 +90,20 @@ class SettingsTest(Case):
         self.files.write_settings(settings)
         self.assertIn("deck_60=0\n", path.read_text())
         self.assertEqual(Settings(self.settings.path).for_game("1")["fps_cap"], 40)
+
+    def test_prediction_setting_round_trips_per_game(self):
+        self.assertTrue(DEFAULTS["predict_30"])
+        self.settings.set_profile("570", "Game", True)
+        self.settings.set("570", "predict_30", False)
+        saved = Settings(self.settings.path)
+        self.assertTrue(saved.default["predict_30"])
+        self.assertFalse(saved.for_game("570")["predict_30"])
+        self.files.write_settings(saved)
+        game = self.files.config / "games/570.conf"
+        self.assertIn("predict_30=0\n", game.read_text())
+        saved.set("570", "predict_30", True)
+        self.files.write_settings(saved)
+        self.assertIn("predict_30=1\n", game.read_text())
 
     def test_render_leaves_an_automatic_refresh_out(self):
         self.assertNotIn("refresh_hz", render(DEFAULTS))
@@ -292,6 +306,11 @@ class LaunchOptionsPluginTest(Case):
         self.assertFalse(files.launch_options_plugin())
         launcher = self.home / "homebrew/plugins/decky-launch-options/run.py"
         # The script on the Deck always contains a Unix-style absolute path.
+        if os.name == "nt":
+            # A drive-less /path resolves on the current volume. TEMP may be
+            # on a different volume from the project in a Windows build.
+            self.addCleanup(os.chdir, Path.cwd())
+            os.chdir(self.home)
         linux_path = launcher.as_posix().removeprefix(launcher.drive)
         script = self.home / ".dlo/run"
         script.parent.mkdir()

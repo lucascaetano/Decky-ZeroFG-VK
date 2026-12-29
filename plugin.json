@@ -1,10 +1,10 @@
 {
   "name": "Decky-ZeroFG-VK",
-  "author": "sherkovpt",
+  "author": "lucascaetano / sherkovpt",
   "flags": [],
   "api_version": 1,
   "publish": {
     "tags": ["steam-deck", "frame-generation", "vulkan"],
-    "description": "Dynamic 60 fps for Steam Deck LCD and OLED. An independent build of Decky-ZeroFG-VK."
+    "description": "Dynamic 60 fps for Steam Deck LCD and OLED. Presents real frames first near 30 fps. Independent experimental build."
   }
 }

@@ -81,6 +81,12 @@ def main(scene=None):
         sys.exit("Steam Deck requires a Linux x86-64 Vulkan shared library")
     if b"ZEROFG_TEST_TIME_SCALE" in library or b"ZEROFG_DUMP" in library:
         sys.exit("test layer cannot be packaged as a release")
+    # Rebuilding only the panel or only the layer can otherwise ship a switch
+    # that has no effect. Both builds must understand the same settings key.
+    if b"predict_30" not in library:
+        sys.exit("outdated layer: rebuild with scripts/build-layer.sh")
+    if b"predict_30" not in (ROOT / "dist/index.js").read_bytes():
+        sys.exit("outdated panel: rebuild with npm run build")
     version = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
     target = ROOT / "out" / f"{NAME}-v{version}.zip"
     target.parent.mkdir(exist_ok=True)

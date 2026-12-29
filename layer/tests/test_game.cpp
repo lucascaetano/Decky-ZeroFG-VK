@@ -61,8 +61,8 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL OnMessage(VkDebugUtilsMessageSeverityFlagB
   // Validation layers 1.4.341 lose the chain acquire -> submit -> present when two other submissions come before the present.
   // It is legal, and this game alone shows the same error with "--late 2" and no layer; the layer's present thread does it.
   if (strstr(data->pMessage, "WRITE_AFTER_PRESENT hazard") && !getenv("ALL_ERRORS")) return VK_FALSE;
-  // vkWaitForPresent2KHR formally wants the swapchain for itself. Waiting on one thread while another presents is what it is for
-  // (DXVK does it, and drivers allow it): only a game that uses it gets this error.
+  // vkWaitForPresent2KHR explicitly allows simultaneous swapchain access
+  // except for destruction. Use ALL_ERRORS=1 to audit older validation layers.
   if (g_waits2 && strstr(data->pMessage, "THREADING ERROR : object of type VkSwapchainKHR") && !getenv("ALL_ERRORS")) return VK_FALSE;
   fprintf(stderr, "VALIDATION: %s\n", data->pMessage);
   ++g_errors;
@@ -76,8 +76,10 @@ static uint64_t Now() {
 }
 
 // A fixed texture with a bright box that moves 8 px per frame.
-static void Draw(uint8_t* out, int width, int height, uint32_t frame, bool ten_bit, bool bgra) {
-  const int box = 40 + int(frame * 8) % (width - 200);
+static void Draw(uint8_t* out, int width, int height, uint32_t frame, bool ten_bit, bool bgra, bool motion_test) {
+  // An optional reversal, stop, hard cut and stationary two-pixel HUD stroke.
+  const int t = int(frame % 36);
+  const int box = motion_test ? 40 + 8 * (t <= 10 ? t : t < 20 ? 20 - t : 0) : 40 + int(frame * 8) % (width - 200);
   auto* pixels = reinterpret_cast<uint32_t*>(out);
   for (int y = 0; y < height; ++y) {
     for (int x = 0; x < width; ++x) {
@@ -88,6 +90,8 @@ static void Draw(uint8_t* out, int width, int height, uint32_t frame, bool ten_b
         g = cell ? 230 : 160;
         b = 30;
       }
+      if (motion_test && t >= 26) r = 20, g = 44, b = 190;
+      if (motion_test && x >= 152 && x < 154 && y >= height / 3 + 10 && y < height / 3 + 45) r = g = b = 255;
       if (ten_bit) pixels[y * width + x] = 3u << 30 | (bgra ? r : b) << 22 | g << 12 | (bgra ? b : r) << 2;
       else pixels[y * width + x] = 0xffu << 24 | (bgra ? r << 16 | g << 8 | b : b << 16 | g << 8 | r);
     }
@@ -98,6 +102,7 @@ int main(int argc, char** argv) {
   int frames = 120, width = 640, height = 360;
   std::vector<int> rates{30};
   bool srgb = false, ten_bit = false, x11 = false, resize = false, worker = false, use_present_id = false, mailbox = false;
+  bool motion_test = false;
   bool use_present_id2 = false;
   size_t late = 0;
   for (int i = 1; i < argc; ++i) {
@@ -115,6 +120,7 @@ int main(int argc, char** argv) {
     else if (arg == "--x11") x11 = true;
     else if (arg == "--resize") resize = true;
     else if (arg == "--worker") worker = true;
+    else if (arg == "--motion-test") motion_test = true;
     else if (arg == "--present-id") use_present_id = true;
     else if (arg == "--present-id2") use_present_id2 = g_waits2 = true;
     else if (arg == "--mailbox") mailbox = true;
@@ -397,7 +403,7 @@ int main(int argc, char** argv) {
     }
     CHECK(got);
     vkResetFences(device, 1, &fences[slot]);
-    Draw(mapped[slot], width, height, uint32_t(frame), ten_bit, bgra);
+    Draw(mapped[slot], width, height, uint32_t(frame), ten_bit, bgra, motion_test);
 
     const VkCommandBuffer cmd = cmds[slot];
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
