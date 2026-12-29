@@ -122,9 +122,10 @@ class DeckReportTest(unittest.TestCase):
         runs = []
         for prediction, submit in [(False, 19), (True, 3), (True, 2), (False, 20)]:
             sample = dict(real_fps=30, shown_fps=60, deck_mode="predict" if prediction else "fill",
-                          submit_p95_ms=submit, skipped=0)
+                          submit_p95_ms=submit, return_p95_ms=submit + (5 if prediction else 1), skipped=0)
             runs.append(dict(entrada_fps=30, previsao=prediction, resumo=medir.summarize([sample] * 5)))
-        self.assertEqual(medir.compare_30(runs), {"reducao_envio_ms": 17, "reducao_apresentacao_ms": None})
+        self.assertEqual(medir.compare_30(runs), {"reducao_envio_ms": 17, "reducao_retorno_ms": 13,
+                                                 "reducao_apresentacao_ms": None})
         self.assertIsNone(medir.compare_30(runs[:2]))
         for key, value in [("modos", {"predict": 2, "busy": 1}), ("enviados_fps", 45),
                            ("reais_fps", 22), ("envio_mediana_p95_ms", None)]:

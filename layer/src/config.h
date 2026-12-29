@@ -60,7 +60,7 @@ struct StatusInfo {
   float fps_cap = 0;
   bool automatic = false, measured = false;  // measured: refresh_hz comes from the display itself
   float target_fps = 0;  // nonzero for Dynamic 60 only
-  float submit_p95_ms = 0, hold_p95_ms = 0, display_p95_ms = 0;
+  float submit_p95_ms = 0, return_p95_ms = 0, hold_p95_ms = 0, display_p95_ms = 0;
   const char* deck_mode = "";
   uint32_t skipped = 0;
   const char* backend = "none";

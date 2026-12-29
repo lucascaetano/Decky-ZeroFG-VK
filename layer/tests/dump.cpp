@@ -86,8 +86,9 @@ void Swapchain::WriteImage(const std::string& path, uint32_t slot) {
 }
 
 // One line per present, in ns: driver call, planned vsync (Deck: planned driver call), 1 for a real frame,
-// when the present returned, when the game issued the pair, when its fence signalled, prediction flag.
-void Swapchain::WriteTrace(const Job& job, const Output& output, uint64_t started, uint64_t ended) {
+// when the present returned, when the game issued the pair, observed fence (0 for a direct real), prediction flag.
+// The last column is the signed driver result. A rejected direct real must cancel its prediction.
+void Swapchain::WriteTrace(const Job& job, const Output& output, uint64_t started, uint64_t ended, VkResult result) {
   static FILE* const file = [] {
     const char* folder = getenv("ZEROFG_DUMP");
     return folder ? fopen((std::string(folder) + "/presents.csv").c_str(), "w") : nullptr;
@@ -97,7 +98,7 @@ void Swapchain::WriteTrace(const Job& job, const Output& output, uint64_t starte
                                uint64_t(job.ahead > 0)}) {
     fprintf(file, "%llu,", static_cast<unsigned long long>(value));
   }
-  fputc(10, file);
+  fprintf(file, "%d\n", int(result));
   fflush(file);
 }
 

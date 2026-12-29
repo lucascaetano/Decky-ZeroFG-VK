@@ -173,8 +173,7 @@ bool Swapchain::CreateResources(Queue& queue) {
     if (device_.CreateFence(dev, &fence, nullptr, &slots_[i].fence) != VK_SUCCESS) return false;
     if (deck_enabled_) {
       slots_[i].prediction = buffers[slot_count_ + i];
-      if (device_.set_loader_data(dev, slots_[i].prediction) != VK_SUCCESS ||
-          device_.CreateFence(dev, &fence, nullptr, &slots_[i].copied) != VK_SUCCESS) return false;
+      if (device_.set_loader_data(dev, slots_[i].prediction) != VK_SUCCESS) return false;
     }
     const uint32_t generated = deck_enabled_ ? 1 : kMaxGenerated;
     for (uint32_t j = 0; j < generated; ++j) {
@@ -299,7 +298,6 @@ void Swapchain::DestroyResources() {
 #endif
   for (Slot& slot : slots_) {
     device_.DestroyFence(dev, slot.fence, nullptr);
-    device_.DestroyFence(dev, slot.copied, nullptr);
     for (const VkSemaphore s : slot.acquired) device_.DestroySemaphore(dev, s, nullptr);
     slot = {};
   }
@@ -364,7 +362,7 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
     tuner_ = {};
     std::lock_guard<std::mutex> lock(pace_mutex_);
     deck_ = {};
-    submit_delays_ = hold_delays_ = display_delays_ = {};
+    submit_delays_ = return_delays_ = hold_delays_ = display_delays_ = {};
     probe_.Stop();
     probed_for_ = -1;
     measured_hz_ = 0;
@@ -651,13 +649,10 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
   }
   const uint32_t generated = job.count;
   job.outputs[job.count++] = {info.pImageIndices[0], plan.outputs[plan.count - 1].present_ns, true};
-  if (generated == 1 && ahead > 0) {
-    job.copied = slot.copied;
-    job.ahead = ahead;
-  }
+  if (generated == 1) job.ahead = ahead;
 
+  slot.submitted = false;
   Record(slot, targets_[info.pImageIndices[0]].image, job, phases, overlay);
-  if (job.copied) std::swap(job.outputs[0], job.outputs[1]);
 
   // Interpolation waits for all images. A prediction only needs the extra image
   // for the second submission. Its acquisition must never gate the game image.
@@ -675,36 +670,6 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
   submit.pCommandBuffers = &slot.cmd;
   submit.signalSemaphoreCount = job.count;
   submit.pSignalSemaphores = signals.data();
-  VkResult result;
-  {
-    std::lock_guard<std::mutex> lock(queue.mutex);
-    if (job.copied) {
-      submit.waitSemaphoreCount = info.waitSemaphoreCount;
-      submit.signalSemaphoreCount = 1;
-      result = device_.QueueSubmit(queue.handle, 1, &submit, slot.copied);
-      if (result == VK_SUCCESS) {
-        submit.waitSemaphoreCount = 1;
-        submit.pWaitSemaphores = slot.acquired.data();
-        submit.pCommandBuffers = &slot.prediction;
-        submit.pSignalSemaphores = &signals[1];
-        result = device_.QueueSubmit(queue.handle, 1, &submit, slot.fence);
-      }
-    } else {
-      result = device_.QueueSubmit(queue.handle, 1, &submit, slot.fence);
-    }
-  }
-  slot.submitted = result == VK_SUCCESS;
-  next_slot_ = (next_slot_ + 1) % slots;
-  if (result != VK_SUCCESS) {
-    Fail("the submission failed (" + std::to_string(int(result)) + ")");
-    retired_ = true;
-    return result;
-  }
-  have_previous_ = true;
-#ifdef ZFGL_DUMP
-  if (overlay) DumpPresented(queue, targets_[info.pImageIndices[0]].image);
-#endif
-
   const auto* id = FindInChain<VkPresentIdKHR>(info.pNext, VK_STRUCTURE_TYPE_PRESENT_ID_KHR);
   if (id && id->pPresentIds) {
     job.has_id = true;
@@ -719,6 +684,61 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
   if (fence && fence->pFences) job.present_fence = fence->pFences[0];
   job.has_mode = FindInChain<VkSwapchainPresentModeInfoEXT>(
                      info.pNext, VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT) != nullptr;
+
+  const auto enqueue = [&](VkFence fence) {
+    std::lock_guard<std::mutex> lock(queue.mutex);
+    return device_.QueueSubmit(queue.handle, 1, &submit, fence);
+  };
+  VkResult result = VK_SUCCESS;
+  if (job.ahead > 0) {
+    // Schedule only permits prediction with no earlier job in flight. Queue
+    // the real *before* submitting synthesis, so even a WSI that inserts a
+    // queue operation for present cannot put motion estimation ahead of it.
+    // Its per-image semaphore waits for the copy without a host fence roundtrip.
+    submit.waitSemaphoreCount = info.waitSemaphoreCount;
+    submit.signalSemaphoreCount = 1;
+    submit.pSignalSemaphores = &signals[1];
+    result = enqueue(VK_NULL_HANDLE);
+    if (result == VK_SUCCESS) {
+#ifdef ZFGL_DUMP
+      if (overlay) DumpPresented(queue, targets_[info.pImageIndices[0]].image);
+#endif
+      Job real = job;
+      real.outputs[0] = job.outputs[1];
+      real.count = 1;
+      real.dump_slot = 0;
+      const uint64_t submitted = PresentJob(real);
+      const VkResult shown = VkResult(last_result_.load());
+      if (shown < 0) {
+        // Do not submit a prediction to a retired swapchain. Destruction
+        // drains the copy and releases the unused acquired image.
+        if (info.pResults) info.pResults[0] = shown;
+        return shown;
+      }
+
+      job.outputs[0].show_ns = DeckPacer::PredictionDeadline(now, submitted, job.outputs[0].show_ns);
+      job.count = 1;
+      job.has_id = job.has_id2 = false;
+      job.present_fence = VK_NULL_HANDLE;
+      submit.waitSemaphoreCount = 1;
+      submit.pWaitSemaphores = slot.acquired.data();
+      submit.pCommandBuffers = &slot.prediction;
+      submit.pSignalSemaphores = &signals[0];
+    }
+  }
+  if (result == VK_SUCCESS) result = enqueue(slot.fence);
+  slot.submitted = result == VK_SUCCESS;
+  next_slot_ = (next_slot_ + 1) % slots;
+  if (result != VK_SUCCESS) {
+    Fail("the submission failed (" + std::to_string(int(result)) + ")");
+    retired_ = true;
+    if (info.pResults) info.pResults[0] = result;
+    return result;
+  }
+  have_previous_ = true;
+#ifdef ZFGL_DUMP
+  if (overlay && !job.ahead) DumpPresented(queue, targets_[info.pImageIndices[0]].image);
+#endif
   {
     std::lock_guard<std::mutex> lock(job_mutex_);
     submitted_.push_back(job);
@@ -778,9 +798,8 @@ void Swapchain::Record(Slot& slot, VkImage game_image, Job& job, const std::arra
            {Barrier(game_image, game_access, 0, game_layout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
             Barrier(current.image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)});
-  if (job.copied) {
+  if (job.ahead > 0) {
     device_.EndCommandBuffer(cmd);
-    device_.ResetFences(dev, 1, &slot.copied);
     cmd = slot.prediction;
     device_.ResetCommandBuffer(cmd, 0);
     device_.BeginCommandBuffer(cmd, &begin);
@@ -875,6 +894,7 @@ void Swapchain::LogPlay(const Settings& settings, const StatusInfo& status, doub
   p.gpu_most_ms = std::max(p.gpu_most_ms, double(status.gpu_ms));
   p.latency_ms += double(status.latency_ms);
   p.max_submit_p95_ms = std::max(p.max_submit_p95_ms, double(status.submit_p95_ms));
+  p.max_return_p95_ms = std::max(p.max_return_p95_ms, double(status.return_p95_ms));
   p.max_hold_p95_ms = std::max(p.max_hold_p95_ms, double(status.hold_p95_ms));
   p.max_display_p95_ms = std::max(p.max_display_p95_ms, double(status.display_p95_ms));
   p.real += real;
@@ -887,9 +907,10 @@ void Swapchain::LogPlay(const Settings& settings, const StatusInfo& status, doub
   if (++p.reports < kReportsPerLogLine) return;
   if (settings.deck_60) {
     Log("deck: target %.2f, %.1f -> %.1f fps, %u skipped, %u reports (%u fill, %u predict, %u busy, %u slow), "
-        "max 1s p95: submit %.1f ms, post-fence %.1f ms, present wait %.1f ms (0 unavailable)",
+        "max 1s p95: submit %.3f ms, driver return %.3f ms, post-fence %.3f ms, present wait %.3f ms (0 unavailable)",
         double(status.target_fps), p.real / p.seconds, p.shown / p.seconds, p.skipped, p.reports, p.fill_reports,
-        p.predict_reports, p.busy_reports, p.slow_reports, p.max_submit_p95_ms, p.max_hold_p95_ms, p.max_display_p95_ms);
+        p.predict_reports, p.busy_reports, p.slow_reports, p.max_submit_p95_ms, p.max_return_p95_ms, p.max_hold_p95_ms,
+        p.max_display_p95_ms);
     p = {};
     return;
   }
@@ -948,6 +969,7 @@ void Swapchain::ReportStatus(const Settings& settings, uint64_t now, const char*
         case DeckPacer::Mode::kBusy: status.deck_mode = "busy"; break;
       }
       status.submit_p95_ms = submit_delays_.TakeP95Ms();
+      status.return_p95_ms = return_delays_.TakeP95Ms();
       status.hold_p95_ms = hold_delays_.TakeP95Ms();
       status.display_p95_ms = display_delays_.TakeP95Ms();
     }
@@ -1036,26 +1058,7 @@ void Swapchain::FenceLoop() {
     // game whose next submission is what the GPU is waiting for.
     // A cold shader compile can last longer than a timeout. Never read back or
     // present an unfinished job. Retire failed jobs in order so slot reuse stays safe.
-    VkResult result = VK_SUCCESS;
-    if (job.copied) {
-      result = wait(job.copied);
-      if (result == VK_SUCCESS) {
-        Job real = job;
-        real.count = 1;
-        real.keep_slot = true;
-        real.dump_slot = 0;
-        real.done_ns = NowNs();
-        release(real);
-        // The game ID and present fence belong solely to the real. Leave one
-        // pending slot until the predictor and its presentation have finished.
-        job.has_id = job.has_id2 = false;
-        job.present_fence = VK_NULL_HANDLE;
-        job.outputs[0] = job.outputs[1];
-        job.outputs[0].show_ns = DeckPacer::PredictionDeadline(job.issue_ns, real.done_ns, job.outputs[0].show_ns);
-        job.count = 1;
-      }
-    }
-    if (result == VK_SUCCESS) result = wait(job.fence);
+    const VkResult result = wait(job.fence);
     if (result != VK_SUCCESS) {
       NoteResult(result);
       job.count = 0;
@@ -1063,7 +1066,7 @@ void Swapchain::FenceLoop() {
       std::lock_guard<std::mutex> lock(pace_mutex_);
       job.done_ns = NowNs();
       readiness_.ObserveCompleted(job.issue_ns, std::min(job.done_ns, job.issue_ns + kSlowestNs));
-      if (job.deck_60 && (job.count == 2 || job.copied)) deck_.Complete(job.issue_ns, job.done_ns);
+      if (job.deck_60 && (job.count == 2 || job.ahead > 0)) deck_.Complete(job.issue_ns, job.done_ns);
     }
     release(job);
   }
@@ -1084,13 +1087,14 @@ void Swapchain::PresentLoop() {
     {
       std::lock_guard<std::mutex> lock(job_mutex_);
       if (!job.count && (job.has_id || job.has_id2)) game_id_failed_ = job.has_id2 ? job.id2 : job.id;
-      if (!job.keep_slot) --pending_;
+      --pending_;
     }
     job_done_.notify_all();
   }
 }
 
-void Swapchain::PresentJob(const Job& job) {
+uint64_t Swapchain::PresentJob(const Job& job) {
+  uint64_t real_sent = 0;
 #ifdef ZFGL_DUMP
   if (job.dump_slot) WriteDump(job.dump_slot - 1, job.ahead > 0);
 #endif
@@ -1131,13 +1135,14 @@ void Swapchain::PresentJob(const Job& job) {
       result = device_.QueuePresentKHR(job.queue->handle, &info);
     }
     const uint64_t ended = NowNs();
+    if (output.real) real_sent = started;
     NoteResult(result);
     if (output.real && (job.has_id || job.has_id2)) {
       std::lock_guard<std::mutex> lock(job_mutex_);
       (result < 0 ? game_id_failed_ : game_id_done_) = job.has_id2 ? job.id2 : job.id;
     }
 #ifdef ZFGL_DUMP
-    WriteTrace(job, output, started, ended);
+    WriteTrace(job, output, started, ended, result);
 #endif
     if (result < 0) continue;
     ++shown_count_;
@@ -1145,7 +1150,8 @@ void Swapchain::PresentJob(const Job& job) {
     if (job.deck_60 && output.real) {
       std::lock_guard<std::mutex> lock(pace_mutex_);
       submit_delays_.Add(started - job.issue_ns);
-      hold_delays_.Add(started - job.done_ns);
+      return_delays_.Add(ended - job.issue_ns);
+      if (job.done_ns) hold_delays_.Add(started - job.done_ns);
       deck_.Returned(job.issue_ns, ended);
     }
     if (feedback_ == Feedback::kGame2) id = output.real && job.has_id2 ? job.id2 : 0;
@@ -1157,6 +1163,7 @@ void Swapchain::PresentJob(const Job& job) {
       shown_ready_.notify_one();
     }
   }
+  return real_sent;
 }
 
 VkResult Swapchain::WaitUntilShown(uint64_t id) {

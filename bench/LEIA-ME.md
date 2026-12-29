@@ -30,7 +30,8 @@ A meta é o menor valor entre 60 e a frequência informada. Feche jogos antes do
 ## Como ler
 
 - **Reais → enviados** são as medianas das taxas que chegaram à camada e saíram para o driver em janelas de aproximadamente um segundo. O compositor pode mostrar menos. O resumo descarta os dois primeiros relatórios de cada taxa quando existem pelo menos quatro.
-- **Envio p95 típico** é a mediana dos percentis 95 das janelas que tiveram amostras do interpolador. Mede da entrada da apresentação do quadro real até a chamada ao driver. O JSON traz também o maior p95 observado, o tempo após o sinal da GPU e a conclusão de apresentação quando disponível. Um valor nulo indica ausência de amostra.
+- **Envio p95 típico** é a mediana dos percentis 95 das janelas que tiveram amostras. Mede da entrada da apresentação do quadro real até a chamada ao driver. O pedido pode chegar antes de a GPU terminar o quadro. O semáforo Vulkan só permite a exibição após a conclusão da cópia.
+- **Retorno do driver** inclui o tempo que a chamada levou para retornar. **Apresentação** usa a confirmação do driver quando disponível. O JSON traz também o maior p95 de envio observado e o tempo após o sinal da GPU nos modos que esperam esse sinal. Um valor nulo indica ausência de amostra.
 - **Modos** contam janelas em previsão (`predict`), interpolação (`fill`), taxa nativa (`native`), preparação (`warming`), recuperação da fila ou da GPU (`busy`) e taxa de entrada muito baixa (`slow`). Em modo nativo é normal não haver medição de envio pelo interpolador.
 - **Pulados** soma os preenchimentos descartados nas janelas incluídas. Se houver muitas pausas, repita com resolução menor e verifique o limite de energia.
 

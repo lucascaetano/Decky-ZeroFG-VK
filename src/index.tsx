@@ -130,7 +130,9 @@ function describe(state: State, game: Game, unlinked: boolean): { label: string;
       }
       if (status.state === "active") {
         const ms = status.submit_p95_ms;
-        const delay = ms ? t("deckSubmit", { ms: ms.toLocaleString(undefined, { maximumFractionDigits: ms < 10 ? 1 : 0 }) }) : "";
+        const delay = ms ? t("deckSubmit", {
+          ms: ms.toLocaleString(undefined, { maximumFractionDigits: ms < 0.1 ? 2 : ms < 10 ? 1 : 0 }),
+        }) : "";
         const mode = status.deck_mode === "predict" ? "deckPredicting" : "deckStatus";
         return {
           label: t("active", { real, shown: Math.round(status.shown_fps) }),

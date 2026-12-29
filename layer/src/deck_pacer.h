@@ -39,12 +39,12 @@ class DeckPacer {
 
   static double Target(double hz) { return hz > 0 ? std::min(kTargetFps, hz) : kTargetFps; }
 
-  // The real can only be presented after its copy. If the copy consistently
-  // takes 2 ms, scheduling the prediction from entry yields alternating
-  // 14.7/18.7 ms gaps. Correct only the synthetic deadline, never the real.
-  static uint64_t PredictionDeadline(uint64_t issue, uint64_t copied, uint64_t due) {
-    if (due <= issue || copied <= issue) return due;
-    return due + std::min(copied - issue, (due - issue) / 4);
+  // If handing off the real consistently takes 2 ms, scheduling the prediction
+  // from entry yields alternating 14.7/18.7 ms gaps. Correct only the synthetic
+  // deadline, never the real. Do not feed a blocking driver wait into the clock.
+  static uint64_t PredictionDeadline(uint64_t issue, uint64_t sent, uint64_t due) {
+    if (due <= issue || sent <= issue) return due;
+    return due + std::min(sent - issue, (due - issue) / 4);
   }
 
   enum class Mode { kNative, kFill, kSlow, kBusy };

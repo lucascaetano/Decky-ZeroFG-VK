@@ -60,16 +60,23 @@ CASES = [
      {"ratio": 2, "target": 60, "fps": 30, "frames": 180, "mode": "predict", "reversal": True}),
     ("deck-predict-id", ["--fps", "30", "--present-id", "--worker"], {"deck_60": 1, "predict_30": 1},
      {"ratio": 2, "target": 60, "fps": 30, "frames": 180, "display": True, "mode": "predict", "ahead": True}),
+    ("deck-predict-oled", ["--fps", "30", "--present-id2"], {"deck_60": 1, "predict_30": 1, "refresh_hz": 0},
+     {"ratio": 2, "target": 60, "fps": 30, "frames": 180, "display_hz": 90, "system_hz": 90, "refresh": 90,
+      "mode": "predict", "ahead": True}),
     ("deck-predict-compat", ["--fps", "30", "--srgb"], {"deck_60": 1, "predict_30": 1, "compat": 1},
      {"ratio": 2, "target": 60, "fps": 30, "frames": 180, "mode": "predict", "ahead": True}),
     ("deck-predict-10bit", ["--fps", "30", "--10bit"], {"deck_60": 1, "predict_30": 1},
      {"ratio": 2, "target": 60, "fps": 30, "frames": 180, "mode": "predict", "ahead": True}),
     ("deck-predict-lost", ["--fps", "30", "--present-id2"], {"deck_60": 1, "predict_30": 1},
      {"ratio": 2, "target": 60, "fps": 30, "frames": 210, "mode": "predict", "lost": 90, "display_hz": 60}),
+    ("deck-predict-lost-odd", ["--fps", "30", "--present-id"], {"deck_60": 1, "predict_30": 1},
+     {"ratio": 2, "target": 60, "fps": 30, "frames": 210, "mode": "predict", "lost": 91, "display_hz": 60}),
     ("deck-predict-overlay", ["--fps", "30", "--resize"], {"deck_60": 1, "predict_30": 1, "overlay": 2},
      {"ratio": 2, "target": 60, "fps": 30, "frames": 240, "mode": "predict", "overlay": True}),
     ("deck-predict-switch", ["--fps", "30,45,30,60,20,30", "--worker"], {"deck_60": 1, "predict_30": 1},
      {"ratio": 2, "target": 60, "fps": 30, "frames": 780, "mode": "predict", "segments": [30, 45, 30, 60, 20, 30]}),
+    ("deck-predict-toggle", ["--fps", "30", "--present-id", "--worker"], {"deck_60": 1, "predict_30": 1},
+     {"ratio": 2, "target": 60, "fps": 30, "frames": 360, "mode": "predict", "display": True, "toggle": True}),
     ("deck-oled", ["--fps", "40", "--present-id2"], {"deck_60": 1, "refresh_hz": 0},
      {"ratio": 1.5, "target": 60, "fps": 40, "frames": 240, "display_hz": 90, "system_hz": 90, "refresh": 90}),
     ("deck-unknown", ["--fps", "45", "--srgb"], {"deck_60": 1, "refresh_hz": 0},
@@ -244,21 +251,31 @@ def check_pacing(folder, target=None):
     return {"gap": statistics.median(gaps), "least": min(gaps), "late": sorted(late)[int(len(late) * 0.95)]}
 
 
-def check_deck_trace(folder, target, segments, output):
+def check_deck_trace(folder, target, segments, output, lost):
     """Independently check the contract at the actual vkQueuePresentKHR call boundary."""
     with open(folder / "presents.csv", newline="") as file:
-        rows = [list(map(int, row[:7])) for row in csv.reader(file)]
+        rows = [list(map(int, row)) for row in csv.reader(file)]
     if len(rows) < 40:
         return "not enough Deck presents"
     period = round(1e9 / target)
     ages = []
-    for i, (sent, due, real, _, issued, finished, predicted) in enumerate(rows):
+    for i, (sent, due, real, returned, issued, finished, predicted, result) in enumerate(rows):
+        if result < 0 and (not lost or result != -1000001004):  # VK_ERROR_OUT_OF_DATE_KHR
+            return f"unexpected present result {result}"
+        if sent < issued or returned < sent:
+            return "inconsistent driver timestamps"
         if sent < finished or sent < due:
             return "frame sent before its fence or planned submission"
         if predicted and real:
+            if result < 0:
+                if i + 1 < len(rows) and rows[i + 1][4] == issued:
+                    return "submitted a prediction after losing the swapchain"
+                continue
             if due != issued or i + 1 == len(rows) or rows[i + 1][2] or not rows[i + 1][6]:
                 return "the current frame waited for its prediction or lost its partner"
-            deadline = issued + period + min(finished - issued, period // 4)
+            if finished:
+                return "free-running real observed a host fence"
+            deadline = issued + period + min(sent - issued, period // 4)
             if rows[i + 1][4] != issued or rows[i + 1][1] != deadline:
                 return "wrong prediction deadline"
         elif predicted:
@@ -317,6 +334,56 @@ def summary(output):
     return "\n".join("    " + line for line in lines)
 
 
+def run_toggle(command, env, folder, values, scale):
+    """Toggle only prediction while the application, display and worker keep running."""
+    status, config = folder / "status.json", folder / "game.conf"
+    expected = ["predict", "fill", "predict"]
+    observed = []
+    last = None
+    streak = 0
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as log:
+        with subprocess.Popen(command, env=env, cwd=folder, stdout=log, stderr=subprocess.STDOUT) as game:
+            limit = time.monotonic() + 40 * scale
+            try:
+                while game.poll() is None and len(observed) < len(expected):
+                    if time.monotonic() > limit:
+                        raise TimeoutError("prediction toggle timed out")
+                    time.sleep(0.05)
+                    try:
+                        with status.open() as file:
+                            modified = os.fstat(file.fileno()).st_mtime_ns
+                            if modified == last:
+                                continue
+                            last = modified
+                            sample = json.load(file)
+                    except FileNotFoundError:
+                        continue
+                    wanted = expected[len(observed)]
+                    stable = (sample["state"] == "active" and sample["deck_mode"] == wanted
+                              and sample["target_fps"] == 60 and abs(sample["real_fps"] - 30) < 2
+                              and abs(sample["shown_fps"] - 60) < 4)
+                    streak = streak + 1 if stable else 0
+                    if streak < 2:
+                        continue
+                    observed.append(wanted)
+                    streak = 0
+                    if len(observed) < len(expected):
+                        next_values = {**values, "predict_30": int(wanted == "fill")}
+                        temporary = config.with_suffix(".tmp")
+                        temporary.write_text("".join(f"{k}={v}\n" for k, v in next_values.items()))
+                        temporary.replace(config)
+                game.wait(timeout=40 * scale)
+            finally:
+                if game.poll() is None:
+                    game.kill()
+                    game.wait()
+        log.seek(0)
+        output = log.read()
+    if observed != expected:
+        output += f"\nFAILED live prediction transition: {observed}\n"
+    return subprocess.CompletedProcess(command, game.returncode or int(observed != expected), output, "")
+
+
 def run(case, args, game):
     name, options, settings, expect = case
     with tempfile.TemporaryDirectory(prefix="zerofg-") as temporary:
@@ -354,7 +421,10 @@ def run(case, args, game):
             layers.append("VK_LAYER_TEST_fake_display")
         env |= {"VK_LAYER_PATH": ":".join(paths), "VK_INSTANCE_LAYERS": ":".join(layers)}
         command = [str(game), "--frames", str(expect.get("frames", args.frames)), "--size", "480x270", *options, *(["--x11"] if args.x11 else [])]
-        done = subprocess.run(command, env=env, cwd=folder, capture_output=True, text=True, timeout=300 * args.time_scale)
+        if expect.get("toggle"):
+            done = run_toggle(command, env, folder, values, args.time_scale)
+        else:
+            done = subprocess.run(command, env=env, cwd=folder, capture_output=True, text=True, timeout=300 * args.time_scale)
         output = done.stdout + done.stderr
         if args.verbose:
             print(output)
@@ -405,13 +475,15 @@ def run(case, args, game):
                     if abs(pacing["gap"] - wanted) > 2 or pacing["least"] <= 0 or pacing["late"] > 6:
                         problems.append(f"the pacing is off: {note} {pacing}")
             if "target" in expect:
-                timing = check_deck_trace(folder, expect["target"], expect.get("segments"), output)
+                timing = check_deck_trace(folder, expect["target"], expect.get("segments"), output, expect.get("lost"))
                 if isinstance(timing, str):
                     problems.append(timing)
                 else:
                     note += f", real submit p50 {timing['p50']:.1f} ms, p95 {timing['p95']:.1f} ms"
                 if status.get("submit_p95_ms", 0) <= 0 or status["multiplier"] != 2:
                     problems.append(f"wrong telemetry: {status}")
+                if status.get("return_p95_ms", 0) < status.get("submit_p95_ms", 0):
+                    problems.append(f"invalid driver return time: {status}")
                 if not 0 <= status.get("hold_p95_ms", -1) <= status.get("submit_p95_ms", 0):
                     problems.append(f"invalid post-fence hold: {status}")
                 if paced and abs(status["shown_fps"] - expect["target"]) > 4:

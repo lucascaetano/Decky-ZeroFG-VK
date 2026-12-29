@@ -43,7 +43,7 @@ def main():
         files.write_runtime(60.0)
         env = {key: value for key, value in os.environ.items() if not key.startswith(("XDG_DATA", "VK_", "ZEROFG"))}
         env |= {"HOME": home, "SteamAppId": APPID, "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/lvp_icd.json"}
-        command = [str(files.wrapper), str(game), "--size", "480x270", "--fps", "30", "--frames",
+        command = [str(files.wrapper), str(game), "--size", "480x270", "--fps", "30", "--no-catch-up", "--frames",
                    "600" if overload or toggle else "360", *options]
         process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
@@ -66,12 +66,14 @@ def main():
             files.write_runtime(40.0)
         target = 40 if overload else 60
 
-        def generating(mode):
+        def generating(mode, seconds=6):
             expect(mode, lambda s: s["state"] == "active" and s.get("target_fps") == target
                    and s.get("deck_mode") == mode and s.get("submit_p95_ms", 0) > 0
-                   and 28 < s["real_fps"] < 32 and abs(s["shown_fps"] - target) < 4)
+                   and s.get("return_p95_ms", 0) >= s["submit_p95_ms"]
+                   and 28 < s["real_fps"] < 32 and abs(s["shown_fps"] - target) < 4, seconds)
 
-        generating("fill" if overload else "predict")
+        # A fresh Mesa cache can spend multiple seconds compiling on first use.
+        generating("fill" if overload else "predict", seconds=10)
         if toggle:
             settings.set_profile(APPID, "test", True)
             for enabled in (False, True):

@@ -42,10 +42,12 @@ def summarize(samples):
             and item.get("submit_p95_ms", 0) > 0 for item in samples[2:]
         ),
         "janelas_com_apresentacao": len(values("display_p95_ms")),
+        "janelas_com_retorno": len(values("return_p95_ms")),
         "reais_fps": median("real_fps"),
         "enviados_fps": median("shown_fps"),
         "envio_mediana_p95_ms": median("submit_p95_ms"),
         "envio_maior_p95_ms": max(values("submit_p95_ms"), default=None),
+        "retorno_mediana_p95_ms": median("return_p95_ms"),
         "apos_fence_mediana_p95_ms": median("hold_p95_ms"),
         "apresentacao_mediana_p95_ms": median("display_p95_ms"),
         "pulados": sum(item["skipped"] for item in steady),
@@ -72,7 +74,9 @@ def compare_30(runs):
         return round(((a - b) + (d - c)) / 2, 2)
 
     display = all(run["resumo"]["janelas_com_apresentacao"] == run["resumo"]["janelas"] for run in runs)
+    returned = all(run["resumo"]["janelas_com_retorno"] == run["resumo"]["janelas"] for run in runs)
     return {"reducao_envio_ms": difference("envio_mediana_p95_ms"),
+            "reducao_retorno_ms": difference("retorno_mediana_p95_ms") if returned else None,
             "reducao_apresentacao_ms": difference("apresentacao_mediana_p95_ms") if display else None}
 
 
@@ -162,9 +166,11 @@ def main():
             runs.append(result)
             data = result["resumo"]
             send = data["envio_mediana_p95_ms"]
-            delay = f"{send:.1f} ms" if send is not None else "sem amostras"
+            delay = f"{send:.2f} ms" if send is not None else "sem amostras"
             modes = ", ".join(f"{count} {mode}" for mode, count in data["modos"].items())
             print(f"  {data['reais_fps']} → {data['enviados_fps']} FPS | envio p95 típico {delay} | {modes}")
+            if data["retorno_mediana_p95_ms"] is not None:
+                print(f"  Retorno do driver p95 típico {data['retorno_mediana_p95_ms']:.2f} ms")
             if data["apresentacao_mediana_p95_ms"] is not None:
                 print(f"  Apresentação p95 típica {data['apresentacao_mediana_p95_ms']:.1f} ms")
     report = ROOT / f"resultado-deck-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.json"
@@ -175,6 +181,8 @@ def main():
             print("Comparação inconclusiva. Confira se os dois modos mantiveram 30 → 60 FPS sem pausas.")
         else:
             print(f"Redução média no envio p95 com resposta rápida de {delta['reducao_envio_ms']:+.2f} ms.")
+            if delta["reducao_retorno_ms"] is not None:
+                print(f"Redução média até o retorno do driver p95 de {delta['reducao_retorno_ms']:+.2f} ms.")
             if delta["reducao_apresentacao_ms"] is not None:
                 print(f"Redução média na apresentação p95 de {delta['reducao_apresentacao_ms']:+.2f} ms.")
             print("Valores negativos indicam aumento do tempo. O teste não mede a resposta física do controle.")

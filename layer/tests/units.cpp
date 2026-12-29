@@ -473,6 +473,8 @@ static void TestOverlay() {
   says(2, 0, "45 > \t60\t FPS  P95 21 MS");
   status.submit_p95_ms = 0.4f;
   says(2, 0, "45 > \t60\t FPS  P95 0.4 MS");
+  status.submit_p95_ms = 0.036f;
+  says(2, 0, "45 > \t60\t FPS  P95 0.04 MS");
   status.state = "native";
   says(1, 0, "45 FPS");
   says(2, 8, "45 FPS  8.0 W");
@@ -492,7 +494,7 @@ static void TestOverlay() {
 // forward. A change to interpolation must never replay the same motion backwards.
 static void TestRealFirst() {
   using Mode = DeckPacer::Mode;
-  EXPECT(DeckPacer::PredictionDeadline(100, 102, 116) == 118, "ignored the copy time");
+  EXPECT(DeckPacer::PredictionDeadline(100, 102, 116) == 118, "ignored submission time");
   EXPECT(DeckPacer::PredictionDeadline(100, 123, 116) == 120, "uncapped prediction delay");
   EXPECT(DeckPacer::PredictionDeadline(100, 99, 116) == 116, "non-monotonic clock moved a prediction");
   for (double hz : {0., 59.94, 60., 90.}) {

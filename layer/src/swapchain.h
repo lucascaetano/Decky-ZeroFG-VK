@@ -37,7 +37,7 @@ const T* FindInChain(const void* chain, VkStructureType type) {
 // Frame generation for one swapchain of the game.
 //
 // The game's thread copies each real frame into a ring, records the pair's generated frames straight into extra swapchain
-// images and returns. Real-first pairs have a separate copy fence so prediction never gates the real frame.
+// images and returns. With prediction it hands the real image to the driver between the copy and synthesis submissions.
 // The fence thread waits for submissions, and the present thread then shows every output
 // at the time DeckPacer or ZeroFG's InlinePacer planned. The two are apart because the pacer uses how long submissions take,
 // and a thread that sleeps until one frame's time would see the next one's end too late.
@@ -88,7 +88,6 @@ class Swapchain {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkCommandBuffer prediction = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
-    VkFence copied = VK_NULL_HANDLE;
     std::array<VkSemaphore, kMaxGenerated> acquired{};
     bool submitted = false;
   };
@@ -100,10 +99,8 @@ class Swapchain {
   struct Job {
     Queue* queue = nullptr;
     VkFence fence = VK_NULL_HANDLE;
-    VkFence copied = VK_NULL_HANDLE;  // real-first pairs only
     float ahead = 0;
-    bool keep_slot = false;  // the prediction still owns this slot
-    uint64_t issue_ns = 0, done_ns = 0;  // the present that made it, the end of its submission
+    uint64_t issue_ns = 0, done_ns = 0;  // game present, observed fence (0 when handed directly to WSI)
     uint64_t period_ns = 0;
     bool deck_60 = false;
     uint64_t probe_delay_ns = 0;  // measuring the refresh: the wait before the frame is presented
@@ -154,7 +151,7 @@ class Swapchain {
   void PresentLoop();
   void ObserveLoop();
   VkResult WaitUntilShown(uint64_t id);
-  void PresentJob(const Job& job);
+  uint64_t PresentJob(const Job& job);
   void WaitPending(uint32_t pending);
   void NoteResult(VkResult result);
 
@@ -210,11 +207,11 @@ class Swapchain {
   std::deque<Shown> shown_;
   bool stop_observer_ = false;
   std::thread observer_;
-  uint64_t layer_present_id_ = 0;  // present thread only
+  uint64_t layer_present_id_ = 0;  // presenter, or game thread with pending_ == 0
 
   std::mutex pace_mutex_;
   DeckPacer deck_;
-  FrameDelays submit_delays_, hold_delays_, display_delays_;
+  FrameDelays submit_delays_, return_delays_, hold_delays_, display_delays_;
   zerofg::InlinePacer pacer_;
   zerofg::InlineReadiness readiness_;
   uint64_t vsync_ns_ = 0;  // an instant on the panel's vsync grid
@@ -243,7 +240,7 @@ class Swapchain {
     uint32_t multiplier = 0;
     double cap = 0;
     double seconds = 0, gpu_ms = 0, gpu_most_ms = 0, latency_ms = 0;
-    double max_submit_p95_ms = 0, max_hold_p95_ms = 0, max_display_p95_ms = 0;
+    double max_submit_p95_ms = 0, max_return_p95_ms = 0, max_hold_p95_ms = 0, max_display_p95_ms = 0;
     uint32_t reports = 0, real = 0, shown = 0, skipped = 0;
     uint32_t fill_reports = 0, predict_reports = 0, busy_reports = 0, slow_reports = 0;
   } play_;
@@ -264,7 +261,7 @@ class Swapchain {
   void DumpPresented(Queue& queue, VkImage image);
   void WriteImage(const std::string& path, uint32_t slot);
   void DestroyDumps();
-  void WriteTrace(const Job& job, const Output& output, uint64_t started, uint64_t ended);
+  void WriteTrace(const Job& job, const Output& output, uint64_t started, uint64_t ended, VkResult result);
 #endif
 };
 
