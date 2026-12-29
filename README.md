@@ -35,7 +35,7 @@ https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.2/
 
 ### 3. Ative para um jogo
 
-1. No painel de desempenho do Steam Deck, use **60 Hz** e desative o limitador de FPS do Steam. Desative qualquer outro gerador de quadros. Use SDR.
+1. No painel de desempenho do Steam Deck, desative o **limitador de FPS do Steam** e, se possível, use **60 Hz**. Se o OLED voltar a 90 Hz ao desligar o limitador, pode deixá-lo em 90 Hz. O plugin continuará mirando 60 FPS. Desative os outros geradores de quadros e use SDR.
 2. Abra **… → Decky → ZeroFG · Deck**. Ligue **Gerar quadros** (*Generate frames*), **60 FPS dinâmicos** (*Dynamic 60 fps*) e **Resposta rápida a 30 FPS**.
 3. Em **Escolher jogos**, marque um jogo local de 64 bits **sem anti-cheat**. O plugin adiciona um inicializador às opções desse jogo. Feche a lista e abra o jogo. Se já estava aberto, reinicie-o.
 4. Ative **Mostrar FPS no jogo → Detalhes**. Aguarde alguns segundos em uma cena estável. Um valor como **30 → 60** indica 30 quadros do jogo e cerca de 60 enviados ao driver por segundo. Durante a previsão, o painel mostra **Real primeiro**.
@@ -54,7 +54,7 @@ A geração começa desligada em uma instalação nova. Perfis manuais antigos e
 
 ## Ajuste recomendado
 
-- **Tela em 60 Hz** nos dois modelos. No OLED a 90 Hz a meta continua em 60, com intervalos desiguais de uma e duas atualizações. Abaixo de 60 Hz a meta acompanha a tela. A opção avançada só informa a frequência à camada.
+- **Tela em 60 Hz** nos dois modelos para a cadência mais uniforme. No OLED a 90 Hz a meta continua em 60, com intervalos desiguais de uma e duas atualizações. Abaixo de 60 Hz a meta acompanha a tela. Deixe a frequência em automático no plugin. A opção avançada só informa a frequência à camada.
 - Desative o limitador de FPS do Steam e outras formas de geração de quadros, inclusive as internas do jogo. Comece com o limite do jogo desligado. Se ele oscilar muito, compare com um limite estável dentro do próprio jogo.
 - Use SDR e deixe algum tempo livre na GPU. Se o jogo não sustenta 30 FPS reais, reduza a resolução ou o nível de detalhe. Evite 3× e 4× se a prioridade for resposta rápida.
 - Em **Perfil para este jogo**, cada título pode ter configurações próprias. Desative **60 FPS dinâmicos** para voltar aos modos automático, economia ou manual do projeto original. A troca de perfil é possível durante a partida. Reinicie para redimensionar a cadeia de imagens ao mudar para multiplicadores maiores.
