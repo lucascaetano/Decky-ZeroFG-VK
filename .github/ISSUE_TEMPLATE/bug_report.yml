@@ -1,10 +1,10 @@
-name: Problem report
-description: Something does not work, or a game or device to add to the list
+name: Steam Deck problem report
+description: Report a game issue, frame pacing problem or input delay on the Steam Deck build
 body:
   - type: input
     id: device
     attributes:
-      label: Device and system version
+      label: Steam Deck model and SteamOS version
       placeholder: Steam Deck OLED, SteamOS 20261217.1
     validations:
       required: true
@@ -19,6 +19,16 @@ body:
     id: game
     attributes:
       label: Game and Proton version
+  - type: input
+    id: display
+    attributes:
+      label: Refresh rate, FPS limit, resolution and power limit
+      placeholder: 60 Hz, Steam limiter off, 1280×800, 15 W
+  - type: textarea
+    id: timing
+    attributes:
+      label: Dynamic 60 FPS and input response
+      description: Include real and output FPS, mode, skipped fills and submit p95. Compare the same scene with generation off. Mention whether Short DXVK queue was on at launch. For physical input delay, describe the measurement method.
   - type: textarea
     id: problem
     attributes:
@@ -30,5 +40,5 @@ body:
     id: log
     attributes:
       label: Diagnostics
-      description: Advanced → Export diagnostics saves zerofg-diagnostics.txt in your home folder. Paste its text here.
+      description: Advanced → Export diagnostics saves zerofg-diagnostics.txt in your home folder. Review it for personal details, game names and paths before sharing relevant lines.
       render: text

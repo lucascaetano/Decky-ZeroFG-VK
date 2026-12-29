@@ -3,13 +3,8 @@
   "author": "sherkovpt",
   "flags": [],
   "api_version": 1,
-  "armada": {
-    "launch": {
-      "wrapper": "~/.local/share/decky-zerofg-vk/zerofg-launch"
-    }
-  },
   "publish": {
-    "tags": ["armada", "steam-deck", "frame-generation", "vulkan"],
-    "description": "ZeroFG frame generation for Vulkan games, for Steam Deck and ArmadaOS handhelds."
+    "tags": ["steam-deck", "frame-generation", "vulkan"],
+    "description": "Dynamic 60 fps for Steam Deck LCD and OLED. An independent build of Decky-ZeroFG-VK."
   }
 }

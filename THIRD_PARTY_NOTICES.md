@@ -1,5 +1,12 @@
 # Third-party notices
 
+## Steam Deck edition
+
+Based on [Decky-ZeroFG-VK 0.4.1 by sherkovpt](https://github.com/sherkovpt/Decky-ZeroFG-VK/tree/869cdd18333cf9c3f59c25482f323eb2adcb665b)
+under the [Apache License 2.0](LICENSE). This independent edition changes Vulkan frame scheduling, resource
+allocation, presentation, telemetry, the launch wrapper, profiles, Decky controls, packaging and tests.
+The optional on-device benchmark derives its scene from the upstream Vulkan test game.
+
 ## In the layer (`bin/*/libVkLayer_ZEROFG.so`)
 
 ```text

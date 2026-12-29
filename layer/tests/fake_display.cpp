@@ -18,6 +18,8 @@
 #include <string>
 #include <vector>
 
+#include "test_clock.h"
+
 namespace {
 
 constexpr uint64_t kPhase = 5000000, kLatch = 3000000;  // the compositor's deadline before a vsync
@@ -45,7 +47,7 @@ uint64_t g_last_vsync = 0;
 uint64_t Now() {
   timespec ts{};
   clock_gettime(CLOCK_MONOTONIC, &ts);
-  return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
+  return (uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec)) / TestClockScale();
 }
 
 template <typename Info>

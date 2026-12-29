@@ -1,7 +1,7 @@
 {
   "name": "decky-zerofg-vk",
-  "version": "0.4.1",
-  "description": "ZeroFG frame generation for Vulkan games, for Steam Deck and ArmadaOS handhelds.",
+  "version": "0.5.0-deck.1",
+  "description": "Dynamic 60 fps frame generation for Steam Deck LCD and OLED.",
   "type": "module",
   "private": true,
   "license": "Apache-2.0",

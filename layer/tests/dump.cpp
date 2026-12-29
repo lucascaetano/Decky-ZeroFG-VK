@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <cstring>
 #include <utility>
 
 #include "swapchain.h"
@@ -10,7 +11,6 @@
 namespace zfgl {
 
 namespace {
-constexpr uint32_t kMaxFiles = 48;
 template <typename F>
 F Load(const Device& device, const char* name) {
   return reinterpret_cast<F>(device.gdpa(device.handle, name));
@@ -61,15 +61,30 @@ void Swapchain::WriteImage(const std::string& path, uint32_t slot) {
   fprintf(file, "P6 %u %u 255\n", extent_.width, extent_.height);
   const auto* pixel = static_cast<const uint8_t*>(dumps_[slot].data);
   const bool bgra = unorm_format_ == VK_FORMAT_B8G8R8A8_UNORM;
-  for (uint64_t i = 0; i < uint64_t(extent_.width) * extent_.height; ++i, pixel += 4) {
-    const uint8_t rgb[3] = {pixel[bgra ? 2 : 0], pixel[1], pixel[bgra ? 0 : 2]};
-    fwrite(rgb, 1, 3, file);
+  const bool high_red = unorm_format_ == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+  const bool packed = high_red || unorm_format_ == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+  std::vector<uint8_t> row(size_t(extent_.width) * 3);
+  for (uint32_t y = 0; y < extent_.height; ++y) {
+    for (uint32_t x = 0; x < extent_.width; ++x, pixel += 4) {
+      if (packed) {
+        uint32_t rgb;
+        std::memcpy(&rgb, pixel, sizeof(rgb));
+        row[3 * x] = uint8_t(rgb >> (high_red ? 22 : 2));
+        row[3 * x + 1] = uint8_t(rgb >> 12);
+        row[3 * x + 2] = uint8_t(rgb >> (high_red ? 2 : 22));
+        continue;
+      }
+      row[3 * x] = pixel[bgra ? 2 : 0];
+      row[3 * x + 1] = pixel[1];
+      row[3 * x + 2] = pixel[bgra ? 0 : 2];
+    }
+    fwrite(row.data(), 1, row.size(), file);
   }
   fclose(file);
 }
 
-// One line per present, in ns: when it was made, the vsync planned for it, 1 for a real frame, when the present returned, when
-// the game issued the pair and when the GPU finished it.
+// One line per present, in ns: driver call, planned vsync (Deck: planned driver call), 1 for a real frame,
+// when the present returned, when the game issued the pair and when the GPU finished it.
 void Swapchain::WriteTrace(const Job& job, const Output& output, uint64_t started, uint64_t ended) {
   static FILE* const file = [] {
     const char* folder = getenv("ZEROFG_DUMP");

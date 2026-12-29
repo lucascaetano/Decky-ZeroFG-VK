@@ -2,7 +2,7 @@
 // A small Vulkan 1.1 "game" to run the layer under: a textured scene with a moving box, drawn by the CPU and copied into the
 // swapchain. Run it through layer/tests/run.py, which sets the layer, the validation layers and the checks.
 //
-//   test_game [--frames N] [--fps N] [--size WxH] [--srgb] [--10bit] [--x11] [--resize] [--worker] [--present-id] [--present-id2] [--mailbox] [--late N]
+//   test_game [--frames N] [--fps N[,N...]] [--size WxH] [--srgb] [--10bit] [--x11] [--resize] [--worker] [--present-id] [--present-id2] [--mailbox] [--late N]
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,9 +13,12 @@
 #include <chrono>
 #include <deque>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "test_clock.h"
 
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
@@ -69,7 +72,7 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL OnMessage(VkDebugUtilsMessageSeverityFlagB
 static uint64_t Now() {
   timespec ts{};
   clock_gettime(CLOCK_MONOTONIC, &ts);
-  return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
+  return (uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec)) / TestClockScale();
 }
 
 // A fixed texture with a bright box that moves 8 px per frame.
@@ -85,21 +88,27 @@ static void Draw(uint8_t* out, int width, int height, uint32_t frame, bool ten_b
         g = cell ? 230 : 160;
         b = 30;
       }
-      if (ten_bit) pixels[y * width + x] = 3u << 30 | (b << 2) << 20 | (g << 2) << 10 | r << 2;
+      if (ten_bit) pixels[y * width + x] = 3u << 30 | (bgra ? r : b) << 22 | g << 12 | (bgra ? b : r) << 2;
       else pixels[y * width + x] = 0xffu << 24 | (bgra ? r << 16 | g << 8 | b : b << 16 | g << 8 | r);
     }
   }
 }
 
 int main(int argc, char** argv) {
-  int frames = 120, fps = 30, width = 640, height = 360;
+  int frames = 120, width = 640, height = 360;
+  std::vector<int> rates{30};
   bool srgb = false, ten_bit = false, x11 = false, resize = false, worker = false, use_present_id = false, mailbox = false;
   bool use_present_id2 = false;
   size_t late = 0;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--frames") frames = atoi(argv[++i]);
-    else if (arg == "--fps") fps = atoi(argv[++i]);
+    else if (arg == "--fps") {
+      rates.clear();
+      std::istringstream list(argv[++i]);
+      for (std::string value; std::getline(list, value, ','); ) rates.push_back(atoi(value.c_str()));
+      if (rates.empty()) return 2;
+    }
     else if (arg == "--size") sscanf(argv[++i], "%dx%d", &width, &height);
     else if (arg == "--srgb") srgb = true;
     else if (arg == "--10bit") ten_bit = true;
@@ -212,13 +221,14 @@ int main(int argc, char** argv) {
   vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, &count, formats.data());
   VkSurfaceFormatKHR format{};
   for (const VkSurfaceFormatKHR& f : formats) {
-    const bool wanted = ten_bit ? f.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32
+    const bool wanted = ten_bit ? f.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || f.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32
                         : srgb  ? f.format == VK_FORMAT_B8G8R8A8_SRGB || f.format == VK_FORMAT_R8G8B8A8_SRGB
                                 : f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM;
     if (wanted && !format.format) format = f;
   }
   if (!format.format) return fprintf(stderr, "SKIP: the surface does not offer the format\n"), 77;
-  const bool bgra = format.format == VK_FORMAT_B8G8R8A8_UNORM || format.format == VK_FORMAT_B8G8R8A8_SRGB;
+  const bool bgra = format.format == VK_FORMAT_B8G8R8A8_UNORM || format.format == VK_FORMAT_B8G8R8A8_SRGB ||
+                    format.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
 
   VkSwapchainKHR swapchain = VK_NULL_HANDLE;
   std::vector<VkImage> images;
@@ -342,6 +352,9 @@ int main(int argc, char** argv) {
   }
 
   const uint64_t start = Now();
+  uint64_t segment_start = start;
+  int first_frame = 0;
+  size_t segment = 0;
   uint64_t blocked = 0;
   std::deque<uint32_t> waiting;
   for (int frame = 0; frame < frames; ++frame) {
@@ -349,8 +362,25 @@ int main(int argc, char** argv) {
       if (!x11) width -= 64, height -= 36;  // the X window keeps its size
       create_swapchain();
     }
+    if (rates.size() > 1 && (frame == 0 || size_t(frame) * rates.size() / frames != segment)) {
+      segment = size_t(frame) * rates.size() / frames;
+      first_frame = frame;
+      segment_start = Now();
+      printf("segment %d %llu\n", rates[segment], static_cast<unsigned long long>(segment_start));
+    }
+    const int fps = rates[segment];
     if (fps > 0) {
-      const uint64_t due = start + uint64_t(frame) * 1000000000ull / uint64_t(fps);
+      uint64_t tick = segment_start + uint64_t(frame - first_frame) * 1000000000ull / uint64_t(fps);
+#ifdef ZFGL_ON_DEVICE
+      // A cold driver can stall on first use. Do not run a burst of stale
+      // frames at the display cap just to catch up with the original timer.
+      const uint64_t current = Now();
+      if (current > tick + 1000000000ull / uint64_t(fps)) {
+        tick = segment_start = current;
+        first_frame = frame;
+      }
+#endif
+      const uint64_t due = tick * TestClockScale();
       timespec ts{time_t(due / 1000000000ull), long(due % 1000000000ull)};
       clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
     }
@@ -358,7 +388,14 @@ int main(int argc, char** argv) {
     const int slot = frame % kInFlight;
     CHECK(vkWaitForFences(device, 1, &fences[slot], VK_TRUE, UINT64_MAX));
     uint32_t image = 0;
-    CHECK(vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, acquired[slot], VK_NULL_HANDLE, &image));
+    VkResult got = vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, acquired[slot], VK_NULL_HANDLE, &image);
+    if (got == VK_ERROR_OUT_OF_DATE_KHR) {
+      while (waiter_thread.joinable() && waited < presented) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      create_swapchain();
+      ++remade;
+      got = vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, acquired[slot], VK_NULL_HANDLE, &image);
+    }
+    CHECK(got);
     vkResetFences(device, 1, &fences[slot]);
     Draw(mapped[slot], width, height, uint32_t(frame), ten_bit, bgra);
 
@@ -429,6 +466,7 @@ int main(int argc, char** argv) {
     if (sync) sync(display, 0);
   }
   const double seconds = double(Now() - start) * 1e-9;
+  if (rates.size() > 1) printf("segment 0 %llu\n", static_cast<unsigned long long>(Now()));
   stop = true;
   if (worker_thread.joinable()) worker_thread.join();
   if (waiter_thread.joinable()) waiter_thread.join();

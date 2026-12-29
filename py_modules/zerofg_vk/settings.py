@@ -14,10 +14,12 @@ DEFAULTS = {
     "saver": False,  # it then picks for the battery
     "multiplier": 2,
     "fps_cap": 0,  # cap on the frames the game renders, 0 = none
+    "deck_60": True,  # prefer real frames, interpolate only the missing ticks up to 60
     "refresh_hz": 0,  # 0 = read from gamescope
     "compat": False,  # ZeroFG's portable backend
     "overlay": 0,  # on the picture: 1 = fps, 2 = with the mode, the delay and the consumption
     # Read by the launch wrapper: they take effect the next time the game starts.
+    "dxvk_low_latency": False,  # optional one-frame queue for DXVK games
     "gamescope_wsi": False,
     "hdr": False,
 }
@@ -84,6 +86,12 @@ class Settings:
                     result[key] = clean_value(key, values[key])
                 except ValueError:
                     pass
+        # Keep explicit manual/battery choices from the upstream plugin. A stored
+        # Deck preference always wins, including a per-game opt-out.
+        if isinstance(values, dict) and "deck_60" not in values and (
+            "auto" not in values or not result["auto"] or result["saver"]
+        ):
+            result["deck_60"] = False
         return result
 
     def save(self):

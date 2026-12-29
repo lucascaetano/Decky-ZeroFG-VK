@@ -28,11 +28,10 @@ class Case(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.home = Path(temporary.name) / "home"
         self.home.mkdir()
-        # A plugin folder with small stand-ins for the libraries.
+        # A Deck package must work without the upstream ARM binary.
         self.plugin = Path(temporary.name) / "plugin"
-        for arch in ("aarch64", "x86_64"):
-            (self.plugin / "bin" / arch).mkdir(parents=True)
-            (self.plugin / "bin" / arch / "libVkLayer_ZEROFG.so").write_bytes(arch.encode())
+        (self.plugin / "bin/x86_64").mkdir(parents=True)
+        (self.plugin / "bin/x86_64/libVkLayer_ZEROFG.so").write_bytes(b"x86_64")
         shutil.copy(ROOT / "layer/VkLayer_ZEROFG.json.in", self.plugin / "bin")
         shutil.copy(ROOT / "bin/zerofg-launch", self.plugin / "bin")
         self.files = Files(self.home, self.plugin)
@@ -52,7 +51,8 @@ class SettingsTest(Case):
         self.assertEqual(again.for_game("570")["fps_cap"], 0)
 
     def test_wrong_values_are_refused(self):
-        for key, value in [("multiplier", 5), ("multiplier", True), ("enabled", 1), ("fps_cap", "40"), ("nothing", 1)]:
+        for key, value in [("multiplier", 5), ("multiplier", True), ("enabled", 1), ("deck_60", "1"),
+                           ("fps_cap", "40"), ("nothing", 1)]:
             with self.assertRaises(ValueError, msg=f"{key}={value!r}"):
                 self.settings.set(None, key, value)
         for appid in ("../x", "", "0", "12345678901"):
@@ -70,6 +70,26 @@ class SettingsTest(Case):
         loaded = Settings(self.settings.path)
         self.assertEqual((loaded.default["auto"], loaded.for_game("5")["auto"]), (False, False))
         self.assertTrue(DEFAULTS["auto"])
+        self.assertFalse(loaded.default["deck_60"] or loaded.for_game("5")["deck_60"])
+
+    def test_deck_mode_is_live_and_preserves_explicit_legacy_choices(self):
+        self.assertTrue(DEFAULTS["deck_60"])
+        self.assertFalse(DEFAULTS["enabled"])
+        self.settings.path.write_text(json.dumps({
+            "default": {"auto": True, "saver": False},
+            "games": {"1": {"auto": False, "fps_cap": 40}, "2": {"auto": True, "saver": True}},
+        }))
+        settings = Settings(self.settings.path)
+        self.assertTrue(settings.default["deck_60"])
+        self.assertFalse(settings.for_game("1")["deck_60"] or settings.for_game("2")["deck_60"])
+        settings.set("1", "deck_60", True)
+        self.files.write_settings(settings)
+        path = self.files.config / "games/1.conf"
+        self.assertIn("deck_60=1\n", path.read_text())
+        settings.set("1", "deck_60", False)
+        self.files.write_settings(settings)
+        self.assertIn("deck_60=0\n", path.read_text())
+        self.assertEqual(Settings(self.settings.path).for_game("1")["fps_cap"], 40)
 
     def test_render_leaves_an_automatic_refresh_out(self):
         self.assertNotIn("refresh_hz", render(DEFAULTS))
@@ -79,15 +99,33 @@ class SettingsTest(Case):
 class FilesTest(Case):
     def test_install_is_complete_and_repeatable(self):
         self.assertFalse(self.files.installed())
-        self.assertEqual(len(self.files.install()), 5)
+        self.assertEqual(len(self.files.install()), 3)
         self.assertTrue(self.files.installed())
         self.assertEqual(self.files.install(), [])
         manifests = [json.loads(path.read_text()) for path in sorted(self.files.manifests.iterdir())]
-        self.assertEqual(len({m["layer"]["name"] for m in manifests}), 2)
+        self.assertEqual([m["layer"]["name"] for m in manifests], ["VK_LAYER_ZEROFG_frame_generation_x86_64"])
         for manifest in manifests:
             self.assertTrue(Path(manifest["layer"]["library_path"]).is_file())
         if os.name == "posix":
             self.assertTrue(os.access(self.files.wrapper, os.X_OK))
+
+    def test_no_install_on_arm(self):
+        with mock.patch("platform.machine", return_value="aarch64"), self.assertRaises(OSError):
+            self.files.install()
+        self.assertFalse(self.files.installed())
+
+    def test_upgrade_retires_only_the_original_arm_manifest(self):
+        old = self.files.manifest("aarch64")
+        old.parent.mkdir(parents=True)
+        template = (self.files.source / "VkLayer_ZEROFG.json.in").read_text()
+        library = self.files.data / "lib/aarch64/libVkLayer_ZEROFG.so"
+        original = template.replace("@LIBRARY@", json.dumps(str(library))[1:-1]).replace("@SUFFIX@", "")
+        old.write_bytes(original.encode())
+        self.files.install()
+        self.assertFalse(old.exists())
+        old.write_bytes(b"custom settings")
+        self.files.install()
+        self.assertEqual(old.read_bytes(), b"custom settings")
 
     def test_uninstall_leaves_other_layers(self):
         self.files.install()
@@ -171,9 +209,12 @@ class WrapperTest(Case):
         """Runs `env` through the wrapper and gives the variables it added."""
         base = {"HOME": str(self.home), "PATH": os.environ["PATH"], **env}
         self.files.install()
-        done = subprocess.run([str(self.files.wrapper), "env"], env=base, capture_output=True, text=True, check=True)
+        done = subprocess.run([str(self.files.wrapper), "env"], env=base, cwd=self.home, capture_output=True, text=True, check=True)
         self.assertEqual(done.stderr, "")
         after = dict(line.split("=", 1) for line in done.stdout.splitlines())
+        for key in ("DXVK_CONFIG", "DXVK_CONFIG_FILE"):
+            if key in base:
+                self.assertEqual(after.get(key), base[key])
         return {key: value for key, value in after.items() if key not in base and key not in ("_", "PWD", "SHLVL")}
 
     def test_nothing_changes_while_it_is_off_or_not_set_up(self):
@@ -191,6 +232,7 @@ class WrapperTest(Case):
         self.assertEqual(added["ZEROFG_VK"], "1")
         self.assertEqual(added["ENABLE_GAMESCOPE_WSI"], "0")
         self.assertEqual(added["DXVK_HDR"], "0")
+        self.assertNotIn("DXVK_CONFIG", added)
         self.assertEqual(Path(added["ZEROFG_CONFIG"]).read_text(), render(self.settings.default))
         self.assertTrue(added["ZEROFG_STATUS"].endswith("/status-570.json"))
         self.assertAlmostEqual(int(added["ZEROFG_STARTED"]), time.time(), delta=5)
@@ -212,6 +254,24 @@ class WrapperTest(Case):
         self.assertNotIn("ENABLE_GAMESCOPE_WSI", added)
         self.assertNotIn("DXVK_HDR", added)
 
+    def test_dxvk_frame_latency_is_opt_in_per_game_and_respects_user_config(self):
+        self.settings.set(None, "enabled", True)
+        self.settings.set_profile("570", "test", True)
+        self.settings.set("570", "dxvk_low_latency", True)
+        self.files.write_settings(self.settings)
+        self.assertEqual(self.launch(SteamAppId="570")["DXVK_CONFIG"], "dxgi.maxFrameLatency = 1; d3d9.maxFrameLatency = 1")
+        self.assertNotIn("DXVK_CONFIG", self.launch(SteamAppId="730"))
+        self.assertNotIn("DXVK_CONFIG", self.launch(SteamAppId="570", DXVK_CONFIG_FILE="/tmp/game.conf"))
+        self.assertNotIn("DXVK_CONFIG", self.launch(SteamAppId="570", DXVK_CONFIG="dxgi.maxFrameLatency = 2"))
+        self.assertNotIn("DXVK_CONFIG", self.launch(SteamAppId="570", DISABLE_ZEROFG_VK="1"))
+        self.settings.set("570", "deck_60", False)
+        self.files.write_settings(self.settings)
+        self.assertNotIn("DXVK_CONFIG", self.launch(SteamAppId="570"))
+        self.settings.set("570", "deck_60", True)
+        self.files.write_settings(self.settings)
+        (self.home / "dxvk.conf").write_text("dxgi.maxFrameLatency = 2")
+        self.assertNotIn("DXVK_CONFIG", self.launch(SteamAppId="570"))
+
     def test_a_shortcut_is_known_by_its_own_id(self):
         self.settings.set(None, "enabled", True)
         self.files.write_settings(self.settings)
@@ -231,10 +291,12 @@ class LaunchOptionsPluginTest(Case):
         files = Files(self.home, self.plugin)
         self.assertFalse(files.launch_options_plugin())
         launcher = self.home / "homebrew/plugins/decky-launch-options/run.py"
+        # The script on the Deck always contains a Unix-style absolute path.
+        linux_path = launcher.as_posix().removeprefix(launcher.drive)
         script = self.home / ".dlo/run"
         script.parent.mkdir()
         script.write_text(
-            f'#!/bin/bash\nif command -v python &> /dev/null && [ -f "{launcher}" ]; then\n    exec python "{launcher}" "$@"\nelse\n    exec "$@"\nfi\n'
+            f'#!/bin/bash\nif command -v python &> /dev/null && [ -f "{linux_path}" ]; then\n    exec python "{linux_path}" "$@"\nelse\n    exec "$@"\nfi\n'
         )
         self.assertFalse(files.launch_options_plugin())
         launcher.parent.mkdir(parents=True)

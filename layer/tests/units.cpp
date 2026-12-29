@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // The parts of the layer that need no Vulkan, against a simulated display and a simulated game.
+#include <algorithm>
 #include <cstdio>
 #include <functional>
 #include <map>
 #include <random>
 #include <string>
+#include <vector>
 
 #include "auto_tuner.h"
+#include "deck_pacer.h"
 #include "overlay_text.h"
 #include "refresh_probe.h"
+#include "zerofg/inline_pacer.h"
 
 using namespace zfgl;
 
@@ -220,6 +224,179 @@ static void TestTuner() {
   }
 }
 
+static void TestDeck() {
+  using Mode = DeckPacer::Mode;
+  // Simulate the present/fence path, including fractional fill, without using a GPU.
+  // Reported delay is the time until the layer sends the real frame to the driver.
+  const auto run = [](double hz, double fps, double jitter_ms) {
+    DeckPacer clock;
+    const double target = DeckPacer::Target(hz);
+    uint64_t now = 1000000000000, last_real = 0, start = 0;
+    std::mt19937 random(1234);
+    std::normal_distribution<double> noise(0, 1e6);
+    int generated = 0;
+    const int frames = 1800;
+    for (int i = 0; i < frames + 60; ++i) {
+      if (i == 60) start = now;
+      now += uint64_t(1e9 / fps + jitter_ms * noise(random));
+      if (clock.Observe(now, hz) != Mode::kFill) {
+        last_real = 0;
+        continue;
+      }
+      const auto plan = clock.Schedule(now, last_real != 0, last_real > now);
+      if (plan.generated_ns) {
+        EXPECT(last_real && now >= last_real, "generated over backlog");
+        EXPECT(plan.real_ns - plan.generated_ns == clock.period_ns(), "two ticks with the wrong distance");
+        clock.Complete(now, now + 4000000);
+        if (i >= 60) ++generated;
+      }
+      if (plan.real_ns) {
+        EXPECT(plan.real_ns > now && plan.real_ns <= now + 4000000 + clock.period_ns() * 3 / 2, "unbounded hold");
+      }
+      last_real = std::max(now + 4000000, plan.real_ns);
+    }
+    const double rate = (frames + generated) * 1e9 / double(now - start);
+    const double expected = std::min(target, 2 * fps);
+    EXPECT(std::abs(rate - expected) < (jitter_ms ? 1.5 : 0.15), "%.2f fps at %.2f Hz, jitter %.1f: %.2f, wanted %.2f",
+           fps, hz, jitter_ms, rate, expected);
+  };
+  for (double hz : {0.0, 59.94, 60.0, 90.0}) {
+    for (int fps = 24; fps <= 56; ++fps) run(hz, fps, 0);
+    for (double fps : {29.97, 30.0, 31.0, 35.0, 40.0, 45.0, 50.0}) run(hz, fps, 2);
+  }
+  run(40, 30, 0);
+  run(50, 32, 0);
+  // Alternating 2/12 ms completions still require exactly one fill per two
+  // real frames at 40 fps. A moving cost estimate must not change the ratio.
+  {
+    DeckPacer changing;
+    uint64_t at = 1000000000000, sent = 0;
+    bool last_fill = false;
+    for (int i = 0; i < 300; ++i) {
+      at += 25000000;
+      if (changing.Observe(at, 60) != Mode::kFill) continue;
+      const auto plan = changing.Schedule(at, sent != 0, sent > at);
+      const bool fill = plan.generated_ns != 0;
+      if (i > 9) EXPECT(fill != last_fill, "irregular 40 to 60 with varying GPU cost at %d", i);
+      last_fill = fill;
+      if (fill) changing.Complete(at, at + (i % 4 ? 2000000 : 12000000));
+      sent = plan.real_ns ? plan.real_ns : at;
+      EXPECT(sent <= at + 2 * changing.period_ns(), "hold exceeded two ticks");
+    }
+  }
+  EXPECT(DeckPacer::Target(90) == 60 && DeckPacer::Target(0) == 60 &&
+         DeckPacer::Target(59.94) == 59.94 && DeckPacer::Target(40) == 40, "wrong Deck target");
+  DeckPacer clock;
+  uint64_t now = 1000000000000;
+  const auto frames = [&](int n, double fps, double hz = 60) {
+    while (n--) clock.Observe(now += uint64_t(1e9 / fps), hz);
+    return clock.mode();
+  };
+  EXPECT(frames(120, 60) == Mode::kNative, "60 fps needs no interpolation");
+  EXPECT(frames(1, 25) == Mode::kNative, "reacted to a single hitch");
+  EXPECT(frames(12, 45) == Mode::kFill, "did not fill after a sustained drop");
+  EXPECT(frames(12, 58) == Mode::kFill, "oscillated close to the threshold");
+  EXPECT(frames(12, 60) == Mode::kNative, "failed to return to native");
+  EXPECT(frames(12, 58) == Mode::kNative, "re-engaged near the target");
+  EXPECT(frames(12, 20) == Mode::kSlow, "too slow for useful interpolation");
+  EXPECT(frames(12, 30) == Mode::kFill, "failed to recover");
+  EXPECT(!clock.Schedule(now, false, false).generated_ns, "used stale history");
+  frames(1, 30);
+  const auto blocked = clock.Schedule(now, true, true);
+  EXPECT(blocked.skipped && !blocked.real_ns && !blocked.generated_ns, "queued behind an older real");
+  frames(1, 30);
+  EXPECT(clock.Schedule(now, true, false).generated_ns, "did not resume");
+  const auto missed = clock.Miss(now);
+  EXPECT(!missed.generated_ns && missed.skipped && !missed.real_ns, "held real after acquisition failed");
+  frames(1, 30);
+  clock.Presented(now - 24000000, now);
+  EXPECT(clock.Schedule(now, true, false).generated_ns, "drained on a single late display");
+  frames(1, 30);
+  clock.Presented(now - 24000000, now);
+  EXPECT(clock.Schedule(now, true, false).generated_ns, "drained without a sustained queue");
+  frames(1, 30);
+  clock.Presented(now - 24000000, now);
+  EXPECT(clock.Schedule(now, true, false).skipped, "ignored a persistent display queue");
+  for (int i = 0; i < 5; ++i) {
+    frames(1, 30);
+    clock.Presented(now - 25000000, now);
+    EXPECT(clock.Schedule(now, true, false).generated_ns, "did not let a drain take effect");
+  }
+  for (int i = 0; i < 3; ++i) {
+    clock.Complete(now, now + 22000000);
+    frames(1, 30);
+    EXPECT(clock.mode() == (i < 2 ? Mode::kFill : Mode::kBusy), "GPU overload sample %d", i);
+  }
+  EXPECT(frames(15, 30) == Mode::kBusy, "retry too soon");
+  EXPECT(frames(20, 30) == Mode::kFill, "stuck in cooldown");
+  for (int i = 0; i < 3; ++i) {
+    clock.Returned(now - 44000000, now);
+    frames(1, 30);
+    EXPECT(clock.mode() == (i < 2 ? Mode::kFill : Mode::kBusy), "compositor backlog sample %d", i);
+  }
+  EXPECT(frames(34, 30) == Mode::kBusy, "did not extend the backoff");
+  EXPECT(frames(31, 30) == Mode::kFill, "compositor cooldown did not end");
+  EXPECT(frames(1, 30, 40) == Mode::kNative, "stale clock after refresh change");
+  EXPECT(frames(12, 30, 40) == Mode::kFill, "did not adapt to 40 Hz");
+  for (int i = 0; i < 6; ++i) {
+    clock.Miss(now);
+    frames(1, 30, 40);
+    EXPECT(clock.mode() == (i < 5 ? Mode::kFill : Mode::kBusy), "image starvation sample %d", i);
+  }
+  EXPECT(clock.Observe(now + 300000000, 40) == Mode::kNative, "interpolation across a pause");
+  FrameDelays delays;
+  for (unsigned i = 1; i <= 100; ++i) delays.Add(i * 1000000);
+  EXPECT(delays.TakeP95Ms() == 95 && delays.TakeP95Ms() == 0, "p95 or interval reset");
+}
+
+// Same 60 Hz FIFO, real inputs and completion costs for the original manual 2x
+// and the Deck clock. Give the original a perfect vsync anchor. These are modelled
+// times to the driver, not measurements of the display or controller.
+static void CompareSubmission() {
+  constexpr uint64_t period = 16666667, origin = 1000000000000;
+  constexpr int phases = 16, warmup = 60, frames = 600;
+  const auto p95 = [](std::vector<uint64_t>& times) {
+    std::sort(times.begin(), times.end());
+    return double(times[(times.size() * 95 - 1) / 100]) * 1e-6;
+  };
+  for (const int fps : {30, 40, 45, 50}) {
+    std::vector<uint64_t> original, deck;
+    int old_count = 0, new_count = 0;
+    for (int phase = 0; phase < phases; ++phase) {
+      zerofg::InlinePacer upstream;
+      zerofg::InlineReadiness readiness;
+      upstream.SetMultiplier(2);
+      upstream.ObserveVsync(period, period * (2 * phase + 1) / (2 * phases));
+      DeckPacer clock;
+      uint64_t last_sent = 0;
+      for (int i = 0; i < warmup + frames; ++i) {
+        const uint64_t issue = origin + (i + 1) * (1000000000ull / fps);
+        const auto plan = upstream.PlanPair(issue, issue + readiness.MarginNs(period), 4);
+        const uint64_t old_done = issue + (plan.count > 1 ? 4000000 : 300000);
+        readiness.ObserveCompleted(issue, old_done);
+        const uint64_t old_sent = std::max(old_done, plan.outputs[plan.count - 1].present_ns - period + period / 8);
+        const bool active = clock.Observe(issue, 60) == DeckPacer::Mode::kFill;
+        const auto fill = active ? clock.Schedule(issue, last_sent != 0, last_sent > issue) : DeckPacer::Plan{};
+        const uint64_t done = issue + (fill.generated_ns ? 4000000 : 300000);
+        if (fill.generated_ns) clock.Complete(issue, done);
+        last_sent = active ? std::max(done, fill.real_ns) : 0;
+        if (i < warmup) continue;
+        old_count += int(plan.count);
+        new_count += 1 + int(fill.generated_ns != 0);
+        original.push_back(old_sent - issue);
+        deck.push_back(last_sent - issue);
+      }
+    }
+    const double seconds = double(phases * frames) / fps;
+    const double old_ms = p95(original), new_ms = p95(deck);
+    printf("simulated %d fps, 4 ms interpolation: manual 2x %.2f fps / %.1f ms p95, Deck %.2f fps / %.1f ms p95\n",
+           fps, old_count / seconds, old_ms, new_count / seconds, new_ms);
+    EXPECT(std::abs(old_count / seconds - 60) < 0.1 && std::abs(new_count / seconds - 60) < 0.1,
+           "output rates differ at %d fps", fps);
+    EXPECT(new_ms <= 21 && new_ms < old_ms, "high simulated submission delay at %d fps", fps);
+  }
+}
+
 static void TestOverlay() {
   StatusInfo status;
   status.state = "active";
@@ -238,6 +415,9 @@ static void TestOverlay() {
   says(2, 0, "45 > \t89\t FPS  45x2  29 MS");
   status.fps_cap = status.latency_ms = 0;
   says(2, 0, "45 > \t89\t FPS  x2");
+  status.fps_cap = status.target_fps = status.shown_fps = 60;
+  status.submit_p95_ms = 21.3f;
+  says(2, 0, "45 > \t60\t FPS  P95 21 MS");
   status.state = "native";
   says(1, 0, "45 FPS");
   says(2, 8, "45 FPS  8.0 W");
@@ -254,6 +434,8 @@ static void TestOverlay() {
 }
 
 int main() {
+  TestDeck();
+  CompareSubmission();
   TestOverlay();
   TestProbe();
   TestTrim();

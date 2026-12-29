@@ -3,7 +3,7 @@
 """Runs test_game under the layer, with the Khronos validation layer between it and the driver.
 
     scripts/build-layer.sh --test
-    layer/tests/run.py build/test [--validation DIR] [--icd FILE] [--x11] [--only NAME]
+    layer/tests/run.py build/test [--validation DIR] [--icd FILE] [--x11] [--only NAME|deck] [--time-scale N]
 
 DIR holds VkLayer_khronos_validation.json; FILE is a driver's ICD manifest (lavapipe's by default).
 """
@@ -29,7 +29,7 @@ CASES = [
     ("x3", ["--fps", "20"], {"multiplier": 3}, {"ratio": 3}),
     ("x4", ["--fps", "15"], {"multiplier": 4}, {"ratio": 4, "least": 0.6}),
     ("x2-srgb", ["--fps", "30", "--srgb"], {"multiplier": 2}, {"ratio": 2, "motion": True}),
-    ("x2-10bit", ["--fps", "30", "--10bit"], {"multiplier": 2}, {"ratio": 2}),
+    ("x2-10bit", ["--fps", "30", "--10bit"], {"multiplier": 2}, {"ratio": 2, "motion": True}),
     ("x2-compat", ["--fps", "30"], {"multiplier": 2, "compat": 1}, {"ratio": 2, "motion": True}),
     ("x2-mailbox", ["--fps", "30", "--mailbox"], {"multiplier": 2}, {"ratio": 2}),
     ("x2-worker", ["--fps", "30", "--worker"], {"multiplier": 2}, {"ratio": 2}),
@@ -51,6 +51,29 @@ CASES = [
      {"ratio": 3, "least": 0.6, "display_hz": 90, "system_hz": 60, "refresh": 90, "fps": 30, "settled": False, "frames": 330}),
     ("auto-saver", ["--fps", "60"], {"auto": 1, "saver": 1}, {"ratio": 2, "least": 0.6, "fps": 30, "settled": False, "frames": 330}),
     ("auto-native", ["--fps", "60"], {"auto": 1}, {"state": "native", "frames": 700}),
+    # Dynamic 60: the panel clock, the real frame rate and the target are three distinct values.
+    ("deck-lcd", ["--fps", "30"], {"deck_60": 1},
+     {"ratio": 2, "target": 60, "fps": 30, "frames": 180, "display": True, "motion": True}),
+    ("deck-oled", ["--fps", "40", "--present-id2"], {"deck_60": 1, "refresh_hz": 0},
+     {"ratio": 1.5, "target": 60, "fps": 40, "frames": 240, "display_hz": 90, "system_hz": 90, "refresh": 90}),
+    ("deck-unknown", ["--fps", "45", "--srgb"], {"deck_60": 1, "refresh_hz": 0},
+     {"ratio": 4 / 3, "target": 60, "fps": 45, "frames": 270}),
+    ("deck-10bit", ["--fps", "30", "--10bit"], {"deck_60": 1},
+     {"ratio": 2, "target": 60, "fps": 30, "frames": 180, "motion": True}),
+    ("deck-low-hz", ["--fps", "30"], {"deck_60": 1, "refresh_hz": 40},
+     {"ratio": 4 / 3, "target": 40, "fps": 30, "frames": 180}),
+    ("deck-native", ["--fps", "0"], {"deck_60": 1, "refresh_hz": 90},
+     {"state": "native", "mode": "native", "target": 60, "fps": 60, "frames": 240}),
+    ("deck-slow", ["--fps", "20"], {"deck_60": 1},
+     {"state": "native", "mode": "slow", "target": 60, "fps": 20, "frames": 80}),
+    ("deck-switch", ["--fps", "30,40,60,20,45,30", "--worker"], {"deck_60": 1},
+     {"ratio": 2, "target": 60, "fps": 30, "frames": 540, "segments": [30, 40, 60, 20, 45, 30]}),
+    ("deck-overlay", ["--fps", "30"], {"deck_60": 1, "overlay": 2},
+     {"ratio": 2, "target": 60, "fps": 30, "frames": 180, "overlay": True, "motion": True}),
+    ("deck-lost", ["--fps", "30", "--present-id2"], {"deck_60": 1},
+     {"ratio": 2, "target": 60, "fps": 30, "frames": 210, "lost": 90}),
+    ("deck-resize", ["--fps", "40", "--resize", "--size", "640x360"], {"deck_60": 1},
+     {"ratio": 1.5, "target": 60, "fps": 40, "frames": 320}),
     # The overlay is on every picture that goes to the display, as it was drawn: the engine did not touch it.
     ("overlay", ["--fps", "30"], {"multiplier": 2, "overlay": 2}, {"ratio": 2, "motion": True, "overlay": True, "settled": False}),
     ("overlay-srgb", ["--fps", "30", "--srgb"], {"multiplier": 2, "overlay": 1}, {"ratio": 2, "overlay": True, "settled": False}),
@@ -76,14 +99,23 @@ def box_left(path):
 def check_motion(folder):
     """The box moves 8 px per real frame, so half way between two of them it is 4 px off every real position."""
     # The first pairs are irregular (the game starts, the shaders compile).
-    files = [folder / f"gen{i}.ppm" for i in range(4, 24)]
-    edges = [box_left(file) for file in files if file.exists()]
+    files = [path for i in range(4, 24) if (path := folder / f"gen{i}.ppm").exists()]
+    edges = [box_left(file) for file in files]
     if len(edges) < 4 or None in edges:
         return f"no box in the generated frames: {edges}"
     offsets = [(edge - 40) % 8 for edge in edges]
     middle = statistics.median(offsets)
     if not 2 <= middle <= 6:
         return f"the generated box is not between the real ones: {offsets}"
+    # The centre stays orange through interpolation. A raw packed copy on
+    # only one side of the engine would interchange the red and blue channels.
+    for file, left in zip(files, edges):
+        header, pixels = file.read_bytes().split(b"\n", 1)
+        width, height = map(int, header.split()[1:3])
+        at = ((height // 3 + 60) * width + left + 60) * 3
+        red, green, blue = pixels[at:at + 3]
+        if red < 210 or not 125 <= green <= 245 or blue > 75:
+            return f"{file.name} changed the box colour: {(red, green, blue)}"
     return None
 
 
@@ -120,7 +152,7 @@ def check_overlay(folder, generated):
     return None
 
 
-def check_pacing(folder):
+def check_pacing(folder, target=None):
     """How evenly the outputs are planned, and how late the present thread is by its own fault, in ms.
 
     A software driver's vkQueuePresentKHR blocks while its one queue works, so the time since the last one returned is not
@@ -130,10 +162,52 @@ def check_pacing(folder):
         rows = [[int(value) / 1e6 for value in row[:4]] for row in csv.reader(file)][30:]
     if len(rows) < 10:
         return "no presents"
-    period = 1000 / REFRESH
+    # Deck traces contain submission deadlines. The other profiles plan scanouts.
+    period = 0 if target else 1000 / REFRESH
     gaps = [b[1] - a[1] for a, b in zip(rows, rows[1:])]
     late = [b[0] - max(b[1] - period * 7 / 8, a[3]) for a, b in zip(rows, rows[1:])]
     return {"gap": statistics.median(gaps), "least": min(gaps), "late": sorted(late)[int(len(late) * 0.95)]}
+
+
+def check_deck_trace(folder, target, segments, output):
+    """Independently check the contract at the actual vkQueuePresentKHR call boundary."""
+    with open(folder / "presents.csv", newline="") as file:
+        rows = [list(map(int, row[:6])) for row in csv.reader(file)]
+    if len(rows) < 40:
+        return "not enough Deck presents"
+    period = round(1e9 / target)
+    ages = []
+    for i, (sent, due, real, _, issued, finished) in enumerate(rows):
+        if sent < finished or sent < due:
+            return "frame sent before its fence or planned submission"
+        if not real:
+            if i + 1 == len(rows) or not rows[i + 1][2] or rows[i + 1][4] != issued:
+                return "generated frame without its real partner"
+            if rows[i + 1][1] - due != period:
+                return "generated frame did not reserve one tick for the real"
+        elif due > issued + 2 * period:
+            return "planned to queue a real frame for more than two ticks"
+        if real and i >= len(rows) // 2:
+            ages.append((sent - issued) / 1e6)
+    if not ages:
+        return "no real frames"
+    if segments:
+        starts = [(int(line.split()[1]), int(line.split()[2])) for line in output.splitlines() if line.startswith("segment ")]
+        if [fps for fps, _ in starts] != [*segments, 0]:
+            return f"missing segment timestamps: {starts}"
+        for (fps, start), (_, end) in zip(starts, starts[1:]):
+            # Exclude the mode-change window, shader warm-up and the last boundary frame.
+            low, high = start + (end - start) // 3, end - 20_000_000
+            pairs = [row for row in rows if low <= row[4] < high]
+            if fps in (60, 20):
+                if any(not row[2] for row in pairs):
+                    return f"generated during native segment at {fps} fps"
+            else:
+                real = sum(row[2] for row in pairs) * 1e9 / (high - low)
+                rate = len(pairs) * 1e9 / (high - low)
+                if abs(real - fps) > 3 or abs(rate - target) > 5:
+                    return f"bad transition at {fps} fps: {real:.1f} -> {rate:.1f}"
+    return {"p50": statistics.median(ages), "p95": sorted(ages)[(95 * len(ages) - 1) // 100]}
 
 
 def check_display(folder):
@@ -192,7 +266,7 @@ def run(case, args, game):
             layers.append("VK_LAYER_TEST_fake_display")
         env |= {"VK_LAYER_PATH": ":".join(paths), "VK_INSTANCE_LAYERS": ":".join(layers)}
         command = [str(game), "--frames", str(expect.get("frames", args.frames)), "--size", "480x270", *options, *(["--x11"] if args.x11 else [])]
-        done = subprocess.run(command, env=env, cwd=folder, capture_output=True, text=True, timeout=300)
+        done = subprocess.run(command, env=env, cwd=folder, capture_output=True, text=True, timeout=300 * args.time_scale)
         output = done.stdout + done.stderr
         if args.verbose:
             print(output)
@@ -209,6 +283,15 @@ def run(case, args, game):
         if status.get("state") != state:
             problems.append(f"state {status.get('state')!r}, expected {state!r}: {status}\n{summary(output)}")
         note = ""
+        if "target" in expect and not problems:
+            if status.get("target_fps") != expect["target"] or status.get("deck_mode") != expect.get("mode", "fill"):
+                problems.append(f"wrong Deck target or mode: {status}")
+            if state == "native":
+                note = f"{status['real_fps']} fps, {status['deck_mode']}"
+                if abs(status["real_fps"] - expect["fps"]) > 2 or status["shown_fps"] != status["real_fps"]:
+                    problems.append(f"native cap or frame count: {status}")
+                if (folder / "gen0.ppm").exists():
+                    problems.append("a native game generated frames")
         if state == "active" and not problems:
             note = f"{status['real_fps']} -> {status['shown_fps']} fps, {status['gpu_ms']} ms, skipped {status['skipped']}"
             # The validation layer on a software driver is too slow to hold a cadence: it checks correctness, the runs without
@@ -220,15 +303,29 @@ def run(case, args, game):
                 problems.append(f"the refresh is wrong: {status}\n{summary(output)}")
             if paced and "fps" in expect and abs(status["real_fps"] - expect["fps"]) > 2:
                 problems.append(f"the cap does not hold: {note}")
-            pacing = check_pacing(folder)
+            pacing = check_pacing(folder, expect.get("target"))
             if isinstance(pacing, str):
                 problems.append(pacing)
             else:
                 note += f", planned every {pacing['gap']:.1f} ms, {pacing['late']:.1f} ms late"
                 wanted = 1000 / status["real_fps"] / expect["ratio"]
-                if paced and values["refresh_hz"] and expect.get("settled", True):
+                if paced and not expect.get("target") and values["refresh_hz"] and expect.get("settled", True):
                     if abs(pacing["gap"] - wanted) > 2 or pacing["least"] <= 0 or pacing["late"] > 6:
                         problems.append(f"the pacing is off: {note} {pacing}")
+            if "target" in expect:
+                timing = check_deck_trace(folder, expect["target"], expect.get("segments"), output)
+                if isinstance(timing, str):
+                    problems.append(timing)
+                else:
+                    note += f", real submit p50 {timing['p50']:.1f} ms, p95 {timing['p95']:.1f} ms"
+                if status.get("submit_p95_ms", 0) <= 0 or status["multiplier"] != 2:
+                    problems.append(f"wrong telemetry: {status}")
+                if not 0 <= status.get("hold_p95_ms", -1) <= status.get("submit_p95_ms", 0):
+                    problems.append(f"invalid post-fence hold: {status}")
+                if paced and abs(status["shown_fps"] - expect["target"]) > 4:
+                    problems.append(f"missed output target: {status}")
+                if (expect.get("display") or "display_hz" in expect) and status.get("display_p95_ms", 0) <= 0:
+                    problems.append(f"no presentation feedback: {status}")
             if expect.get("display"):
                 if "vsync feedback yes" not in output:
                     problems.append(f"the layer does not hear from the display\n{summary(output)}")
@@ -244,6 +341,11 @@ def run(case, args, game):
             if args.keep and (folder / f"{kept}.ppm").exists():
                 Path(args.keep).mkdir(parents=True, exist_ok=True)
                 (Path(args.keep) / f"{name}-{kept}.ppm").write_bytes((folder / f"{kept}.ppm").read_bytes())
+        if args.keep:
+            Path(args.keep).mkdir(parents=True, exist_ok=True)
+            for trace in ("presents.csv", "display.csv", "status.json"):
+                if (folder / trace).exists():
+                    (Path(args.keep) / f"{name}-{trace}").write_bytes((folder / trace).read_bytes())
         return ("FAILED", "\n".join(problems)) if problems else ("ok", note)
 
 
@@ -266,9 +368,9 @@ def run_launcher(args, game):
             return subprocess.Popen(command, env=env, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
         launcher = start("480x270", 390)
-        time.sleep(3)
+        time.sleep(3 * args.time_scale)
         bigger = start("640x360", 150)
-        time.sleep(3.5)
+        time.sleep(3.5 * args.time_scale)
         widths = set()
         while bigger.poll() is None:
             widths.add(json.loads((folder / "status.json").read_text())["width"])
@@ -293,14 +395,22 @@ def main():
     parser.add_argument("--validation")
     parser.add_argument("--icd", default="/usr/share/vulkan/icd.d/lvp_icd.json")
     parser.add_argument("--x11", action="store_true")
-    parser.add_argument("--only")
+    parser.add_argument("--only", choices=["deck", "launcher", *(c[0] for c in CASES)])
+    parser.add_argument("--time-scale", type=int, default=1, choices=range(1, 9),
+                        help="wall seconds per simulated second on slow Vulkan drivers (test builds only)")
     parser.add_argument("--frames", type=int, default=120)
-    parser.add_argument("--keep", help="copy one generated frame of each case here")
+    parser.add_argument("--keep", help="copy a few frames, timing traces and status here")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
+    os.environ["ZEROFG_TEST_TIME_SCALE"] = str(args.time_scale)
+    if args.time_scale != 1:
+        print(f"Simulated time: {args.time_scale} wall seconds per second. All rates and delays below are simulated.", flush=True)
+    if args.keep:
+        Path(args.keep).mkdir(parents=True, exist_ok=True)
+        (Path(args.keep) / "time-scale.txt").write_text(f"Wall seconds per simulated second: {args.time_scale}\n")
     failed = 0
     for case in CASES:
-        if args.only and case[0] != args.only:
+        if args.only and case[0] != args.only and not (args.only == "deck" and case[0].startswith("deck-")):
             continue
         result, note = run(case, args, (args.build / "test_game").resolve())
         failed += result == "FAILED"

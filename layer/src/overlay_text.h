@@ -25,9 +25,14 @@ inline std::string OverlayText(const StatusInfo& status, uint32_t level, float w
   if (active) add("%.0f > \t%.0f\t FPS", double(status.real_fps), double(status.shown_fps));
   else add("%.0f FPS", double(status.real_fps));
   if (level < 2) return text;
-  if (active && status.fps_cap > 0) add("  %.0fx%u", double(status.fps_cap), status.multiplier);
-  else if (active) add("  x%u", status.multiplier);
-  if (active && status.latency_ms > 0) add("  %.0f MS", double(status.latency_ms));
+  if (active && status.target_fps > 0) {
+    // A variable number of generated frames has no fixed cap x multiplier.
+    if (status.submit_p95_ms > 0) add("  P95 %.0f MS", double(status.submit_p95_ms));
+  } else if (active) {
+    if (status.fps_cap > 0) add("  %.0fx%u", double(status.fps_cap), status.multiplier);
+    else add("  x%u", status.multiplier);
+    if (status.latency_ms > 0) add("  %.0f MS", double(status.latency_ms));
+  }
   if (watts > 0) add("  %.1f W", double(watts));
   return text;
 }

@@ -3,7 +3,10 @@
 """The whole path on this machine, with the release layer: the plugin's installation in an empty home, the launch wrapper,
 the system's Vulkan loader finding the layer by itself, and the settings changing while the game runs.
 
-    scripts/build-layer.sh && scripts/build-layer.sh --test && tests/e2e.py build/test/test_game [--x11]
+    scripts/build-layer.sh && scripts/build-layer.sh --test && tests/e2e.py build/test/test_game [--x11] [--overload]
+
+--overload tests a driver taking between 16.7 and 25 ms to interpolate. The 60 Hz
+profile must back off, then recover in the same process when switched to 40 Hz.
 """
 
 import os
@@ -23,6 +26,9 @@ APPID = "480"
 
 def main():
     game, options = Path(sys.argv[1]).resolve(), sys.argv[2:]
+    overload = "--overload" in options
+    if overload:
+        options.remove("--overload")
     with tempfile.TemporaryDirectory(prefix="zerofg home ") as home:
         files, settings = Files(home, ROOT), Settings(Path(home) / "settings.json")
         files.install()
@@ -31,7 +37,8 @@ def main():
         files.write_runtime(60.0)
         env = {key: value for key, value in os.environ.items() if not key.startswith(("XDG_DATA", "VK_", "ZEROFG"))}
         env |= {"HOME": home, "SteamAppId": APPID, "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/lvp_icd.json"}
-        command = [str(files.wrapper), str(game), "--size", "480x270", "--fps", "30", "--frames", "360", *options]
+        command = [str(files.wrapper), str(game), "--size", "480x270", "--fps", "30", "--frames",
+                   "600" if overload else "360", *options]
         process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
         seen = []
@@ -47,7 +54,14 @@ def main():
             process.kill()
             sys.exit(f"never {what}: {files.status(APPID)}\n{process.communicate()[0]}\n{files.read_log()}")
 
-        expect("generating", lambda s: s["state"] == "active" and s["shown_fps"] > 1.5 * s["real_fps"])
+        if overload:
+            expect("overload", lambda s: s["state"] == "native" and s.get("target_fps") == 60
+                   and s.get("deck_mode") == "busy" and 28 < s["real_fps"] < 32, seconds=15)
+            files.write_runtime(40.0)
+        target = 40 if overload else 60
+        expect("generating", lambda s: s["state"] == "active" and s.get("target_fps") == target
+               and s.get("deck_mode") == "fill" and s.get("submit_p95_ms", 0) > 0
+               and 28 < s["real_fps"] < 32 and abs(s["shown_fps"] - target) < 4)
         # What the plugin would find in this game's processes if no status came, and in one that uses no Vulkan.
         later = time.time() + 2 * running.PATIENCE_S
         found = running.inspect(APPID), running.inspect(APPID, now=later), running.inspect("481")
@@ -65,8 +79,10 @@ def main():
         files.write_settings(settings)
         expect("off", lambda s: s["state"] == "passthrough" and s["shown_fps"] < 1.1 * s["real_fps"])
         settings.set(APPID, "enabled", True)
+        settings.set(APPID, "deck_60", False)
         settings.set(APPID, "auto", False)
         settings.set(APPID, "fps_cap", 20)
+        files.write_runtime(60.0)
         files.write_settings(settings)
         expect("capped", lambda s: s["state"] == "active" and 18 < s["real_fps"] < 22 and s["shown_fps"] > 30)
         settings.set(APPID, "overlay", 2)

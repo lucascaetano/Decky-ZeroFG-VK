@@ -14,6 +14,7 @@
 
 #include "auto_tuner.h"
 #include "config.h"
+#include "deck_pacer.h"
 #include "device.h"
 #include "overlay.h"
 #include "refresh_probe.h"
@@ -37,14 +38,15 @@ const T* FindInChain(const void* chain, VkStructureType type) {
 //
 // The game's thread copies each real frame into a ring, records the pair's generated frames straight into extra swapchain
 // images, submits once and returns. The fence thread waits for that submission, and the present thread then shows every output
-// at the time ZeroFG's InlinePacer planned for it. The two are apart because the pacer plans with how long submissions take,
+// at the time DeckPacer or ZeroFG's InlinePacer planned. The two are apart because the pacer uses how long submissions take,
 // and a thread that sleeps until one frame's time would see the next one's end too late.
 class Swapchain {
  public:
   // Images added to what the game asks for: three generated frames (x4) and one real frame waiting for its turn.
   static constexpr uint32_t kExtraImages = 4;
+  static constexpr uint32_t kDeckExtraImages = 2;  // one real and at most one synthetic
 
-  Swapchain(Device& device, VkSwapchainKHR handle, const VkSwapchainCreateInfoKHR& info);
+  Swapchain(Device& device, VkSwapchainKHR handle, const VkSwapchainCreateInfoKHR& info, ConfigWatcher config);
   ~Swapchain();
   Swapchain(const Swapchain&) = delete;
   Swapchain& operator=(const Swapchain&) = delete;
@@ -67,6 +69,7 @@ class Swapchain {
 
  private:
   static constexpr uint32_t kSlots = 4;
+  static constexpr uint32_t kDeckSlots = 2;
   static constexpr uint32_t kHistory = kSlots + 1;
   static constexpr uint32_t kEngineContexts = 8;  // the engine's maximum: at most this many records in flight
   static constexpr uint32_t kMaxGenerated = 3;
@@ -88,7 +91,7 @@ class Swapchain {
   };
   struct Output {
     uint32_t image = 0;
-    uint64_t show_ns = 0;  // the vsync planned for it, 0 = as soon as possible
+    uint64_t show_ns = 0;  // planned vsync (Deck: submission time), 0 = as soon as possible
     bool real = false;
   };
   struct Job {
@@ -96,6 +99,7 @@ class Swapchain {
     VkFence fence = VK_NULL_HANDLE;
     uint64_t issue_ns = 0, done_ns = 0;  // the present that made it, the end of its submission
     uint64_t period_ns = 0;
+    bool deck_60 = false;
     uint64_t probe_delay_ns = 0;  // measuring the refresh: the wait before the frame is presented
     uint32_t count = 0;
     std::array<Output, kMaxGenerated + 1> outputs{};
@@ -108,11 +112,18 @@ class Swapchain {
   struct Shown {
     uint64_t id = 0;
     uint64_t planned_ns = 0;  // 0 = shown to measure the refresh
+    uint64_t issue_ns = 0, submitted_ns = 0;  // Deck only
+  };
+  struct EngineBuild {
+    std::unique_ptr<zerofg::Interpolator> engine;
+    zerofg::Status status = zerofg::Status::kUnsupported;
+    const char* backend = "none";
   };
 
   bool EnsureEngine(Queue& queue, const Settings& settings);
   bool CreateResources(Queue& queue);
-  bool CreateEngine(bool compat);
+  EngineBuild CreateEngine(bool compat, uint32_t contexts) const;
+  bool ActivateEngine(EngineBuild build);
   void DestroyResources();
   bool CreateOwnedImage(VkImageUsageFlags usage, OwnedImage& out);
   void DestroyOwnedImage(OwnedImage& image);
@@ -122,7 +133,7 @@ class Swapchain {
   VkResult Generate(Queue& queue, const VkPresentInfoKHR& info, const Settings& settings, uint64_t now, bool overlay);
   zerofg::InlinePacer::Plan PlanPair(const Settings& settings, uint64_t now, uint64_t period);
   void Record(Slot& slot, VkImage game_image, Job& job, const std::array<float, kMaxGenerated>& phases, bool overlay);
-  VkResult TryAcquire(VkSemaphore semaphore, uint32_t* index);
+  VkResult TryAcquire(VkSemaphore semaphore, uint32_t* index, bool wait);
   void ApplyFpsCap(double cap);
   // The refresh to pace for: the user's, the measured one, or what the system says. Starts the measuring when it is due.
   float Refresh(const Settings& settings, uint64_t now);
@@ -144,12 +155,14 @@ class Swapchain {
   Device& device_;
   const VkSwapchainKHR handle_;
   const VkExtent2D extent_;
-  const VkFormat unorm_format_;
+  const VkFormat unorm_format_;  // actual channel order of the game's pixels
+  const VkFormat engine_format_;
   const Feedback feedback_;
-  const bool srgb_;  // blitting into an sRGB image would encode twice: generate into a UNORM image and copy
+  const bool copy_output_;  // sRGB or packed ten-bit output that the engine cannot blit to
 
   ConfigWatcher config_;
   bool retired_ = false, failed_ = false, failed_compat_ = false, engine_compat_ = false;
+  uint32_t slot_count_ = kSlots, context_count_ = kEngineContexts;
   std::string reason_;
   const char* backend_ = "none";
 
@@ -159,7 +172,16 @@ class Swapchain {
   std::array<OwnedImage, kHistory> history_{};
   OwnedImage staging_;
   std::vector<TargetImage> targets_;
+  // Game thread scratch space. QueueSubmit consumes both arrays before returning.
+  std::vector<VkSemaphore> waits_;
+  std::vector<VkPipelineStageFlags> stages_;
   std::unique_ptr<zerofg::Interpolator> engine_;
+  // The builder only creates private engine objects. No presenting, command buffers
+  // shared with the game or access to the live engine until the game thread joins it.
+  std::thread builder_;
+  EngineBuild prepared_;
+  std::atomic<bool> prepared_ready_{false};
+  uint64_t prepare_start_ns_ = 0;
   std::unique_ptr<Overlay> overlay_;
   uint32_t next_slot_ = 0, next_context_ = 0, multiplier_ = 0;
   uint64_t frame_ = 0;  // real frames copied into the ring; also the engine's sequence
@@ -185,6 +207,8 @@ class Swapchain {
   uint64_t layer_present_id_ = 0;  // present thread only
 
   std::mutex pace_mutex_;
+  DeckPacer deck_;
+  FrameDelays submit_delays_, hold_delays_, display_delays_;
   zerofg::InlinePacer pacer_;
   zerofg::InlineReadiness readiness_;
   uint64_t vsync_ns_ = 0;  // an instant on the panel's vsync grid
@@ -202,7 +226,7 @@ class Swapchain {
 
   // Game thread only.
   AutoTuner tuner_;
-  bool yielded_ = false, probing_ = false;
+  bool yielded_ = false, probing_ = false, deck_enabled_ = false;
 
   std::atomic<uint32_t> shown_count_{0}, presented_{0};  // since the last status, and in all
   uint32_t real_count_ = 0, skipped_count_ = 0;
@@ -213,7 +237,9 @@ class Swapchain {
     uint32_t multiplier = 0;
     double cap = 0;
     double seconds = 0, gpu_ms = 0, gpu_most_ms = 0, latency_ms = 0;
+    double max_submit_p95_ms = 0, max_hold_p95_ms = 0, max_display_p95_ms = 0;
     uint32_t reports = 0, real = 0, shown = 0, skipped = 0;
+    uint32_t fill_reports = 0, busy_reports = 0, slow_reports = 0;
   } play_;
   void LogPlay(const Settings& settings, const StatusInfo& status, double seconds, uint32_t real, uint32_t shown);
 
@@ -224,7 +250,8 @@ class Swapchain {
     void* data = nullptr;
   };
   std::array<DumpBuffer, kSlots + 1> dumps_{};  // the last is DumpPresented's
-  uint32_t dump_files_ = 0, presented_files_ = 0;
+  static constexpr uint32_t kMaxFiles = 48;
+  uint32_t recorded_files_ = 0, dump_files_ = 0, presented_files_ = 0;
   void RecordDump(VkCommandBuffer cmd, uint32_t slot, VkImage image);
   void WriteDump(uint32_t slot);
   void DumpPresented(Queue& queue, VkImage image);
@@ -243,6 +270,10 @@ VkResult Swapchain::AcquireForGame(uint64_t timeout_ns, Acquire&& acquire) {
       std::lock_guard<std::mutex> lock(job_mutex_);
       idle = pending_ == 0;
     }
+    // An asynchronous present can invalidate the swapchain after the game has
+    // returned from present. Let it recreate before a potentially infinite acquire.
+    const VkResult prior = VkResult(last_result_.load());
+    if (prior < 0) return prior;
     const uint64_t waited = NowNs() - start;
     // Only the game's present queues jobs, and it can't run during the game's acquire: idle stays idle.
     if (idle) return acquire(timeout_ns == UINT64_MAX ? UINT64_MAX : (timeout_ns > waited ? timeout_ns - waited : 0));

@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "device.h"
@@ -431,7 +432,9 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice handle, const VkSwapc
 
   VkSwapchainCreateInfoKHR raised = *info;
   raised.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-  raised.minImageCount += Swapchain::kExtraImages;
+  ConfigWatcher config;
+  const bool deck = config.Poll(NowNs()).deck_60;
+  raised.minImageCount += deck ? Swapchain::kDeckExtraImages : Swapchain::kExtraImages;
   if (surface.maxImageCount) raised.minImageCount = std::min(raised.minImageCount, std::max(surface.maxImageCount, info->minImageCount));
   // Any other mode drops or tears frames that the pacing put one after the other.
   raised.presentMode = VK_PRESENT_MODE_FIFO_KHR;
@@ -451,7 +454,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice handle, const VkSwapc
   }
   Log("swapchain %ux%u format %d color space %d: %u images asked, %u with frame generation", info->imageExtent.width,
       info->imageExtent.height, int(info->imageFormat), int(info->imageColorSpace), info->minImageCount, raised.minImageCount);
-  auto swapchain = std::make_shared<Swapchain>(*device, *out, raised);
+  auto swapchain = std::make_shared<Swapchain>(*device, *out, raised, std::move(config));
   std::unique_lock lock(device->mutex);
   device->swapchains[*out] = std::move(swapchain);
   return VK_SUCCESS;
@@ -496,13 +499,13 @@ VKAPI_ATTR VkResult VKAPI_CALL AcquireNextImage2KHR(VkDevice handle, const VkAcq
 VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue handle, const VkPresentInfoKHR* info) {
   const auto device = FindDevice(handle);
   Queue* const queue = device->FindQueue(handle);
-  std::vector<std::shared_ptr<Swapchain>> ours;
   for (uint32_t i = 0; i < info->swapchainCount; ++i) {
-    if (auto found = device->FindSwapchain(info->pSwapchains[i])) ours.push_back(std::move(found));
+    if (auto found = device->FindSwapchain(info->pSwapchains[i])) {
+      if (queue && info->swapchainCount == 1) return found->Present(*queue, *info);
+      // A single call presenting several swapchains must go to the driver intact.
+      found->Retire();
+    }
   }
-  if (queue && info->swapchainCount == 1 && !ours.empty()) return ours[0]->Present(*queue, *info);
-  // Several swapchains in one present: their threads stop using them before the game does it alone.
-  for (const auto& swapchain : ours) swapchain->Retire();
   std::unique_lock<std::mutex> lock;
   if (queue) lock = std::unique_lock(queue->mutex);
   return device->QueuePresentKHR(handle, info);

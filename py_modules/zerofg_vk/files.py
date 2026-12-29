@@ -12,7 +12,7 @@ from pathlib import Path
 from .atomic import write_bytes, write_text
 from .settings import render
 
-ARCHITECTURES = {"aarch64": "", "x86_64": "_x86_64"}
+ARCHITECTURES = {"x86_64": "_x86_64"}
 LIBRARY = "libVkLayer_ZEROFG.so"
 ARMADA_FEATURES = Path("/usr/share/armada/plugin-features")
 OS_RELEASE = Path("/etc/os-release")
@@ -39,6 +39,8 @@ class Files:
 
     def install(self):
         """Puts the layer, its manifests and the launch wrapper in place. Returns what changed."""
+        if platform.machine().lower() not in ("x86_64", "amd64"):
+            raise OSError("This version is for Steam Deck (x86-64).")
         template = (self.source / "VkLayer_ZEROFG.json.in").read_text(encoding="utf-8")
         changed = []
         for arch, suffix in ARCHITECTURES.items():
@@ -51,6 +53,13 @@ class Files:
                 changed.append(self.manifest(arch))
         if write_bytes(self.wrapper, (self.source / "zerofg-launch").read_bytes(), 0o755):
             changed.append(self.wrapper)
+        # On upgrade the upstream ARM manifest would still ask the Vulkan loader
+        # to open an incompatible library. Retire only the exact generated file.
+        previous = self.manifest("aarch64")
+        legacy_path = self.data / "lib/aarch64" / LIBRARY
+        legacy = template.replace("@LIBRARY@", json.dumps(str(legacy_path))[1:-1]).replace("@SUFFIX@", "")
+        if previous.is_file() and not previous.is_symlink() and previous.read_bytes() == legacy.encode("utf-8"):
+            previous.unlink()
         return changed
 
     def installed(self):

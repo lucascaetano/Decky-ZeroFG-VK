@@ -62,15 +62,19 @@ function save(change: Saved): void {
 
 export const checking = (): boolean => !load().off;
 export const setChecking = (on: boolean): void => save({ off: !on });
+// Upstream release archives replace the Deck build, including its pacing changes.
+export const upstreamBuild = (version: string): boolean => /^\d+\.\d+\.\d+$/.test(version);
 
 /** The release to offer to someone who has `version`. */
 export function available(version: string): Release | null {
+  if (!upstreamBuild(version)) return null;
   const { off, release } = load();
   return !off && release && newer(release.version, version) ? release : null;
 }
 
 /** Asks GitHub, once a day at most. Gives a release the user was not told about yet. */
 export async function check(version: string, now = Date.now()): Promise<Release | null> {
+  if (!upstreamBuild(version)) return null;
   const { off, asked = 0, answered } = load();
   if (off) return null;
   if (Math.abs(now - asked) >= (answered ? EVERY_MS : RETRY_MS)) {

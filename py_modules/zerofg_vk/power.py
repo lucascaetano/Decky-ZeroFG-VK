@@ -41,6 +41,8 @@ def read_watts(supplies=SUPPLIES):
 
 
 def mode_name(status):
+    if status.get("target_fps"):
+        return f"Dynamic {status['target_fps']:.0f} ({status.get('deck_mode', 'native')})"
     if status.get("state") == "native":
         return "no generated frames"
     if status.get("state") != "active":

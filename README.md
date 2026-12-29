@@ -1,217 +1,141 @@
-<div align="center">
+# ZeroFG para Steam Deck · 60 FPS dinâmicos
 
-<img src="assets/banner.svg" alt="Decky-ZeroFG-VK: ZeroFG frame generation for Steam Deck and ArmadaOS" width="100%">
+Esta versão independente do [Decky-ZeroFG-VK](https://github.com/sherkovpt/Decky-ZeroFG-VK/tree/869cdd18333cf9c3f59c25482f323eb2adcb665b)
+usa o [ZeroFG 1.3.0](https://github.com/ZeroFGLabs/ZeroFG/tree/1e4b887c535d68d94051a9603026d04f60994e0b)
+para jogos Vulkan de 64 bits no Steam Deck LCD e OLED. Inclui jogos de Windows que usam DXVK ou VKD3D-Proton.
+O único binário de geração no pacote é a camada Linux x86-64. O perfil é experimental e requer validação no aparelho.
 
-[![Release](https://img.shields.io/github/v/release/sherkovpt/Decky-ZeroFG-VK?style=for-the-badge&color=2dd4bf&label=release)](https://github.com/sherkovpt/Decky-ZeroFG-VK/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/sherkovpt/Decky-ZeroFG-VK/total?style=for-the-badge&color=38bdf8)](https://github.com/sherkovpt/Decky-ZeroFG-VK/releases)
-[![License](https://img.shields.io/github/license/sherkovpt/Decky-ZeroFG-VK?style=for-the-badge&color=a78bfa)](LICENSE)
+**A meta é preservar a maior taxa possível de quadros reais e completar as lacunas até 60 FPS.**
+Os quadros gerados não acrescentam novas amostras dos controles. A interpolação precisa de duas imagens consecutivas.
+Ela pode melhorar a fluidez visual e ainda acrescentar atraso. Para jogos competitivos, prefira a taxa nativa.
 
-![Steam Deck](https://img.shields.io/badge/Steam_Deck-SteamOS-0f172a?style=flat-square&logo=steamdeck&logoColor=white)
-![ArmadaOS](https://img.shields.io/badge/ArmadaOS-handhelds-0f172a?style=flat-square)
-![Decky Loader](https://img.shields.io/badge/Decky_Loader-plugin-0f172a?style=flat-square)
-![Vulkan](https://img.shields.io/badge/Vulkan-layer-a41e22?style=flat-square&logo=vulkan&logoColor=white)
-![Architectures](https://img.shields.io/badge/arch-ARM64_%7C_x86__64-0f172a?style=flat-square)
-[![ZeroFG](https://img.shields.io/badge/engine-ZeroFG_1.3.0-0f172a?style=flat-square)](https://github.com/ZeroFGLabs/ZeroFG)
+## Instalação
 
-**Smoother Vulkan games on Steam Deck and ArmadaOS handhelds, controlled from the Quick Access Menu.**
+1. Feche o jogo. Transfira `Decky-ZeroFG-VK-v0.5.0-deck.1.zip` para o Steam Deck sem descompactar.
+2. No Decky Loader, ative o modo de desenvolvedor. Em **Developer → Install Plugin from ZIP File**, escolha o ZIP.
+3. Abra **ZeroFG · Deck** no menu de acesso rápido. Ative **Gerar quadros** (*Generate frames*) e **60 FPS dinâmicos** (*Dynamic 60 fps*).
+4. Em **Escolher jogos** (*Choose games*), conecte um jogo local sem anti-cheat. O plugin adiciona o inicializador nas opções do jogo. Abra o jogo novamente.
+5. Para acompanhar o resultado, selecione **Mostrar FPS no jogo → Detalhes**. O painel está disponível em português e inglês conforme o idioma do navegador do Decky.
 
-[Install](#install) · [Use](#use) · [Best settings](#best-settings) · [Troubleshooting](#troubleshooting) · [How it works](#how-it-works) · [Build](#build)
+O ZIP do plugin usa o mesmo identificador, perfil e inicializador da versão original. Ele substitui a instalação anterior.
+Guarde uma cópia dos ajustes antes de trocar de versão. O perfil novo fica selecionado por padrão, mas a geração começa desligada.
+Perfis manuais antigos e os que já economizavam bateria preservam essa escolha. O atualizador do projeto original fica inativo nesta versão.
 
-</div>
+### Teste opcional antes de instalar
 
----
+Se tiver o arquivo separado `DeckFG-Teste-v0.5.0-deck.1.zip`, extraia-o no modo Desktop. Abra um terminal dentro de `DeckFG-Teste` e execute `python3 medir.py` com a tela em 60 Hz.
+O teste usa a mesma biblioteca do plugin apenas em uma cena sintética de 1280×800. Leva cerca de 45 segundos e grava um relatório local. Veja `LEIA-ME.md` na pasta de teste para outras taxas e resoluções.
+Use somente o ZIP que começa com `Decky-ZeroFG-VK-` no instalador do Decky.
 
-Decky-ZeroFG-VK creates one, two or three new frames between every two frames a game renders, so 30 fps can be shown as 60,
-90 or 120. It uses the open source [ZeroFG](https://github.com/ZeroFGLabs/ZeroFG) engine, which is included: there is nothing
-else to buy or download.
+## Ajuste recomendado
 
-## Features
+- **Tela em 60 Hz** nos dois modelos. No OLED a 90 Hz a meta continua em 60, com intervalos desiguais de uma e duas atualizações. Abaixo de 60 Hz a meta acompanha a tela. A opção avançada só informa a frequência à camada.
+- Desative o limitador de FPS do Steam e outras formas de geração de quadros, inclusive as internas do jogo. Comece com o limite do jogo desligado. Se ele oscilar muito, compare com um limite estável dentro do próprio jogo.
+- Use SDR e deixe algum tempo livre na GPU. Se o jogo não sustenta 30 FPS reais, reduza a resolução ou o nível de detalhe. Evite 3× e 4× se a prioridade for resposta rápida.
+- Em **Perfil para este jogo**, cada título pode ter configurações próprias. Desative **60 FPS dinâmicos** para voltar aos modos automático, economia ou manual do projeto original. A troca de perfil é possível durante a partida. Reinicie para redimensionar a cadeia de imagens ao mudar para multiplicadores maiores.
 
-- **2×, 3× and 4× frame generation** for Vulkan games, including Windows games that run through DXVK or VKD3D-Proton.
-- **Automatic mode.** It finds the frame limit and multiplier that fill the screen evenly, and follows the game as scenes get
-  heavier or lighter.
-- **Battery saver.** Fewer real frames, and generated ones to fill the screen. The panel shows what the device consumes.
-- **Live controls.** Turn it on or off, and change the multiplier or the frame limit, while you play.
-- **Settings for each game**, or one set for all of them.
-- **Live readout** of real and shown fps, GPU time, delay and skipped frames.
-- **Overlay in the game**, if you want it: real and shown fps, or those with the mode, the delay and the consumption.
-- **Paced to the screen.** Each frame is planned for a refresh of the display instead of being shown as soon as it is ready. The
-  layer measures the real refresh rate where the game lets it.
-- **Says why.** When a game gets no generated frames, the panel tells the likely reason.
-- **No root, no system files.** Everything is installed in your home folder.
+### Fila curta no DXVK
 
-## Compatibility
+Se o jogo usar DXVK, experimente **Avançado → Fila curta no DXVK** no perfil dele. O ajuste começa desligado. Reinicie o jogo sempre que mudar essa opção.
+Ele solicita `dxgi.maxFrameLatency = 1` e `d3d9.maxFrameLatency = 1` pelas [opções do DXVK](https://github.com/doitsujin/dxvk/blob/master/dxvk.conf).
+O jogo e o driver ainda controlam parte da fila. Compare a mesma cena com a opção ligada e desligada. Se os FPS reais caírem ou surgirem travadas, desligue-a e reinicie.
 
-| Device | System | Processor | Screen | Status |
-|---|---|---|---|---|
-| Steam Deck OLED | SteamOS | x86_64 | 90 Hz | ✅ Confirmed working |
-| AYN Odin 3 Portal | ArmadaOS | ARM64 | 60 and 120 Hz | ✅ Confirmed working |
-| Steam Deck LCD | SteamOS | x86_64 | 60 Hz | Should work, not tested yet |
-| Other handhelds | SteamOS or ArmadaOS | either | any | Not tested yet: [reports are welcome](https://github.com/sherkovpt/Decky-ZeroFG-VK/issues) |
+O inicializador respeita `DXVK_CONFIG`, `DXVK_CONFIG_FILE` e `dxvk.conf` no diretório de inicialização. Se encontrar um deles, mantém a configuração existente.
+O ajuste só é solicitado ao iniciar com a geração e o perfil dinâmico habilitados. Não impõe um limite equivalente em Vulkan nativo ou no caminho D3D12 do VKD3D-Proton.
 
-The same file works on all of them. In the tests, **Automatic** showed about 45 → 89 fps on the Steam Deck OLED and 60 → 117 fps on
-the Odin 3 Portal. What you get depends on the game.
+### Taxas esperadas
 
-## Install
-
-1. Download `Decky-ZeroFG-VK-v0.4.1.zip` from the [latest release](https://github.com/sherkovpt/Decky-ZeroFG-VK/releases/latest).
-2. In Decky's settings, turn on **Developer mode**.
-3. Go to **Developer → Install Plugin from ZIP File** and pick the file.
-
-## Use
-
-1. Open the Quick Access Menu → Decky → **ZeroFG** and turn on **Generate frames**.
-2. If there is a **Choose games** button, press it and turn on the games you want, or all of them at once.
-3. Start the game. If it was already running, restart it.
-4. Leave **Automatic** on, or turn it off to pick the multiplier and the **frame limit** yourself. The top of the panel shows the
-   result, such as `40 → 120 fps`.
-
-> [!NOTE]
-> **Choose games** adds the plugin to those games' launch options and keeps what is already there. It is needed once per game on
-> SteamOS, and on ArmadaOS versions that do not run plugin wrappers by themselves, such as the 9 November 2026 release. Where the
-> system does it, the button does not appear. To undo it, turn the game off in the same list, or use **Disconnect all**. While a
-> game runs, the panel also has a **Connect to this game** button.
-
-### Automatic mode
-
-It uses the modes of the table below and starts with 2×. When the game does not hold a mode, it goes to one that asks less of it.
-Now and then it tries a better one for a second or two, more rarely each time that fails. A game that fills the screen by itself
-gets no generated frames, as real ones are better.
-
-**Save battery** keeps the game at the lowest frame rate that still fills the screen: 30 × 4 on 120 Hz, 30 × 3 on 90 Hz and 30 × 2 on
-60 Hz. Controls respond later than with more real frames. How much it saves depends on the game: away from the charger, the panel
-shows the device's consumption in watts, so you can compare.
-
-### Overlay
-
-**Show fps in the game** puts a line in the top right corner, away from Steam's own overlay:
-
-| Choice | Example | Meaning |
-|---|---|---|
-| Fps | `45 → 89 FPS` | Frames the game renders → frames on the screen |
-| Details | `45 → 89 FPS  45×2  29 MS  11.2 W` | The same, frame limit × multiplier, delay, the device's consumption |
-
-The consumption only appears away from the charger. A game that gets no generated frames shows a single number.
-
-### Best settings by hand
-
-| Screen | Limit the game to | Multiplier |
-|---|---|---|
-| 60 Hz | 30 fps | 2× |
-| 60 Hz | 20 fps | 3× |
-| 90 Hz | 45 fps | 2× |
-| 90 Hz | 30 fps | 3× |
-| 120 Hz | 60 fps | 2× |
-| 120 Hz | 40 fps | 3× |
-| 120 Hz | 30 fps | 4× |
-
-- **Use this plugin's limit, not Steam's.** Steam's limit can hold back the generated frames too.
-- **A steady limit beats a high frame rate.** ZeroFG needs GPU time too. If the GPU is already full, lower the limit or the
-  game's graphics.
-- **Controls respond a little later.** The next frame has to exist before the one in between can be made. The panel shows the
-  current delay.
-- **Use one frame generator at a time.** Turn off LSFG-VK and the game's own FSR or DLSS frame generation.
-
-## Limitations
-
-- OpenGL games are not supported.
-- 32-bit games are not supported where the system runs them with 32-bit Vulkan, as Proton can do on SteamOS. The panel says so.
-- HDR is not supported, and is turned off by default in games that use frame generation. That includes the Steam Deck OLED.
-- Flatpak apps, which include many emulators, do not see the layer.
-- Together with the plugin Decky Launch Options in a version before 1.19.0, a connected game may not start. Update that plugin, see
-  [Troubleshooting](#troubleshooting).
-- The whole picture is interpolated, HUD included, so moving text can shimmer.
-
-> [!WARNING]
-> Do not use it in online games with anti-cheat. A Vulkan layer loaded into the game may be treated as tampering.
-
-## Troubleshooting
-
-The panel tells you what is happening in the running game. **Advanced → Show the layer's log** has the details, and **Export diagnostics** saves them to `zerofg-diagnostics.txt` in your home folder.
-
-| Panel or symptom | What to do |
+| FPS reais sustentados | Comportamento esperado com tela a 60 Hz e folga na GPU |
 |---|---|
-| "Not connected to this game yet" | Press **Connect to this game**, then restart the game |
-| The frame rate changes now and then | **Automatic** is trying a better mode. Turn it off to keep one |
-| "Restart the game…" even after a restart | Open the log. Empty: the plugin was not started. Only `[zerofg-launch]` lines: the game does not use Vulkan, or did not load the layer |
-| "No generated frames in this game" | The likely reason is shown below it |
-| "Not possible in this game" | The reason is shown below it |
-| Many skipped frames | The GPU cannot keep up: use **Automatic**, or lower the limit, the multiplier or the resolution |
-| The wrong refresh rate | Set it in **Advanced → Screen refresh** |
-| A connected game does not start, and Decky Launch Options is installed | Update that plugin to 1.19.0 or later. In its page for the game, remove the line with `.dlo/run` from **Original launch options** |
-| `~/.dlo/run` in the launch options | It belongs to the plugin Decky Launch Options. If you removed that plugin, connect and disconnect the game in **Choose games** to clear it |
-| Broken picture | Turn on **Compatibility mode** |
-| The game does not start | Turn off **Generate frames** for it and [open an issue](https://github.com/sherkovpt/Decky-ZeroFG-VK/issues) with the diagnostics file |
+| 60 ou mais | Até 60 reais, sem interpolação |
+| 50 | Até 10 gerados por segundo, mantendo os 50 reais |
+| 45 | Até 15 gerados por segundo, mantendo os 45 reais |
+| 40 | Até 20 gerados por segundo, mantendo os 40 reais |
+| 30 | Até um gerado por real, com meta de 60 |
+| 24 a 29 | No máximo o dobro da taxa real |
+| Abaixo de cerca de 24 | O perfil pausa a interpolação até a taxa se recuperar |
 
-To start a game without the layer, use `DISABLE_ZEROFG_VK=1 %command%` as its launch options.
+A tabela expressa metas. O custo do jogo e da interpolação, o compositor e o limite de energia afetam o resultado.
+Não há garantia de 60 FPS nem de uma latência específica.
 
-**Updating:** the panel tells when there is a new version, and Decky installs it after asking you. For that the plugin asks GitHub
-once a day which version is the latest. Turn it off in **Advanced → Look for new versions**.
+## Leitura das métricas
 
-**Uninstalling:** Decky removes the layer. Where games are connected by hand, a small launch script stays behind and does
-nothing: without it, those games would not start.
+- **40 → 60 FPS** indica quantos quadros chegaram do jogo e quantos foram enviados com sucesso ao driver por segundo. O compositor pode exibir menos.
+- **Envio p95** no painel e **P95** no overlay medem, nos quadros reais processados pelo perfil, o tempo entre a entrada na camada em `vkQueuePresentKHR` e a chamada ao driver. Em 95% das amostras do intervalo o tempo ficou até esse valor. Inclui o fim da renderização pendente, a geração e as esperas da camada.
+- **Pulados** conta tentativas de preenchimento descartadas. Os intervalos preenchidos intencionalmente só por um quadro real ficam fora dessa contagem.
+- **Nativo** indica que só quadros reais estão sendo enviados. O painel distingue a taxa normal, a preparação dos shaders, a taxa de entrada muito baixa e a pausa por sobrecarga da GPU ou da fila de exibição.
+- Em **Avançado → Exportar diagnóstico**, o arquivo `~/zerofg-diagnostics.txt` traz `real_fps`, `shown_fps`, `target_fps`, `deck_mode` e `submit_p95_ms`. O campo `hold_p95_ms` isola o tempo entre observar a conclusão da GPU e chamar o driver. O campo `display_p95_ms` mede da entrada na camada até a confirmação de apresentação com `VK_KHR_present_wait` ou `present_wait2`, quando disponível.
+- Zero nos tempos pode significar ausência de amostras. Os percentis são calculados por janela de cerca de um segundo. As linhas `deck` do registro consolidam dez janelas e mostram o maior p95 de cada métrica. O campo legado `latency_ms` é uma previsão do agendador. O diagnóstico contém nomes de jogos, perfis e informações do aparelho. Revise-o antes de compartilhar.
 
-## How it works
+Esses tempos não incluem a leitura do controle nem medem a luz do painel. Para medir o atraso de ponta a ponta, filme o botão e a tela juntos em alta velocidade.
+Compare o mesmo trecho do jogo, com os mesmos gráficos, frequência, limite de energia e taxa de FPS reais. Repita pelo menos 30 vezes com a geração desligada e ligada.
+Conte os quadros entre o acionamento e o primeiro efeito visível. Multiplique por 1000 e divida pelos FPS da câmera para obter milissegundos. Compare a mediana e o p95.
 
-```mermaid
-flowchart LR
-  Steam --> Wrapper[zerofg-launch] --> Game
-  Game --> Loader[Vulkan loader] --> Layer[ZeroFG layer] --> Driver[GPU driver]
-  Panel[Decky panel] -- settings --> Layer
-  Layer -- status --> Panel
-```
+## Compatibilidade e reversão
 
-1. The layer sits between the game and the driver, asks for extra swapchain images and presents in FIFO mode.
-2. On each `vkQueuePresentKHR` it copies the game's frame, and ZeroFG records the new frames straight into the extra images.
-3. ZeroFG's `InlinePacer` decides which refresh each frame belongs to. A separate thread presents them, so the game does not wait.
-4. With `VK_KHR_present_wait` or `VK_KHR_present_wait2`, another thread sees when frames really reached the screen and corrects the timing.
-   It also measures the refresh rate: for about a second after the game's picture appears, only real frames are shown.
-5. When two windows of the same game are open, such as a launcher and the game, only the bigger one gets generated frames.
+- Não use em jogos com anti-cheat. A camada é carregada no processo do jogo.
+- OpenGL, Vulkan de 32 bits, HDR e aplicativos Flatpak não são suportados. Textos e HUD podem apresentar artefatos.
+- Se a imagem falhar, experimente **Modo de compatibilidade**. Se o jogo não iniciar, desconecte-o em **Escolher jogos** ou use temporariamente `DISABLE_ZEROFG_VK=1 %command%` nas opções de inicialização.
+- Se usar o plugin Decky Launch Options, prefira a versão 1.19.0 ou mais recente. Em caso de conflito, verifique se a opção original contém uma entrada duplicada `.dlo/run`.
+- Para reverter, desative a geração, use **Desconectar todos** e remova o plugin pelo Decky. Se desejar a versão original, instale o [ZIP oficial](https://github.com/sherkovpt/Decky-ZeroFG-VK/releases).
+  Ao remover o plugin sem desconectar os jogos, o inicializador permanece na pasta pessoal para que as opções de inicialização continuem válidas.
 
-| Folder | Contents |
-|---|---|
-| `layer/` | The Vulkan layer in C++, its tests, and a synchronization fix applied to ZeroFG |
-| `main.py`, `py_modules/` | Decky backend: installation, settings, refresh rate detection |
-| `src/` | The panel |
-| `bin/zerofg-launch` | The launch wrapper |
+## Implementação
 
-## Build
+O controlador em [deck_pacer.h](layer/src/deck_pacer.h) observa os últimos oito intervalos reais. Usa limites diferentes para entrar e sair da interpolação.
+Perto da meta o jogo segue diretamente para o driver. Nos demais casos, o relógio de saída reserva uma ou duas posições por par.
+O perfil consulta a frequência informada pelo Gamescope e usa 60 se ela for desconhecida. Não introduz atrasos aleatórios para sondar a tela.
 
-You need Linux x86_64 or WSL, with `git`, `curl`, Python 3 and Node 24. Zig, ZeroFG and the Vulkan headers are downloaded at
-pinned versions.
+O [caminho Vulkan](layer/src/swapchain.cpp) pede duas imagens extras na criação, mantém três imagens de histórico e limita a dois os trabalhos em voo na camada.
+Os shaders começam a ser preparados em segundo plano quando o jogo precisa de interpolação. O jogo continua enviando quadros reais durante essa etapa. O driver ainda pode fazer trabalho adicional na primeira execução.
+A tentativa de adquirir uma imagem para o quadro gerado usa tempo de espera zero. Se faltar imagem ou houver fila, a prioridade é o quadro real.
+O controlador pausa após três interpolações seguidas que gastem pelo menos um período de saída, três entregas consecutivas que ultrapassem dois períodos mais 4 ms, ou seis tentativas de preenchimento sem sucesso.
+As novas tentativas aguardam 1, 2, 4 e até 8 segundos. Quando há confirmação de apresentação, três sinais de fila longa permitem descartar um preenchimento para reduzi-la.
+O limite de FPS atua depois do envio do quadro do jogo. O aplicativo, o driver e o compositor ainda podem ter suas próprias filas.
+
+## Compilar e testar
+
+Em Linux x86-64 ou WSL com Git, curl, Python 3 e Node 24 ou superior, execute os comandos na raiz. O script baixa versões fixadas do Zig, ZeroFG e dos cabeçalhos Vulkan.
 
 ```sh
-bash scripts/build-layer.sh      # bin/aarch64 and bin/x86_64
-npm ci && npm run build          # dist/index.js
-python3 scripts/package.py       # out/Decky-ZeroFG-VK-v0.4.1.zip
+bash scripts/build-layer.sh
+npm ci && npm run check && npm test && npm run build
+python3 scripts/package.py
+# Opcional, para produzir também o ZIP de teste no aparelho
+bash scripts/build-layer.sh --benchmark
+python3 scripts/package.py --benchmark build/benchmark/scene
 ```
 
-<details>
-<summary><b>Tests</b></summary>
+O ZIP fica em `out/`. Para os testes de integração use o Vulkan Loader, lavapipe e as camadas de validação Khronos.
 
 ```sh
-python3 -m unittest discover tests                              # backend and wrapper
-npm test                                                        # launch options, game list, updates
+python3 -m unittest discover tests
 bash scripts/build-layer.sh --test
-python3 layer/tests/run.py build/test --validation <folder>     # correctness, with the Khronos validation layers
-python3 layer/tests/run.py build/test                           # pacing
-python3 tests/e2e.py build/test/test_game                       # plugin → wrapper → loader → layer
+python3 layer/tests/run.py build/test --only deck --keep build/deck-traces
+python3 layer/tests/run.py build/test --validation /usr/share/vulkan/explicit_layer.d
+python3 layer/tests/run.py build/test
+python3 tests/e2e.py build/test/test_game
 ```
 
-The layer tests need lavapipe (`mesa-vulkan-drivers`). They cover 2×, 3× and 4×, sRGB, resizing, submits from another thread,
-the game's own `present_id`, a launcher behind the game, the automatic mode, the overlay, and simulated screens of several refresh rates. 10-bit formats are not covered, as lavapipe does not offer them.
+Se o manifesto do lavapipe tiver outro nome, passe `--icd /caminho/do/lvp_icd.json` a `run.py`.
+Se o driver da CPU for lento, o relógio de teste permite estender cada segundo simulado. Em um servidor X virtual de 24 bits alguns formatos de 10 bits ficam indisponíveis. Repita-os com 30 bits.
 
-</details>
+```sh
+xvfb-run -a python3 layer/tests/run.py build/test --x11 --time-scale 3 --keep build/traces
+for caso in x2-10bit deck-10bit
+do
+  xvfb-run -a -s "-screen 0 1024x768x30 -nolisten tcp" python3 layer/tests/run.py build/test --x11 --time-scale 3 --only "$caso"
+done
+```
 
-## Credits
+Para checar a sincronização, acrescente `--validation /usr/share/vulkan/explicit_layer.d` às chamadas de `run.py`. Use versões recentes do carregador Vulkan e das camadas de validação com suporte a `present_wait2`.
+O teste `tests/e2e.py` usa a biblioteca de lançamento em tempo real. A opção `--overload` testa a recuperação de um driver que demora entre 16,7 e 25 ms para interpolar, mudando a frequência informada de 60 para 40 Hz. Não há escala de tempo no plugin ou no teste portátil.
+O teste lógico inclui taxas fracionárias, variações de tempo de quadro, retorno ao modo nativo, sobrecarga, fila e pausas.
+O teste Vulkan usa um jogo sintético e uma tela simulada. Seu desempenho em CPU não prevê o desempenho da APU do Steam Deck.
 
-- [ZeroFG](https://github.com/ZeroFGLabs/ZeroFG) by hy300leosquizz and contributors: the frame generation engine.
-- [ArmadaOS](https://github.com/armada-os) and [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader): the platforms this runs on.
-- [lsfg-vk](https://github.com/PancakeTAS/lsfg-vk) and [decky-lsfg-vk](https://github.com/xXJSONDeruloXx/decky-lsfg-vk), which
-  showed that frame generation fits well in a Vulkan layer and a Decky panel.
+## Créditos e licença
 
-This is an independent project, not affiliated with any of them.
-
-## License
-
-[Apache-2.0](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the components it includes.
+Derivado de [sherkovpt/Decky-ZeroFG-VK](https://github.com/sherkovpt/Decky-ZeroFG-VK) 0.4.1.
+Motor [ZeroFG](https://github.com/ZeroFGLabs/ZeroFG) de hy300leosquizz e colaboradores.
+O projeto original também credita Decky Loader, ArmadaOS, lsfg-vk e decky-lsfg-vk.
+Esta é uma versão independente. [Licença Apache 2.0](LICENSE) e [avisos de terceiros](THIRD_PARTY_NOTICES.md).

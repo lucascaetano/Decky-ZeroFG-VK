@@ -50,6 +50,19 @@ VkFormat UnormFormat(VkFormat format) {
   }
 }
 
+// A surface can support A2R10G10B10 for presentation and raw copies, but not
+// as a blit destination. On such drivers pass the packed words through the
+// engine's native A2B10G10R10 format. Copies in BOTH directions preserve their
+// bits, including the channel order as seen on screen. Never reinterpret just
+// one side of the pair. Leave the normal path alone if blitting is supported.
+static VkFormat EngineFormat(const Device& device, VkFormat format) {
+  if (format != VK_FORMAT_A2R10G10B10_UNORM_PACK32) return format;
+  VkFormatProperties properties{};
+  device.instance->GetPhysicalDeviceFormatProperties(device.physical, format, &properties);
+  if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) return format;
+  return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+}
+
 // The second version of the extensions also has to be asked for swapchain by swapchain.
 static Feedback SwapchainFeedback(Feedback device, VkSwapchainCreateFlagsKHR flags) {
   constexpr VkSwapchainCreateFlagsKHR kBoth =
@@ -57,13 +70,15 @@ static Feedback SwapchainFeedback(Feedback device, VkSwapchainCreateFlagsKHR fla
   return device == Feedback::kGame2 && (flags & kBoth) != kBoth ? Feedback::kNone : device;
 }
 
-Swapchain::Swapchain(Device& device, VkSwapchainKHR handle, const VkSwapchainCreateInfoKHR& info)
+Swapchain::Swapchain(Device& device, VkSwapchainKHR handle, const VkSwapchainCreateInfoKHR& info, ConfigWatcher config)
     : device_(device),
       handle_(handle),
       extent_(info.imageExtent),
       unorm_format_(UnormFormat(info.imageFormat)),
+      engine_format_(EngineFormat(device, unorm_format_)),
       feedback_(SwapchainFeedback(device.feedback, info.flags)),
-      srgb_(unorm_format_ != info.imageFormat) {
+      copy_output_(engine_format_ != info.imageFormat),
+      config_(std::move(config)) {
   uint32_t count = 0;
   device_.GetSwapchainImagesKHR(device_.handle, handle_, &count, nullptr);
   std::vector<VkImage> images(count);
@@ -94,7 +109,7 @@ void Swapchain::Fail(const std::string& reason) {
 bool Swapchain::CreateOwnedImage(VkImageUsageFlags usage, OwnedImage& out) {
   VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
   info.imageType = VK_IMAGE_TYPE_2D;
-  info.format = unorm_format_;
+  info.format = engine_format_;
   info.extent = {extent_.width, extent_.height, 1};
   info.mipLevels = info.arrayLayers = 1;
   info.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -122,7 +137,7 @@ bool Swapchain::CreateOwnedImage(VkImageUsageFlags usage, OwnedImage& out) {
   VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
   view.image = out.image;
   view.viewType = VK_IMAGE_VIEW_TYPE_2D;
-  view.format = unorm_format_;
+  view.format = engine_format_;
   view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
   return device_.CreateImageView(device_.handle, &view, nullptr, &out.view) == VK_SUCCESS;
 }
@@ -145,17 +160,18 @@ bool Swapchain::CreateResources(Queue& queue) {
   VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
   allocate.commandPool = pool_;
   allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-  allocate.commandBufferCount = kSlots;
+  allocate.commandBufferCount = slot_count_;
   if (device_.AllocateCommandBuffers(dev, &allocate, buffers.data()) != VK_SUCCESS) return false;
   const VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
   const VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-  for (uint32_t i = 0; i < kSlots; ++i) {
+  for (uint32_t i = 0; i < slot_count_; ++i) {
     // Made below the loader: it has to be given the dispatch table the layers under this one look for.
     if (device_.set_loader_data(dev, buffers[i]) != VK_SUCCESS) return false;
     slots_[i].cmd = buffers[i];
     if (device_.CreateFence(dev, &fence, nullptr, &slots_[i].fence) != VK_SUCCESS) return false;
-    for (VkSemaphore& s : slots_[i].acquired) {
-      if (device_.CreateSemaphore(dev, &semaphore, nullptr, &s) != VK_SUCCESS) return false;
+    const uint32_t generated = deck_enabled_ ? 1 : kMaxGenerated;
+    for (uint32_t j = 0; j < generated; ++j) {
+      if (device_.CreateSemaphore(dev, &semaphore, nullptr, &slots_[i].acquired[j]) != VK_SUCCESS) return false;
     }
   }
   for (TargetImage& target : targets_) {
@@ -163,13 +179,16 @@ bool Swapchain::CreateResources(Queue& queue) {
   }
   constexpr VkImageUsageFlags kUsage =
       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-  for (OwnedImage& image : history_) {
-    if (!CreateOwnedImage(kUsage, image)) return false;
+  for (uint32_t i = 0; i <= slot_count_; ++i) {
+    if (!CreateOwnedImage(kUsage, history_[i])) return false;
   }
-  return !srgb_ || CreateOwnedImage(kUsage, staging_);
+  if (!copy_output_) return true;
+  // Direct storage output avoids a redundant blit on the packed fallback.
+  const VkImageUsageFlags storage = engine_format_ != unorm_format_ ? VK_IMAGE_USAGE_STORAGE_BIT : 0;
+  return CreateOwnedImage(kUsage | storage, staging_);
 }
 
-bool Swapchain::CreateEngine(bool compat) {
+Swapchain::EngineBuild Swapchain::CreateEngine(bool compat, uint32_t contexts) const {
   zerofg::CreateInfo info;
   info.vulkan.instance = device_.instance->handle;
   info.vulkan.physical_device = device_.physical;
@@ -177,54 +196,86 @@ bool Swapchain::CreateEngine(bool compat) {
   info.vulkan.get_instance_proc_addr = NextGetInstanceProcAddr;
   info.mode = zerofg::Mode::kReallyZero;
   info.capabilities = device_.caps;
-  info.frame_context_count = kEngineContexts;
-  zerofg::Status status = zerofg::Status::kUnsupported;
+  info.frame_context_count = contexts;
+  EngineBuild build;
   // ZeroFG's contract: when Auto fails to create or to size, one more try on the portable backend.
   for (const auto backend : {zerofg::Backend::kAuto, zerofg::Backend::kCompat}) {
     if (compat && backend == zerofg::Backend::kAuto) continue;
     info.backend = backend;
-    engine_ = zerofg::Interpolator::Create(info, &status);
-    if (engine_) status = engine_->Resize(extent_.width, extent_.height, unorm_format_, unorm_format_);
-    if (engine_ && status == zerofg::Status::kSuccess) {
-      backend_ = backend == zerofg::Backend::kAuto ? "auto" : "compat";
-      return true;
+    build.engine = zerofg::Interpolator::Create(info, &build.status);
+    if (build.engine) build.status = build.engine->Resize(extent_.width, extent_.height, engine_format_, engine_format_);
+    if (build.engine && build.status == zerofg::Status::kSuccess) {
+      build.backend = backend == zerofg::Backend::kAuto ? "auto" : "compat";
+      break;
     }
-    engine_.reset();
+    build.engine.reset();
   }
-  reason_ = "the ZeroFG engine refused this device or size (status " + std::to_string(int(status)) + ")";
-  return false;
+  return build;
+}
+
+bool Swapchain::ActivateEngine(EngineBuild build) {
+  if (!build.engine) {
+    DestroyResources();
+    Fail("the ZeroFG engine refused this device or size (status " + std::to_string(int(build.status)) + ")");
+    return false;
+  }
+  engine_ = std::move(build.engine);
+  backend_ = build.backend;
+  StartThreads();
+  Log("ready: %ux%u format %d%s, %zu images, backend %s, vsync feedback %s, %.0f ms%s", extent_.width, extent_.height,
+      int(unorm_format_), engine_format_ != unorm_format_ ? " (packed copy)" : copy_output_ ? " (sRGB)" : "",
+      targets_.size(), backend_, observer_.joinable() ? "yes" : "no",
+      double(NowNs() - prepare_start_ns_) * 1e-6, deck_enabled_ ? " (async)" : "");
+  return true;
 }
 
 bool Swapchain::EnsureEngine(Queue& queue, const Settings& settings) {
-  if (engine_ && queue_ == &queue && engine_compat_ == settings.compat) return true;
-  if (failed_ && failed_compat_ == settings.compat) return false;
+  const uint32_t slots = settings.deck_60 ? kDeckSlots : kSlots;
+  const bool matches = queue_ == &queue && engine_compat_ == settings.compat && slot_count_ == slots;
+  if (engine_ && matches) return true;
+  if (builder_.joinable()) {
+    if (!prepared_ready_.load()) return false;
+    builder_.join();
+    if (matches) return ActivateEngine(std::move(prepared_));
+    prepared_ = {};  // the user changed the profile or the game changed queue during compilation
+  }
+  if (failed_ && failed_compat_ == settings.compat && slot_count_ == slots) return false;
   Flush();
   StopThreads();
   DestroyResources();
   ForgetPair();
   failed_ = false;
+  reason_.clear();
   engine_compat_ = settings.compat;
+  slot_count_ = slots;
+  context_count_ = settings.deck_60 ? kDeckSlots + 1 : kEngineContexts;
+  next_slot_ = next_context_ = multiplier_ = 0;
   constexpr VkQueueFlags kNeeded = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
   if ((queue.flags & kNeeded) != kNeeded) {
     Fail("the game presents from a queue without graphics and compute");
     return false;
   }
-  const uint64_t start = NowNs();
-  reason_ = "could not create the Vulkan resources";
-  if (!CreateResources(queue) || !CreateEngine(settings.compat)) {
+  prepare_start_ns_ = NowNs();
+  if (!CreateResources(queue)) {
     DestroyResources();
-    Fail(std::string(reason_));
+    Fail("could not create the Vulkan resources");
     return false;
   }
-  reason_.clear();
-  StartThreads();
-  Log("ready: %ux%u format %d%s, %zu images, backend %s, vsync feedback %s, %.0f ms", extent_.width, extent_.height,
-      int(unorm_format_), srgb_ ? " (sRGB)" : "", targets_.size(), backend_, observer_.joinable() ? "yes" : "no",
-      double(NowNs() - start) * 1e-6);
-  return true;
+  if (!settings.deck_60) return ActivateEngine(CreateEngine(settings.compat, context_count_));
+  // Building Vulkan pipelines can take hundreds of milliseconds on a cold cache.
+  // Keep forwarding real frames until a complete engine is ready.
+  prepared_ready_ = false;
+  builder_ = std::thread([this, compat = settings.compat, contexts = context_count_] {
+    prepared_ = CreateEngine(compat, contexts);
+    prepared_ready_ = true;
+  });
+  return false;
 }
 
 void Swapchain::DestroyResources() {
+  if (builder_.joinable()) builder_.join();
+  prepared_ = {};
+  backend_ = "none";
   const VkDevice dev = device_.handle;
   for (Slot& slot : slots_) {
     if (slot.submitted) device_.WaitForFences(dev, 1, &slot.fence, VK_TRUE, kFenceNs);
@@ -291,10 +342,34 @@ void Swapchain::ApplyFpsCap(double cap) {
 VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
   const uint64_t arrived = NowNs();
   Settings settings = config_.Poll(arrived);
-  const bool wanted = !retired_ && !yielded_ && settings.Active() && last_result_.load() >= 0;
-  const bool automatic = wanted && settings.automatic;
+  const bool wanted = !retired_ && !yielded_ && settings.enabled && last_result_.load() >= 0;
+  const bool deck = wanted && settings.deck_60;
+  const bool automatic = wanted && !deck && settings.automatic;
+  if (deck != deck_enabled_) {
+    Flush();
+    ForgetPair();
+    deck_enabled_ = deck;
+    play_ = {};
+    next_real_ns_ = 0;
+    pair_skipped_ = 0;
+    tuner_ = {};
+    std::lock_guard<std::mutex> lock(pace_mutex_);
+    deck_ = {};
+    submit_delays_ = hold_delays_ = display_delays_ = {};
+    probe_.Stop();
+    probed_for_ = -1;
+    measured_hz_ = 0;
+  }
   probing_ = false;
-  if (wanted) {
+  if (deck) {
+    // Follow Gamescope, without injecting random probe delays into the game. Start
+    // natively and defer engine allocation until the game actually needs a fill.
+    std::lock_guard<std::mutex> lock(pace_mutex_);
+    const auto mode = deck_.Observe(arrived, settings.refresh_hz);
+    settings.automatic = true;
+    settings.multiplier = mode == DeckPacer::Mode::kFill ? 2 : 1;
+    settings.fps_cap = DeckPacer::Target(settings.refresh_hz);
+  } else if (wanted && settings.Active()) {
     settings.refresh_hz = Refresh(settings, arrived);
     if (automatic) {
       // While the refresh is measured no frame is generated, and nothing is known about the modes.
@@ -303,13 +378,17 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
     }
   }
   const bool generate = wanted && settings.Active() && EnsureEngine(queue, settings);
-  const bool native = automatic && !settings.Active();
-  if (generate) ApplyFpsCap(settings.fps_cap);
-  const uint64_t now = NowNs();
+  if (deck && builder_.joinable()) settings.multiplier = 1;
+  const bool native = (deck || automatic) && !settings.Active();
+  if (generate && !deck) ApplyFpsCap(settings.fps_cap);
+  const uint64_t now = deck ? arrived : NowNs();
   ++real_count_;
   const bool overlay = settings.enabled && settings.overlay && !retired_ && !yielded_ && last_result_.load() >= 0 &&
                        overlay_->Prepare(queue);
   const VkResult result = generate ? Generate(queue, info, settings, now, overlay) : Passthrough(queue, info, overlay);
+  // Limit a fast game *after* handing its current frame to the driver. The next
+  // simulation step can sample newer input. Slow games keep their full real rate.
+  if (deck && result >= 0 && (native || generate)) ApplyFpsCap(settings.fps_cap);
   if (automatic && !probing_ && (generate || native) &&
       tuner_.Observe(now, double(settings.refresh_hz), std::exchange(pair_skipped_, 0), settings.saver)) {
     const AutoTuner::Mode& mode = tuner_.mode();
@@ -322,7 +401,8 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
     const bool yield = BiggerWindowElsewhere(extent_.width, extent_.height);
     if (yield != yielded_) Log("%s", yield ? "left to the bigger window of the same game" : "no bigger window any more");
     yielded_ = yield;
-    ReportStatus(settings, now, generate ? "active" : failed_ ? "unsupported" : native ? "native" : "passthrough");
+    const bool unsupported = failed_ && wanted && settings.Active();
+    ReportStatus(settings, now, generate ? "active" : unsupported ? "unsupported" : native ? "native" : "passthrough");
   }
   return result;
 }
@@ -437,23 +517,45 @@ VkResult Swapchain::Passthrough(Queue& queue, const VkPresentInfoKHR& info, bool
     result = device_.QueuePresentKHR(queue.handle, &present);
   }
   if (mode) mode->pPresentModes = wanted;
+  const VkResult prior = VkResult(last_result_.load());
+  if (result >= 0 && prior < 0) {
+    if (info.pResults) info.pResults[0] = prior;
+    return prior;
+  }
   return result;
 }
 
-VkResult Swapchain::TryAcquire(VkSemaphore semaphore, uint32_t* index) {
+VkResult Swapchain::TryAcquire(VkSemaphore semaphore, uint32_t* index, bool wait) {
   const uint64_t deadline = NowNs() + kAcquireNs;
   for (;;) {
     VkResult result;
     {
-      std::lock_guard<std::mutex> lock(swapchain_mutex_);
+      std::unique_lock<std::mutex> lock(swapchain_mutex_, std::defer_lock);
+      if (wait) lock.lock();
+      else if (!lock.try_lock()) return VK_NOT_READY;
       result = device_.AcquireNextImageKHR(device_.handle, handle_, 0, semaphore, VK_NULL_HANDLE, index);
     }
-    if ((result != VK_NOT_READY && result != VK_TIMEOUT) || NowNs() >= deadline) return result;
+    if (!wait || (result != VK_NOT_READY && result != VK_TIMEOUT) || NowNs() >= deadline) return result;
     SleepUntilNs(NowNs() + 250000);
   }
 }
 
 zerofg::InlinePacer::Plan Swapchain::PlanPair(const Settings& settings, uint64_t now, uint64_t period) {
+  if (settings.deck_60) {
+    bool backlog;
+    {
+      std::lock_guard<std::mutex> lock(job_mutex_);
+      backlog = pending_ > 0;
+    }
+    std::lock_guard<std::mutex> lock(pace_mutex_);
+    const auto times = deck_.Schedule(now, have_previous_, backlog);
+    zerofg::InlinePacer::Plan plan;
+    if (times.generated_ns) plan.outputs[plan.count++] = {times.generated_ns, 0.5f, false};
+    plan.outputs[plan.count++] = {times.real_ns, 1.0f, true};
+    plan.latency_ns = times.real_ns > now ? times.real_ns - now : 0;
+    plan.skipped = times.skipped;
+    return plan;
+  }
   std::lock_guard<std::mutex> lock(pace_mutex_);
   if (!period && pacer_.period_ns()) pacer_ = zerofg::InlinePacer();  // the refresh became unknown
   if (period && !vsync_ns_) vsync_ns_ = now;
@@ -490,14 +592,15 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
   latency_ns_ = plan.latency_ns;
   if (have_previous_ && !probing_) {
     skipped_count_ += plan.skipped;
-    pair_skipped_ += plan.skipped;
+    if (!settings.deck_60) pair_skipped_ += plan.skipped;
   } else {
     plan.outputs[0] = plan.outputs[plan.count - 1];
     plan.count = 1;
   }
 
   // A free slot: everything it used is presented and off the GPU.
-  const uint32_t slots = std::min(kSlots, kEngineContexts / (multiplier_ - 1));
+  const uint32_t slots = std::min(slot_count_, context_count_ / (multiplier_ - 1));
+  // Dynamic 60 has two slots. At most the previous job can be in flight at submit.
   WaitPending(slots - 1);
   Slot& slot = slots_[next_slot_];
   if (slot.submitted && device_.WaitForFences(dev, 1, &slot.fence, VK_TRUE, kFenceNs) != VK_SUCCESS) {
@@ -511,6 +614,7 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
   job.fence = slot.fence;
   job.issue_ns = now;
   job.period_ns = period;
+  job.deck_60 = settings.deck_60;
   if (probing_) {
     std::lock_guard<std::mutex> lock(pace_mutex_);
     job.probe_delay_ns = 1 + probe_.NextDelayNs();
@@ -518,10 +622,16 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
   std::array<float, kMaxGenerated> phases{};
   for (uint32_t i = 0; i + 1 < plan.count; ++i) {
     uint32_t image = 0;
-    const VkResult result = TryAcquire(slot.acquired[job.count], &image);
+    const VkResult result = TryAcquire(slot.acquired[job.count], &image, !settings.deck_60);
     if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
       if (result < 0) NoteResult(result);
       skipped_count_ += plan.count - 1 - i;
+      if (settings.deck_60) {
+        std::lock_guard<std::mutex> lock(pace_mutex_);
+        deck_.Miss(now);
+        plan.outputs[plan.count - 1].present_ns = 0;
+        latency_ns_ = 0;
+      }
       break;
     }
     // At the ends of the pair the planned phase can touch a real frame, which the engine does not take.
@@ -534,15 +644,16 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
   Record(slot, targets_[info.pImageIndices[0]].image, job, phases, overlay);
 
   // One submission: it waits for the game's frame and the acquired images, and releases every present.
-  std::vector<VkSemaphore> waits(info.pWaitSemaphores, info.pWaitSemaphores + info.waitSemaphoreCount);
-  waits.insert(waits.end(), slot.acquired.begin(), slot.acquired.begin() + generated);
-  const std::vector<VkPipelineStageFlags> stages(waits.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+  waits_.resize(size_t(info.waitSemaphoreCount) + generated);
+  if (info.waitSemaphoreCount) std::copy_n(info.pWaitSemaphores, info.waitSemaphoreCount, waits_.begin());
+  std::copy_n(slot.acquired.begin(), generated, waits_.begin() + info.waitSemaphoreCount);
+  stages_.resize(waits_.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
   std::array<VkSemaphore, kMaxGenerated + 1> signals{};
   for (uint32_t i = 0; i < job.count; ++i) signals[i] = targets_[job.outputs[i].image].present_ready;
   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-  submit.waitSemaphoreCount = uint32_t(waits.size());
-  submit.pWaitSemaphores = waits.data();
-  submit.pWaitDstStageMask = stages.data();
+  submit.waitSemaphoreCount = uint32_t(waits_.size());
+  submit.pWaitSemaphores = waits_.data();
+  submit.pWaitDstStageMask = stages_.data();
   submit.commandBufferCount = 1;
   submit.pCommandBuffers = &slot.cmd;
   submit.signalSemaphoreCount = job.count;
@@ -597,8 +708,9 @@ void Swapchain::Record(Slot& slot, VkImage game_image, Job& job, const std::arra
   const VkDevice dev = device_.handle;
   const VkCommandBuffer cmd = slot.cmd;
   const uint64_t sequence = ++frame_;
-  const OwnedImage& current = history_[sequence % kHistory];
-  const OwnedImage& previous = history_[(sequence - 1) % kHistory];
+  const uint32_t history_count = slot_count_ + 1;
+  const OwnedImage& current = history_[sequence % history_count];
+  const OwnedImage& previous = history_[(sequence - 1) % history_count];
 
   constexpr VkPipelineStageFlags kAll = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, kTransfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
   const auto barriers = [&](VkPipelineStageFlags src, VkPipelineStageFlags dst,
@@ -642,7 +754,7 @@ void Swapchain::Record(Slot& slot, VkImage game_image, Job& job, const std::arra
     out.image = image;
     out.view = view;
     out.layout = layout;
-    out.format = unorm_format_;
+    out.format = engine_format_;
     out.width = extent_.width;
     out.height = extent_.height;
     out.usage = usage;
@@ -662,19 +774,20 @@ void Swapchain::Record(Slot& slot, VkImage game_image, Job& job, const std::arra
     TargetImage& target = targets_[job.outputs[i].image];
     barriers(kAll, kAll, {Barrier(target.image, 0, VK_ACCESS_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, kGeneral)});
     zerofg::Status status;
-    if (srgb_) {
+    if (copy_output_) {
       barriers(kAll, kAll, {Barrier(staging_.image, 0, VK_ACCESS_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, kGeneral)});
+      const VkImageUsageFlags usage = engine_format_ != unorm_format_ ? VK_IMAGE_USAGE_STORAGE_BIT : VK_IMAGE_USAGE_TRANSFER_DST_BIT;
       status = engine_->Interpolate(cmd, next_context_, a, b, phases[i],
-                                    describe(staging_.image, staging_.view, kGeneral, VK_IMAGE_USAGE_TRANSFER_DST_BIT));
+                                    describe(staging_.image, staging_.view, kGeneral, usage));
     } else {
       // The engine blits into an image without storage usage: it asks for a view and does not use it.
       status = engine_->Interpolate(cmd, next_context_, a, b, phases[i],
                                     describe(target.image, current.view, kGeneral, VK_IMAGE_USAGE_TRANSFER_DST_BIT));
     }
-    next_context_ = (next_context_ + 1) % kEngineContexts;
+    next_context_ = (next_context_ + 1) % context_count_;
     const bool ok = status == zerofg::Status::kSuccess;
     if (!ok) ++skipped_count_;
-    if (srgb_ || !ok) {
+    if (copy_output_ || !ok) {
       // The image is acquired and has to be shown: without a generated picture it repeats the real one.
       const VkImage source = ok ? staging_.image : current.image;
       const VkImageLayout layout = ok ? kGeneral : kRead;
@@ -692,7 +805,8 @@ void Swapchain::Record(Slot& slot, VkImage game_image, Job& job, const std::arra
       overlay_->Record(cmd, target.image, kGeneral);
     }
 #ifdef ZFGL_DUMP
-    if (i == 0) {
+    if (i == 0 && recorded_files_ < kMaxFiles) {
+      ++recorded_files_;
       const uint32_t index = uint32_t(&slot - slots_.data());
       RecordDump(cmd, index, target.image);
       job.dump_slot = index + 1;
@@ -706,17 +820,32 @@ void Swapchain::Record(Slot& slot, VkImage game_image, Job& job, const std::arra
 void Swapchain::LogPlay(const Settings& settings, const StatusInfo& status, double seconds, uint32_t real, uint32_t shown) {
   Play& p = play_;
   // The limit's decimals follow the refresh: that is still the same mode.
-  if (p.multiplier != settings.multiplier || std::abs(p.cap - settings.fps_cap) > 0.01 * settings.fps_cap) {
+  if ((!settings.deck_60 && p.multiplier != settings.multiplier) ||
+      std::abs(p.cap - settings.fps_cap) > 0.01 * settings.fps_cap) {
     p = {settings.multiplier, settings.fps_cap};
   }
   p.seconds += seconds;
   p.gpu_ms += double(status.gpu_ms);
   p.gpu_most_ms = std::max(p.gpu_most_ms, double(status.gpu_ms));
   p.latency_ms += double(status.latency_ms);
+  p.max_submit_p95_ms = std::max(p.max_submit_p95_ms, double(status.submit_p95_ms));
+  p.max_hold_p95_ms = std::max(p.max_hold_p95_ms, double(status.hold_p95_ms));
+  p.max_display_p95_ms = std::max(p.max_display_p95_ms, double(status.display_p95_ms));
   p.real += real;
   p.shown += shown;
   p.skipped += status.skipped;
+  p.fill_reports += !strcmp(status.deck_mode, "fill");
+  p.busy_reports += !strcmp(status.deck_mode, "busy");
+  p.slow_reports += !strcmp(status.deck_mode, "slow");
   if (++p.reports < kReportsPerLogLine) return;
+  if (settings.deck_60) {
+    Log("deck: target %.2f, %.1f -> %.1f fps, %u skipped, %u reports (%u fill, %u busy, %u slow), "
+        "max 1s p95: submit %.1f ms, post-fence %.1f ms, present wait %.1f ms (0 unavailable)",
+        double(status.target_fps), p.real / p.seconds, p.shown / p.seconds, p.skipped, p.reports, p.fill_reports,
+        p.busy_reports, p.slow_reports, p.max_submit_p95_ms, p.max_hold_p95_ms, p.max_display_p95_ms);
+    p = {};
+    return;
+  }
   uint32_t on_time, late;
   {
     std::lock_guard<std::mutex> lock(pace_mutex_);
@@ -743,7 +872,7 @@ void Swapchain::ReportStatus(const Settings& settings, uint64_t now, const char*
   const float seconds = float(double(now - since) * 1e-9);
   StatusInfo status;
   status.state = state;
-  status.reason = reason_;
+  if (!strcmp(state, "unsupported")) status.reason = reason_;
   status.width = extent_.width;
   status.height = extent_.height;
   status.multiplier = settings.multiplier;
@@ -754,15 +883,29 @@ void Swapchain::ReportStatus(const Settings& settings, uint64_t now, const char*
   status.automatic = settings.automatic;
   status.backend = backend_;
   status.skipped = skipped;
-  if (active) {
+  if (active || deck_enabled_) {
     std::lock_guard<std::mutex> lock(pace_mutex_);
-    status.measured = !settings.refresh_forced && measured_hz_ > 0;
-    status.latency_ms = float(double(latency_ns_) * 1e-6);
-    status.gpu_ms = float(double(readiness_.CompletionNs()) * 1e-6);
+    status.measured = !deck_enabled_ && !settings.refresh_forced && measured_hz_ > 0;
+    if (active) {
+      status.latency_ms = float(double(latency_ns_) * 1e-6);
+      status.gpu_ms = float(double(readiness_.CompletionNs()) * 1e-6);
+    }
+    if (deck_enabled_) {
+      status.target_fps = float(DeckPacer::Target(settings.refresh_hz));
+      switch (deck_.mode()) {
+        case DeckPacer::Mode::kNative: status.deck_mode = "native"; break;
+        case DeckPacer::Mode::kFill: status.deck_mode = builder_.joinable() ? "warming" : "fill"; break;
+        case DeckPacer::Mode::kSlow: status.deck_mode = "slow"; break;
+        case DeckPacer::Mode::kBusy: status.deck_mode = "busy"; break;
+      }
+      status.submit_p95_ms = submit_delays_.TakeP95Ms();
+      status.hold_p95_ms = hold_delays_.TakeP95Ms();
+      status.display_p95_ms = display_delays_.TakeP95Ms();
+    }
   }
   WriteStatus(status);
   if (settings.overlay) overlay_->SetText(OverlayText(status, settings.overlay, settings.watts));
-  if (active) LogPlay(settings, status, double(seconds), real, shown);
+  if (active || (deck_enabled_ && !strcmp(state, "native"))) LogPlay(settings, status, double(seconds), real, shown);
   else play_ = {};
 }
 
@@ -828,11 +971,20 @@ void Swapchain::FenceLoop() {
     }
     // Before the present, and with no lock held: a present that waited for the GPU with the queue locked could deadlock with a
     // game whose next submission is what the GPU is waiting for.
-    device_.WaitForFences(device_.handle, 1, &job.fence, VK_TRUE, kFenceNs);
-    {
+    // A cold shader compile can last longer than a timeout. Never read back or
+    // present an unfinished job. Retire failed jobs in order so slot reuse stays safe.
+    VkResult result;
+    do {
+      result = device_.WaitForFences(device_.handle, 1, &job.fence, VK_TRUE, kFenceNs);
+    } while (result == VK_TIMEOUT);
+    if (result != VK_SUCCESS) {
+      NoteResult(result);
+      job.count = 0;
+    } else {
       std::lock_guard<std::mutex> lock(pace_mutex_);
       job.done_ns = NowNs();
       readiness_.ObserveCompleted(job.issue_ns, std::min(job.done_ns, job.issue_ns + kSlowestNs));
+      if (job.deck_60 && job.count == 2) deck_.Complete(job.issue_ns, job.done_ns);
     }
     {
       std::lock_guard<std::mutex> lock(job_mutex_);
@@ -853,9 +1005,10 @@ void Swapchain::PresentLoop() {
       job = ready_.front();
       ready_.pop_front();
     }
-    PresentJob(job);
+    if (job.count) PresentJob(job);
     {
       std::lock_guard<std::mutex> lock(job_mutex_);
+      if (!job.count && (job.has_id || job.has_id2)) game_id_failed_ = job.has_id2 ? job.id2 : job.id;
       --pending_;
     }
     job_done_.notify_all();
@@ -868,7 +1021,9 @@ void Swapchain::PresentJob(const Job& job) {
 #endif
   for (uint32_t i = 0; i < job.count; ++i) {
     const Output& output = job.outputs[i];
-    if (output.show_ns && job.period_ns) {
+    if (job.deck_60) {
+      if (output.show_ns > NowNs()) SleepUntilNs(output.show_ns);
+    } else if (output.show_ns && job.period_ns) {
       // Just after the vsync before the planned one: the compositor picks it up for the planned one.
       SleepUntilNs(output.show_ns - job.period_ns + job.period_ns / 8);
     }
@@ -893,30 +1048,36 @@ void Swapchain::PresentJob(const Job& job) {
     info.swapchainCount = 1;
     info.pSwapchains = &handle_;
     info.pImageIndices = &output.image;
-#ifdef ZFGL_DUMP
-    const uint64_t started = NowNs();
-#endif
+    uint64_t started;
     VkResult result;
     {
       std::scoped_lock lock(swapchain_mutex_, job.queue->mutex);
+      started = NowNs();
       result = device_.QueuePresentKHR(job.queue->handle, &info);
     }
+    const uint64_t ended = NowNs();
     NoteResult(result);
     if (output.real && (job.has_id || job.has_id2)) {
       std::lock_guard<std::mutex> lock(job_mutex_);
       (result < 0 ? game_id_failed_ : game_id_done_) = job.has_id2 ? job.id2 : job.id;
     }
 #ifdef ZFGL_DUMP
-    WriteTrace(job, output, started, NowNs());
+    WriteTrace(job, output, started, ended);
 #endif
     if (result < 0) continue;
     ++shown_count_;
     ++presented_;
+    if (job.deck_60 && output.real) {
+      std::lock_guard<std::mutex> lock(pace_mutex_);
+      submit_delays_.Add(started - job.issue_ns);
+      hold_delays_.Add(started - job.done_ns);
+      deck_.Returned(job.issue_ns, ended);
+    }
     if (feedback_ == Feedback::kGame2) id = output.real && job.has_id2 ? job.id2 : 0;
-    if (feedback_ != Feedback::kNone && output.real && id && (output.show_ns || job.probe_delay_ns)) {
+    if (feedback_ != Feedback::kNone && output.real && id && (output.show_ns || job.probe_delay_ns || job.deck_60)) {
       {
         std::lock_guard<std::mutex> lock(shown_mutex_);
-        if (shown_.size() < 8) shown_.push_back({id, output.show_ns});
+        if (shown_.size() < 8) shown_.push_back({id, output.show_ns, job.deck_60 ? job.issue_ns : 0, started});
       }
       shown_ready_.notify_one();
     }
@@ -944,6 +1105,13 @@ void Swapchain::ObserveLoop() {
     }
     if (WaitUntilShown(shown.id) != VK_SUCCESS) continue;
     const uint64_t actual = NowNs();
+    if (shown.issue_ns) {
+      // Passive feedback only. Do not fit a 60 fps clock to the OLED's 90 Hz grid.
+      std::lock_guard<std::mutex> lock(pace_mutex_);
+      display_delays_.Add(actual - shown.issue_ns);
+      deck_.Presented(shown.submitted_ns, actual);
+      continue;
+    }
     if (!shown.planned_ns) {
       ObserveProbe(actual);
       continue;

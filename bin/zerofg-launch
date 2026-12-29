@@ -1,8 +1,8 @@
 #!/bin/bash
 # Decky-ZeroFG-VK launch wrapper: zerofg-launch <game command>
 #
-# ArmadaOS runs it for every game (plugin.json, armada.launch.wrapper); elsewhere it goes in the launch options as
-# "zerofg-launch %command%". It only sets environment variables, and leaves a game alone when frame generation is off for it.
+# Steam Deck launch options: "zerofg-launch %command%".
+# It only sets environment variables, and leaves a game alone when frame generation is off for it.
 
 config=$HOME/.config/decky-zerofg-vk
 cache=$HOME/.cache/decky-zerofg-vk
@@ -49,6 +49,16 @@ if [[ -n $appid && -f $config/default.conf ]]; then
     fi
     if [[ $(value hdr) != 1 ]]; then
       export DXVK_HDR=0
+    fi
+    # Opt-in per launch. Keep existing DXVK configuration and avoid stacking
+    # changes when the game or the user already supplied a configuration file.
+    if [[ $(value deck_60) == 1 && $(value dxvk_low_latency) == 1 && -z $DISABLE_ZEROFG_VK ]]; then
+      if [[ ! -v DXVK_CONFIG && ! -v DXVK_CONFIG_FILE && ! -f dxvk.conf ]]; then
+        export DXVK_CONFIG='dxgi.maxFrameLatency = 1; d3d9.maxFrameLatency = 1'
+        printf '[zerofg-launch] DXVK frame latency cap requested: 1\n' >>"$log"
+      else
+        printf '[zerofg-launch] keeping existing DXVK configuration\n' >>"$log"
+      fi
     fi
   fi
 fi

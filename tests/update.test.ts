@@ -34,6 +34,16 @@ test("versions are compared as numbers", () => {
   assert.ok(!newer("0.3.0", "0.3.0") && !newer("0.2.9", "0.3.0") && !newer("x", "0.1.0") && !newer("1.0.0", "dev"));
 });
 
+test("a Deck build neither queries nor offers an upstream archive, even from cache", async () => {
+  const deck = "0.3.0-deck.1";
+  assert.equal(await check(deck, 100 * DAY), null);
+  assert.equal(asked, 0);
+  assert.ok(await check("0.3.0", 100 * DAY));
+  assert.equal(available(deck), null);
+  assert.equal(await check(deck, 102 * DAY), null);
+  assert.equal(asked, 1);
+});
+
 test("only this plugin's own file, with its hash, is taken", () => {
   assert.deepEqual(parseRelease(answer()), { version: "0.4.0", url: DOWNLOAD, sha256: SHA });
   assert.equal(parseRelease(answer({ digest: null })), null);

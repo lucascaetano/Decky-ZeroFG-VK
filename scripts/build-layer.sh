@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Builds the Vulkan layer for every architecture the plugin ships, on any Linux x86_64/aarch64 host (WSL included).
+# Builds the Steam Deck x86_64 layer on Linux (WSL included).
 #
-#   scripts/build-layer.sh              release libraries into bin/<arch>/
+#   scripts/build-layer.sh              release library into bin/x86_64/
 #   scripts/build-layer.sh --test       x86_64 test build (frame dumps, asserts) and the test game into build/test/
+#   scripts/build-layer.sh --benchmark  standalone scene for the optional on-device test
 #
 # Zig is the cross compiler: it carries its own libc and libc++, so the libraries need nothing but glibc 2.31, which
 # every Steam runtime has. Zig, ZeroFG and the Vulkan headers are pinned below and downloaded into build/deps
@@ -59,9 +60,7 @@ compile() { # arch objects-directory extra-flags...
   local arch=$1 out=$2 source pids=()
   shift 2
   local target=$arch-linux-gnu.$GLIBC
-  local cpu=()
-  # No CPU features beyond the architecture's baseline: the same library runs on every handheld.
-  [[ $arch == aarch64 ]] && cpu=(-mcpu=generic) || cpu=(-mcpu=x86_64)
+  local cpu=(-mcpu=x86_64)
   mkdir -p "$out"
   for source in "${engine[@]}"; do
     "$zig" c++ -target "$target" "${cpu[@]}" "${common[@]}" -w -I"$zerofg/src" -I"$zerofg/shaders/prebuilt/rc3" "$@" \
@@ -86,6 +85,13 @@ link() { # arch objects-directory output flags...
 }
 
 test_sources=()
+if [[ ${1:-} == --benchmark ]]; then
+  mkdir -p "$build/benchmark"
+  "$zig" c++ -target "x86_64-linux-gnu.$GLIBC" "${common[@]}" -s -DZFGL_ON_DEVICE=1 \
+    "$root/layer/tests/test_game.cpp" -ldl -lpthread -o "$build/benchmark/scene"
+  echo "Benchmark scene in $build/benchmark/scene"
+  exit 0
+fi
 if [[ ${1:-} == --test ]]; then
   test_sources=("$root/layer/tests/dump.cpp")
   out=$build/test
@@ -106,12 +112,10 @@ if [[ ${1:-} == --test ]]; then
   exit 0
 fi
 
-for arch in aarch64 x86_64; do
-  objects=$build/obj-$arch
-  rm -rf "$objects"
-  compile "$arch" "$objects"
-  mkdir -p "$root/bin/$arch"
-  link "$arch" "$objects" "$root/bin/$arch/libVkLayer_ZEROFG.so" -s
-  ls -l "$root/bin/$arch/libVkLayer_ZEROFG.so"
-done
+objects=$build/obj-x86_64
+rm -rf "$objects"
+compile x86_64 "$objects"
+mkdir -p "$root/bin/x86_64"
+link x86_64 "$objects" "$root/bin/x86_64/libVkLayer_ZEROFG.so" -s
+ls -l "$root/bin/x86_64/libVkLayer_ZEROFG.so"
 cp "$root/layer/VkLayer_ZEROFG.json.in" "$root/bin/"

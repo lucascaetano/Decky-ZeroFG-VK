@@ -19,7 +19,7 @@ import { FaForward } from "react-icons/fa";
 import { copyText } from "./clipboard";
 import { GamesModal } from "./games";
 import { t } from "./strings";
-import { available, check, checking, install, setChecking } from "./update";
+import { available, check, checking, install, setChecking, upstreamBuild } from "./update";
 import { addWrapper, dropDlo, hasDlo, hasWrapper, removeWrapper, watchLaunchOptions, writeLaunchOptions } from "./launchOptions";
 
 interface LayerStatus {
@@ -38,10 +38,14 @@ interface LayerStatus {
   latency_ms: number;
   gpu_ms: number;
   skipped: number;
+  target_fps?: number;
+  deck_mode?: "native" | "fill" | "busy" | "slow" | "warming";
+  submit_p95_ms?: number;
 }
 
 interface GameSettings {
   enabled: boolean;
+  deck_60: boolean;
   auto: boolean;
   saver: boolean;
   multiplier: number;
@@ -49,6 +53,7 @@ interface GameSettings {
   refresh_hz: number;
   compat: boolean;
   overlay: number;
+  dxvk_low_latency: boolean;
   gamescope_wsi: boolean;
   hdr: boolean;
 }
@@ -81,7 +86,7 @@ const getLog = callable<[], string>("get_log");
 const exportDiagnostics = callable<[], string>("export_diagnostics");
 
 const CAPS = [0, 20, 24, 30, 36, 40, 45, 48, 60];
-const REFRESHES = [60, 90, 120, 144];
+const REFRESHES = [40, 45, 50, 60, 72, 80, 90];
 const POLL_MS = 1500;
 const CHECK_MS = 60 * 60 * 1000;
 const FIRST_CHECK_MS = 30 * 1000;
@@ -113,6 +118,23 @@ function describe(state: State, game: Game, unlinked: boolean): { label: string;
   const watts = state.watts ? t("watts", { watts: state.watts.toFixed(1) }) : "";
   if (status?.fresh) {
     if (status.state === "unsupported") return { label: t("unsupported"), detail: status.reason };
+    if (status.target_fps && status.deck_mode) {
+      const real = Math.round(status.real_fps);
+      const target = Math.round(status.target_fps);
+      if (status.state === "native") {
+        const hint = status.deck_mode === "busy" ? "deckBusy"
+          : status.deck_mode === "slow" ? "deckSlow"
+          : status.deck_mode === "warming" ? "deckWarming" : "deckNative";
+        return { label: t("realOnly", { real }), detail: t(hint, { target }) + watts };
+      }
+      if (status.state === "active") {
+        const delay = status.submit_p95_ms ? t("deckSubmit", { ms: Math.round(status.submit_p95_ms) }) : "";
+        return {
+          label: t("active", { real, shown: Math.round(status.shown_fps) }),
+          detail: t("deckStatus", { target, skipped: status.skipped }) + delay + watts,
+        };
+      }
+    }
     if (status.state === "native") {
       return { label: t("native", { real: Math.round(status.real_fps) }), detail: t("nativeDetail") + watts };
     }
@@ -256,6 +278,10 @@ function Content() {
   const measured = state.status?.fresh && state.status.measured ? state.status.refresh_hz : 0;
   const found = measured || state.refresh_hz;
   const refreshHz = settings.refresh_hz || found;
+  const rates = REFRESHES.includes(settings.refresh_hz) || !settings.refresh_hz
+    ? REFRESHES : [...REFRESHES, settings.refresh_hz].sort((a, b) => a - b);
+  const deckHint = refreshHz && refreshHz < 59.5 ? t("deckLowHz", { hz: Math.round(refreshHz) })
+    : refreshHz > 60.5 ? t("deckHighHz") : t("deckHint");
   const automatic = found
     ? `${t(measured ? "refreshMeasured" : "refreshAuto")} (${Math.round(found)} Hz)`
     : t("refreshUnknown");
@@ -307,14 +333,25 @@ function Content() {
         )}
         <PanelSectionRow>
           <ToggleField
-            label={t("auto")}
-            description={t("autoHint")}
-            checked={settings.auto}
+            label={t("deck60")}
+            description={deckHint}
+            checked={settings.deck_60}
             disabled={!settings.enabled}
-            onChange={(value) => change("auto", value)}
+            onChange={(value) => change("deck_60", value)}
           />
         </PanelSectionRow>
-        {settings.auto && (
+        {!settings.deck_60 && (
+          <PanelSectionRow>
+            <ToggleField
+              label={t("auto")}
+              description={t("autoHint")}
+              checked={settings.auto}
+              disabled={!settings.enabled}
+              onChange={(value) => change("auto", value)}
+            />
+          </PanelSectionRow>
+        )}
+        {!settings.deck_60 && settings.auto && (
           <PanelSectionRow>
             <ToggleField
               label={t("saver")}
@@ -325,7 +362,7 @@ function Content() {
             />
           </PanelSectionRow>
         )}
-        {!settings.auto && (
+        {!settings.deck_60 && !settings.auto && (
           <PanelSectionRow>
             <SliderField
               label={t("multiplier")}
@@ -341,7 +378,7 @@ function Content() {
             />
           </PanelSectionRow>
         )}
-        {!settings.auto && (
+        {!settings.deck_60 && !settings.auto && (
           <PanelSectionRow>
             <DropdownItem
               label={t("cap")}
@@ -356,7 +393,7 @@ function Content() {
         <PanelSectionRow>
           <DropdownItem
             label={t("overlay")}
-            description={t(settings.overlay === 2 ? "overlayDetailHint" : "overlayHint")}
+            description={t(settings.overlay === 2 ? (settings.deck_60 ? "deckOverlay" : "overlayDetailHint") : "overlayHint")}
             rgOptions={[
               { data: 0, label: t("overlayOff") },
               { data: 1, label: t("overlayFps") },
@@ -378,12 +415,23 @@ function Content() {
         )}
       </PanelSection>
       <PanelSection title={t("advanced")}>
+        {settings.deck_60 && (
+          <PanelSectionRow>
+            <ToggleField
+              label={t("dxvkQueue")}
+              description={t("dxvkQueueHint")}
+              checked={settings.dxvk_low_latency}
+              onChange={(value) => change("dxvk_low_latency", value)}
+            />
+          </PanelSectionRow>
+        )}
         <PanelSectionRow>
           <DropdownItem
             label={t("refresh")}
+            description={t("refreshHint")}
             rgOptions={[
               { data: 0, label: automatic },
-              ...REFRESHES.map((value) => ({ data: value, label: `${value} Hz` })),
+              ...rates.map((value) => ({ data: value, label: `${value} Hz` })),
             ]}
             selectedOption={settings.refresh_hz}
             onChange={(option) => change("refresh_hz", option.data)}
@@ -451,17 +499,19 @@ function Content() {
             {t("export")}
           </ButtonItem>
         </PanelSectionRow>
-        <PanelSectionRow>
-          <ToggleField
-            label={t("updateCheck")}
-            description={t("updateCheckHint")}
-            checked={looks}
-            onChange={(value) => {
-              setChecking(value);
-              setLooks(value);
-            }}
-          />
-        </PanelSectionRow>
+        {upstreamBuild(state.version) && (
+          <PanelSectionRow>
+            <ToggleField
+              label={t("updateCheck")}
+              description={t("updateCheckHint")}
+              checked={looks}
+              onChange={(value) => {
+                setChecking(value);
+                setLooks(value);
+              }}
+            />
+          </PanelSectionRow>
+        )}
         <PanelSectionRow>
           <ButtonItem layout="below" description={`v${state.version}`} onClick={() => void run(reinstall(game.id))}>
             {t("reinstall")}
@@ -486,7 +536,7 @@ export default definePlugin(() => {
   const timer = setInterval(() => void lookForUpdate(), CHECK_MS);
   return {
     name: "Decky-ZeroFG-VK",
-    titleView: <div className={staticClasses.Title}>ZeroFG</div>,
+    titleView: <div className={staticClasses.Title}>ZeroFG · Deck</div>,
     content: <Content />,
     icon: <FaForward />,
     onDismount() {

@@ -12,6 +12,7 @@ void SleepUntilNs(uint64_t when);  // CLOCK_MONOTONIC, absolute
 
 struct Settings {
   bool enabled = true;
+  bool deck_60 = false;     // explicitly selected by the Deck plugin, independent of the saved manual settings
   uint32_t multiplier = 2;  // 1 = passthrough, 2..4
   double fps_cap = 0;       // cap on the game's real frames, 0 = none
   bool automatic = false;   // the layer picks the two above
@@ -57,6 +58,9 @@ struct StatusInfo {
   float real_fps = 0, shown_fps = 0, refresh_hz = 0, latency_ms = 0, gpu_ms = 0;
   float fps_cap = 0;
   bool automatic = false, measured = false;  // measured: refresh_hz comes from the display itself
+  float target_fps = 0;  // nonzero for Dynamic 60 only
+  float submit_p95_ms = 0, hold_p95_ms = 0, display_p95_ms = 0;
+  const char* deck_mode = "";
   uint32_t skipped = 0;
   const char* backend = "none";
 };
