@@ -275,6 +275,8 @@ def check_deck_trace(folder, target, segments, output, lost):
                 return "the current frame waited for its prediction or lost its partner"
             if finished:
                 return "free-running real observed a host fence"
+            if rows[i + 1][5] < returned:
+                return "prediction finished before the real present returned"
             deadline = issued + period + min(sent - issued, period // 4)
             if rows[i + 1][4] != issued or rows[i + 1][1] != deadline:
                 return "wrong prediction deadline"

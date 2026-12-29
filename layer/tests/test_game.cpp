@@ -46,7 +46,6 @@ FUNCTIONS(X)
 #undef X
 
 static std::atomic<int> g_errors{0};
-static bool g_waits2 = false;
 
 #define CHECK(call)                                                       \
   do {                                                                    \
@@ -59,12 +58,6 @@ static bool g_waits2 = false;
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL OnMessage(VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugUtilsMessageTypeFlagsEXT,
                                                 const VkDebugUtilsMessengerCallbackDataEXT* data, void*) {
-  // Validation layers 1.4.341 lose the chain acquire -> submit -> present when two other submissions come before the present.
-  // It is legal, and this game alone shows the same error with "--late 2" and no layer; the layer's present thread does it.
-  if (strstr(data->pMessage, "WRITE_AFTER_PRESENT hazard") && !getenv("ALL_ERRORS")) return VK_FALSE;
-  // vkWaitForPresent2KHR explicitly allows simultaneous swapchain access
-  // except for destruction. Use ALL_ERRORS=1 to audit older validation layers.
-  if (g_waits2 && strstr(data->pMessage, "THREADING ERROR : object of type VkSwapchainKHR") && !getenv("ALL_ERRORS")) return VK_FALSE;
   fprintf(stderr, "VALIDATION: %s\n", data->pMessage);
   ++g_errors;
   return VK_FALSE;
@@ -129,7 +122,7 @@ int main(int argc, char** argv) {
     else if (arg == "--motion-test") motion_test = true;
     else if (arg == "--no-catch-up") no_catch_up = true;
     else if (arg == "--present-id") use_present_id = true;
-    else if (arg == "--present-id2") use_present_id2 = g_waits2 = true;
+    else if (arg == "--present-id2") use_present_id2 = true;
     else if (arg == "--mailbox") mailbox = true;
     else if (arg == "--late") late = size_t(atoi(argv[++i]));  // submissions between a frame's own and its present
     else return fprintf(stderr, "unknown option %s\n", argv[i]), 2;
