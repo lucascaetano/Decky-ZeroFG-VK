@@ -1,4 +1,16 @@
-# ZeroFG para Steam Deck a 60 Hz · v0.6.0-deck.6
+# ZeroFG para Steam Deck · v0.6.0-deck.7
+
+## Atualizações pelo painel
+
+A .7 muda o painel e a verificação de pacotes. Usa os binários de produção da .6 sem alterações. A biblioteca Vulkan e a cena de teste foram extraídas dos ZIPs publicados após a comparação dos hashes. As medições de cadência abaixo comparam a .5 à .6 e continuam como referência. A .7 não reivindica redução adicional de latência.
+
+- A verificação de tipos, os 17 testes do painel e os 14 testes de empacotamento passaram. A cobertura inclui versões numéricas como `.9` e `.10`, pré-lançamentos, arquivos de origem diferente, hash inválido, cache adulterado, intervalo diário, recuperação após falha e início de jogo durante a consulta.
+- Um teste do painel compilado usou a lista pública do GitHub com as cinco versões até a .6. Com a versão instalada simulada como .5, o painel selecionou o ZIP da .6 com o SHA-256 correto. Com a .7, o painel não ofereceu uma versão antiga. Uma versão futura fictícia exercitou o aviso, o botão de atualização e o bloqueio durante um jogo. A ponte simulada recebeu apenas o pedido de instalação após o clique, sem confirmação automática.
+- Os textos e estados foram verificados em português e inglês. A prévia local usou os textos em português em duas escalas com componentes simulados. A confirmação e a instalação da próxima versão no Decky de um Steam Deck físico ainda precisam de validação.
+
+Para repetir os testes locais, use `npm run check`, `npm test` e `python3 -m unittest discover tests -p test_package.py`. Para conferir no Deck, siga o [passo a passo de atualização](README.md#como-atualizar-pelo-decky). Se a .7 for a versão mais recente, **Verificar agora** deve informar que ela já está instalada.
+
+## Resultados da .6 a 60 Hz
 
 A .6 mantém **Real primeiro** entre 30 e 59 FPS, com meta dinâmica de 60 FPS. No cenário simulado com FPS variando quadro a quadro e confirmações de tela, o p95 da chegada do quadro real à camada até a apresentação caiu de **22,65 para 21,51 ms**. Houve **18 atualizações sem imagem nova**, contra 97 na .5. A 30 FPS fixos, o p95 permaneceu igual.
 
@@ -80,5 +92,5 @@ No CSV, `variable_and_fake=1` identifica a rampa repetida e o relógio de exibi�
 
 1. Siga o [passo a passo de instalação](README.md#como-instalar-no-steam-deck). Use tela de 60 Hz, limitador do Steam desligado e FPS do jogo livres. Ative **Gerar quadros**, **60 FPS dinâmicos** e **Real primeiro**.
 2. No Trails, repita o mesmo percurso entre duas áreas com cargas diferentes. Compare .5 e .6 com os mesmos ajustes e inverta a ordem na segunda rodada. Em **Avançado → Exportar diagnóstico**, confira `layer_p95_ms`, `busy_slots`, `phase_locked` e `display_p95_ms`. Ausência de confirmações não significa atraso zero.
-3. Para o teste sintético opcional, extraia o [ZIP de teste](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.6/DeckFG-Teste-v0.6.0-deck.6.zip) e rode `python3 medir.py --variar`. Veja [como ler os resultados](bench/LEIA-ME.md).
+3. Para o teste sintético opcional, extraia o [ZIP de teste](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.7/DeckFG-Teste-v0.6.0-deck.7.zip) e rode `python3 medir.py --variar`. Veja [como ler os resultados](bench/LEIA-ME.md).
 4. Para estimar o tempo completo, filme botão e tela juntos a 240 quadros por segundo ou mais. Repita a mesma ação em diferentes faixas de FPS e conte os quadros do vídeo do acionamento até a primeira resposta visual. A 240 quadros/s, cada quadro do vídeo representa cerca de 4,17 ms. A identificação do acionamento é aproximada.

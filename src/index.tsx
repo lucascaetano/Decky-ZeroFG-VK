@@ -19,7 +19,7 @@ import { FaForward } from "react-icons/fa";
 import { copyText } from "./clipboard";
 import { GamesModal } from "./games";
 import { t } from "./strings";
-import { available, check, checking, install, setChecking, upstreamBuild } from "./update";
+import { available, check, checking, deckBuild, install, setChecking } from "./update";
 import { addWrapper, dropDlo, hasDlo, hasWrapper, removeWrapper, watchLaunchOptions, writeLaunchOptions } from "./launchOptions";
 
 interface LayerStatus {
@@ -217,6 +217,7 @@ function Content() {
   const [state, setState] = useState<State | null>(null);
   const [options, setOptions] = useState<string | null>(null);
   const [looks, setLooks] = useState(checking);
+  const [request, setRequest] = useState<"check" | "install" | null>(null);
   // Where the panel really is: the document of this code is not the one on the screen.
   const anchor = useRef<HTMLDivElement>(null);
   const copy = (wrapper: string) => copyLaunchOption(wrapper, anchor.current?.ownerDocument ?? document);
@@ -289,6 +290,24 @@ function Content() {
 
   const { settings } = state;
   const update = looks ? available(state.version) : null;
+  const requestUpdate = async (action: "check" | "install") => {
+    const playing = () => runningGame().id !== null;
+    if (request || playing()) return;
+    setRequest(action);
+    try {
+      if (action === "install") {
+        if (update) await install(update, state.version, playing);
+      } else {
+        const release = await check(state.version, Date.now(), true);
+        if (checking() && !playing())
+          toaster.toast({ title: "ZeroFG", body: release ? t("updateNew", { version: release.version }) : t("upToDate") });
+      }
+    } catch {
+      toaster.toast({ title: "ZeroFG", body: t(action === "install" ? "updateFailed" : "checkFailed") });
+    } finally {
+      setRequest(null);
+    }
+  };
   const known = manual && game.id !== null && options !== null;
   const linked = known && hasWrapper(options);
   const status = describe(state, game, known && !linked);
@@ -315,11 +334,11 @@ function Content() {
           <PanelSectionRow>
             <ButtonItem
               layout="below"
-              disabled={game.id !== null}
+              disabled={game.id !== null || request !== null}
               description={t(game.id ? "updateLater" : "updateHint", { version: state.version })}
-              onClick={() => void install(update).catch((error) => toaster.toast({ title: "ZeroFG", body: String(error) }))}
+              onClick={() => void requestUpdate("install")}
             >
-              {t("update", { version: update.version })}
+              {request === "install" ? t("openingUpdate") : t("update", { version: update.version })}
             </ButtonItem>
           </PanelSectionRow>
         )}
@@ -538,7 +557,7 @@ function Content() {
             {t("export")}
           </ButtonItem>
         </PanelSectionRow>
-        {upstreamBuild(state.version) && (
+        {deckBuild(state.version) && (
           <PanelSectionRow>
             <ToggleField
               label={t("updateCheck")}
@@ -547,8 +566,16 @@ function Content() {
               onChange={(value) => {
                 setChecking(value);
                 setLooks(value);
+                if (value) void lookForUpdate();
               }}
             />
+          </PanelSectionRow>
+        )}
+        {deckBuild(state.version) && looks && !update && !game.id && (
+          <PanelSectionRow>
+            <ButtonItem layout="below" disabled={request !== null} onClick={() => void requestUpdate("check")}>
+              {request === "check" ? t("checkingNow") : t("checkNow")}
+            </ButtonItem>
           </PanelSectionRow>
         )}
         <PanelSectionRow>
@@ -563,8 +590,10 @@ function Content() {
 
 async function lookForUpdate() {
   try {
+    if (!checking() || runningGame().id !== null) return;
     const release = await check((await getState(null)).version);
-    if (release) toaster.toast({ title: "ZeroFG", body: t("updateNew", { version: release.version }) });
+    if (release && runningGame().id === null)
+      toaster.toast({ title: "ZeroFG", body: t("updateNew", { version: release.version }) });
   } catch (error) {
     console.warn("ZeroFG: no answer about new versions", error);
   }

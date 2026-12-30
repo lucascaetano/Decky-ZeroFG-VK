@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// Looks for a newer release on GitHub, and hands it to Decky's own installer, which asks the user first and checks the file.
-
-const REPOSITORY = "sherkovpt/Decky-ZeroFG-VK";
-const LATEST = `https://api.github.com/repos/${REPOSITORY}/releases/latest`;
-const DOWNLOADS = `https://github.com/${REPOSITORY}/releases/download/`;
+// The Deck editions are GitHub prereleases. Never replace one with the upstream build.
+const REPOSITORY = "lucascaetano/Decky-ZeroFG-VK";
+const RELEASES = `https://api.github.com/repos/${REPOSITORY}/releases?per_page=30`;
 const PLUGIN = "Decky-ZeroFG-VK";
-const UPDATE = 2; // Decky's InstallType
+const UPDATE = 2; // Decky's InstallType.UPDATE requests a confirmation dialog.
 const EVERY_MS = 24 * 60 * 60 * 1000;
 const RETRY_MS = 60 * 60 * 1000;
-const KEY = "decky-zerofg-vk-update";
+const KEY = "decky-zerofg-vk-deck-updates-v1";
+const LEGACY_KEY = "decky-zerofg-vk-update";
 
 export interface Release {
   version: string;
@@ -18,38 +17,58 @@ export interface Release {
 
 interface Saved {
   off?: boolean;
-  /** When GitHub was last asked, whatever it said. */
   asked?: number;
   answered?: boolean;
   release?: Release;
-  /** The version the user was already told about. */
   told?: string;
 }
 
-/** Whether version a is newer than b: both are plain numbers with dots. */
+function parts(version: string): number[] | null {
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-deck\.(0|[1-9]\d*)$/.exec(version);
+  if (!match) return null;
+  const numbers = match.slice(1).map(Number);
+  return numbers.every(Number.isSafeInteger) ? numbers : null;
+}
+
+export const deckBuild = (version: string): boolean => typeof version === "string" && parts(version) !== null;
+
 export function newer(a: string, b: string): boolean {
-  const [x, y] = [a, b].map((version) => version.split(".").map(Number));
-  if ([...x, ...y].some(Number.isNaN)) return false;
-  for (let i = 0; i < Math.max(x.length, y.length); ++i) {
-    if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) > (y[i] ?? 0);
+  const x = parts(a), y = parts(b);
+  if (!x || !y) return false;
+  for (let i = 0; i < x.length; ++i) {
+    if (x[i] !== y[i]) return x[i] > y[i];
   }
   return false;
 }
 
-/** What GitHub says of the latest release, or null when it is not one this plugin can install safely. */
+function valid(candidate?: Release): candidate is Release {
+  if (!candidate || !deckBuild(candidate.version) || typeof candidate.sha256 !== "string") return false;
+  const tag = "v" + candidate.version;
+  return /^[0-9a-f]{64}$/.test(candidate.sha256) &&
+    candidate.url === `https://github.com/${REPOSITORY}/releases/download/${tag}/${PLUGIN}-${tag}.zip`;
+}
+
 export function parseRelease(data: unknown): Release | null {
-  const release = data as { tag_name?: unknown; assets?: { name?: unknown; browser_download_url?: unknown; digest?: unknown }[] } | null;
-  const version = /^v(\d+\.\d+\.\d+)$/.exec(String(release?.tag_name))?.[1];
-  if (!version || !Array.isArray(release?.assets)) return null;
-  const asset = release.assets.find((one) => one?.name === `${PLUGIN}-v${version}.zip`);
-  const url = String(asset?.browser_download_url);
-  const sha256 = /^sha256:([0-9a-f]{64})$/.exec(String(asset?.digest))?.[1];
-  return sha256 && url.startsWith(DOWNLOADS) ? { version, url, sha256 } : null;
+  const item = data as { draft?: unknown; tag_name?: unknown;
+    assets?: { name?: unknown; browser_download_url?: unknown; digest?: unknown }[] } | null;
+  if (item?.draft !== false || typeof item.tag_name !== "string" || !item.tag_name.startsWith("v")
+    || !Array.isArray(item.assets)) return null;
+  const version = item.tag_name.slice(1);
+  if (!deckBuild(version)) return null;
+  const files = item.assets.filter((asset) => asset?.name === `${PLUGIN}-${item.tag_name}.zip`);
+  if (files.length !== 1) return null;
+  const { browser_download_url: url, digest } = files[0];
+  if (typeof url !== "string" || typeof digest !== "string" || !digest.startsWith("sha256:")) return null;
+  const release = { version, url, sha256: digest.slice(7) };
+  return valid(release) ? release : null;
 }
 
 function load(): Saved {
   try {
-    const saved: unknown = JSON.parse(localStorage.getItem(KEY) ?? "{}");
+    const stored = localStorage.getItem(KEY);
+    // Migrate only the opt-out. An old ZIP or notification belongs to another repository.
+    if (stored === null) return { off: JSON.parse(localStorage.getItem(LEGACY_KEY) ?? "{}")?.off === true };
+    const saved: unknown = JSON.parse(stored);
     return saved && typeof saved === "object" ? saved : {};
   } catch {
     return {};
@@ -62,40 +81,77 @@ function save(change: Saved): void {
 
 export const checking = (): boolean => !load().off;
 export const setChecking = (on: boolean): void => save({ off: !on });
-// Upstream release archives replace the Deck build, including its pacing changes.
-export const upstreamBuild = (version: string): boolean => /^\d+\.\d+\.\d+$/.test(version);
 
-/** The release to offer to someone who has `version`. */
 export function available(version: string): Release | null {
-  if (!upstreamBuild(version)) return null;
   const { off, release } = load();
-  return !off && release && newer(release.version, version) ? release : null;
+  return !off && valid(release) && newer(release.version, version) ? release : null;
 }
 
-/** Asks GitHub, once a day at most. Gives a release the user was not told about yet. */
-export async function check(version: string, now = Date.now()): Promise<Release | null> {
-  if (!upstreamBuild(version)) return null;
-  const { off, asked = 0, answered } = load();
-  if (off) return null;
-  if (Math.abs(now - asked) >= (answered ? EVERY_MS : RETRY_MS)) {
-    save({ asked: now, answered: false });
-    const response = await fetch(LATEST, { headers: { Accept: "application/vnd.github+json" } });
-    if (!response.ok) throw new Error(`GitHub: HTTP ${response.status}`);
-    save({ answered: true, release: parseRelease(await response.json()) ?? undefined });
+let pending: Promise<Release | null> | undefined;
+
+async function latest(): Promise<Release | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  try {
+    const response = await fetch(RELEASES, {
+      headers: { Accept: "application/vnd.github+json" },
+      credentials: "omit", cache: "no-store", signal: controller.signal,
+    });
+    if (!response.ok) throw new Error(`GitHub HTTP ${response.status}`);
+    const releases: unknown = await response.json();
+    if (!Array.isArray(releases)) throw new Error("Invalid GitHub release list");
+    let best: Release | null = null;
+    for (const item of releases) {
+      const next = parseRelease(item);
+      if (next && (!best || newer(next.version, best.version))) best = next;
+    }
+    return best;
+  } finally {
+    clearTimeout(timer);
   }
+}
+
+function refresh(now: number): Promise<Release | null> {
+  if (!pending) {
+    save({ asked: now, answered: false });
+    pending = latest().then((release) => {
+      save({ answered: true, release: release ?? undefined });
+      return release;
+    }).finally(() => { pending = undefined; });
+  }
+  return pending;
+}
+
+// Manual checks bypass the daily timer. Only automatic notifications are deduplicated.
+export async function check(version: string, now = Date.now(), manual = false): Promise<Release | null> {
+  if (!deckBuild(version)) return null;
+  const { off, asked, answered } = load();
+  if (off) return null;
+  if (manual || pending || typeof asked !== "number" || now < asked ||
+      now - asked >= (answered ? EVERY_MS : RETRY_MS)) await refresh(now);
   const release = available(version);
-  if (!release || load().told === release.version) return null;
+  if (!release || (!manual && load().told === release.version)) return null;
   save({ told: release.version });
   return release;
 }
 
 interface Backend {
-  call(route: string, ...args: unknown[]): Promise<unknown>;
+  call?: (route: string, ...args: unknown[]) => Promise<unknown>;
+  callable?: (route: string) => (...args: unknown[]) => Promise<unknown>;
 }
 
-/** Opens Decky's question about installing it. */
-export async function install(release: Release): Promise<void> {
+// Recheck live metadata before asking Decky. A notification or cached URL
+// alone must never authorize a download or silently select a different build.
+export async function install(release: Release, version: string, playing: () => boolean): Promise<void> {
+  if (!checking() || !valid(release) || !newer(release.version, version) || playing())
+    throw new Error("Update unavailable");
+  const fresh = await refresh(Date.now());
+  if (!checking() || playing() || !fresh || fresh.url !== release.url || fresh.sha256 !== release.sha256)
+    throw new Error("Update unavailable");
   const backend = (window as unknown as { DeckyBackend?: Backend }).DeckyBackend;
-  if (!backend) throw new Error("This version of Decky does not offer it");
-  await backend.call("utilities/install_plugin", release.url, PLUGIN, release.version, release.sha256, UPDATE);
+  const route = "utilities/install_plugin";
+  const args = [fresh.url, PLUGIN, fresh.version, fresh.sha256, UPDATE];
+  if (backend?.callable) await backend.callable(route)(...args);
+  else if (backend?.call) await backend.call(route, ...args);
+  else throw new Error("Missing Decky installer");
 }

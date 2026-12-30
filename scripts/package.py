@@ -89,7 +89,9 @@ def main(scene=None):
         sys.exit("outdated layer: rebuild with scripts/build-layer.sh")
     panel = (ROOT / "dist/index.js").read_bytes()
     if not all(key in panel for key in (b"predict_30", b"deck_pressure", b"reduced_flow",
-                                       b"vkd3d_low_latency", b"30 to 59 fps")):
+                                       b"vkd3d_low_latency", b"30 to 59 fps",
+                                       b"lucascaetano/Decky-ZeroFG-VK", b"utilities/install_plugin",
+                                       b"decky-zerofg-vk-deck-updates-v1")):
         sys.exit("outdated panel: rebuild with npm run build")
     version = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
     target = ROOT / "out" / f"{NAME}-v{version}.zip"

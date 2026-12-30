@@ -1,12 +1,16 @@
 # ZeroFG para Steam Deck · 60 FPS dinâmicos
 
-**[Baixar o plugin para o Decky · v0.6.0-deck.6](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.6/Decky-ZeroFG-VK-v0.6.0-deck.6.zip)** · [Instalação](#como-instalar-no-steam-deck) · [Resultados dos testes](https://github.com/lucascaetano/Decky-ZeroFG-VK/blob/v0.6.0-deck.6/VALIDACAO.md) · [Notas e arquivos](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/tag/v0.6.0-deck.6)
+**[Baixar o plugin para o Decky · v0.6.0-deck.7](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.7/Decky-ZeroFG-VK-v0.6.0-deck.7.zip)** · [Instalação](#como-instalar-no-steam-deck) · [Resultados dos testes](https://github.com/lucascaetano/Decky-ZeroFG-VK/blob/v0.6.0-deck.7/VALIDACAO.md) · [Notas e arquivos](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/tag/v0.6.0-deck.7)
 
 Plugin experimental para Steam Deck LCD e OLED com SteamOS. Funciona com Vulkan de 64 bits, incluindo jogos que usam DXVK ou VKD3D-Proton. Baseado no [Decky-ZeroFG-VK de sherkovpt](https://github.com/sherkovpt/Decky-ZeroFG-VK/tree/869cdd18333cf9c3f59c25482f323eb2adcb665b) e no [ZeroFG 1.3.0](https://github.com/ZeroFGLabs/ZeroFG/tree/1e4b887c535d68d94051a9603026d04f60994e0b).
 
 **Real primeiro** acompanha o jogo entre **30 e 59 FPS reais**. Aceita mudanças de taxa durante a partida. Envia o quadro atual ao driver e só depois tenta prever o movimento, quando falta um quadro para a meta de 60 FPS. A 40 FPS, por exemplo, são cerca de 20 previsões por segundo. A 50, são 10. A 59, em média uma. Ao atingir 60 reais, o jogo segue em modo nativo.
 
-**Novidades da .6 para o Steam Deck a 60 Hz**
+**Novidade da .7 — atualização pelo Decky**
+
+Quem usa a .6 ou uma versão anterior precisa instalar o ZIP da .7 uma vez. Depois, o ZeroFG procura novas versões deste projeto e oferece a atualização no próprio painel. Você confirma a instalação no Decky com o jogo fechado. [Como atualizar](#como-atualizar-pelo-decky).
+
+**Real primeiro a 60 Hz**
 
 O ZeroFG estima como o ritmo do jogo está mudando para escolher melhor os intervalos em que gera um quadro. Em **Real primeiro**, o limitador interno deixa de segurar o retorno ao jogo durante a geração. Se uma cópia antiga ainda ocupar o recurso necessário, o plugin pode enviar a imagem original diretamente e retomar a previsão com um novo par. Nessa situação, a sobreposição do ZeroFG pode sumir por um quadro. O limite continua ativo no modo nativo.
 
@@ -21,22 +25,22 @@ Feche os jogos. Se já usa o Decky-ZeroFG-VK original, anote ou salve seus ajust
 ### 1. Baixe o plugin
 
 1. No Deck, abra **Steam → Energia → Mudar para o modo Desktop**.
-2. No navegador, [baixe Decky-ZeroFG-VK-v0.6.0-deck.6.zip](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.6/Decky-ZeroFG-VK-v0.6.0-deck.6.zip). Deixe o ZIP em **Downloads**, sem extrair. Os arquivos `Source code` e `DeckFG-Teste` não servem para instalar o plugin.
+2. No navegador, [baixe Decky-ZeroFG-VK-v0.6.0-deck.7.zip](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.7/Decky-ZeroFG-VK-v0.6.0-deck.7.zip). Deixe o ZIP em **Downloads**, sem extrair. Os arquivos `Source code` e `DeckFG-Teste` não servem para instalar o plugin.
 3. Se o Decky já estiver instalado, siga para a etapa 2. Caso contrário, baixe o [instalador oficial do Decky Loader](https://github.com/SteamDeckHomebrew/decky-installer/releases/latest/download/decky_installer.desktop). Se o navegador acrescentar `.download`, remova esse sufixo. Mova `decky_installer.desktop` para a área de trabalho, abra-o e escolha a versão estável (**Latest Release**). [Instruções do Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader#-installation).
 
-Para conferir o download, salve também [SHA256SUMS.txt](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.6/SHA256SUMS.txt) na mesma pasta. Abra o terminal nessa pasta e execute `LC_ALL=C sha256sum --ignore-missing -c SHA256SUMS.txt`. Confira se o nome do ZIP do plugin aparece com `OK`. Caso a soma seja diferente, descarte o arquivo e baixe-o novamente. Essa verificação é opcional.
+Para conferir o download, salve também [SHA256SUMS.txt](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.7/SHA256SUMS.txt) na mesma pasta. Abra o terminal nessa pasta e execute `LC_ALL=C sha256sum --ignore-missing -c SHA256SUMS.txt`. Confira se o nome do ZIP do plugin aparece com `OK`. Caso a soma seja diferente, descarte o arquivo e baixe-o novamente. Essa verificação é opcional.
 
 ### 2. Instale pelo Decky
 
 1. Volte ao **Modo Jogo**. Aperte o botão **…** à direita da tela, abra o ícone de tomada do **Decky** e selecione a engrenagem.
 2. Em **Geral**, ative **Modo desenvolvedor** (*Developer mode*) nas configurações do próprio Decky.
-3. Abra **Desenvolvedor → Instalar Plugin a partir de um arquivo ZIP** (*Developer → Install Plugin from ZIP File*). Selecione `/home/deck/Downloads/Decky-ZeroFG-VK-v0.6.0-deck.6.zip` e confirme.
+3. Abra **Desenvolvedor → Instalar Plugin a partir de um arquivo ZIP** (*Developer → Install Plugin from ZIP File*). Selecione `/home/deck/Downloads/Decky-ZeroFG-VK-v0.6.0-deck.7.zip` e confirme.
 4. Quando **ZeroFG · Deck** aparecer na lista, você já pode desligar o modo desenvolvedor.
 
 Se preferir instalar pela opção **Instalar Plugin a partir da URL**, cole o endereço direto abaixo.
 
 ```text
-https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.6/Decky-ZeroFG-VK-v0.6.0-deck.6.zip
+https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.7/Decky-ZeroFG-VK-v0.6.0-deck.7.zip
 ```
 
 ### 3. Ative para um jogo
@@ -46,11 +50,22 @@ https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.6/
 3. Em **Escolher jogos**, marque um jogo local de 64 bits **sem anti-cheat**. O plugin adiciona um inicializador às opções desse jogo. Feche a lista e abra o jogo. Se já estava aberto, reinicie-o.
 4. Ative **Mostrar FPS no jogo → Detalhes**. Aguarde alguns segundos em uma cena estável. Um valor como **30 → 60** indica 30 quadros do jogo e cerca de 60 enviados ao driver por segundo. Durante a previsão, o painel mostra **Real primeiro**.
 
-A geração começa desligada em uma instalação nova. Perfis manuais antigos e os que economizam bateria preservam a escolha anterior. Confira também **Perfil para este jogo** se os ajustes gerais não tiverem efeito. Para atualizar esta edição, instale o ZIP da nova versão pelo mesmo menu. O atualizador do projeto original está desativado.
+A geração começa desligada em uma instalação nova. Perfis manuais antigos e os que economizam bateria preservam a escolha anterior. Confira também **Perfil para este jogo** se os ajustes gerais não tiverem efeito. A instalação de uma versão nova usa o mesmo identificador de plugin. Mantenha uma cópia dos ajustes que quiser preservar.
 
-### Trails in the Sky 2nd Chapter (remake) com FPS variáveis
+## Como atualizar pelo Decky
 
-1. Feche o jogo e instale o ZIP **v0.6.0-deck.6** pelo menu do Decky. Os atalhos com final `deckfg60`, `deckfg3`, `deckfg4` e `deckfg5` baixam versões anteriores. O controle **Real primeiro** aproveita a preferência já salva em **Resposta rápida a 30 FPS**.
+1. Se você ainda usa a .6 ou anterior, siga a [instalação por ZIP](#como-instalar-no-steam-deck) da .7. Os atalhos de versões antigas continuam apontando para seus próprios pacotes.
+2. Com o jogo fechado, abra **… → Decky → ZeroFG · Deck → Avançado**. Deixe **Procurar atualizações** ligado. A busca vem ativa por padrão e respeita uma preferência antiga de desativação. Para consultar imediatamente, toque em **Verificar agora**.
+3. Quando aparecer uma versão nova, toque em **Atualizar para …** no alto do painel do ZeroFG. Confirme na janela do Decky e aguarde o plugin recarregar. Se houver um jogo aberto, feche-o primeiro. Não abra outro jogo durante a instalação.
+4. Confira a versão em **Avançado**, abaixo de **Reparar instalação**. Se o instalador não abrir ou a instalação falhar, use o ZIP da [página de versões](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases) pelo menu de desenvolvedor. Se necessário, reinstale a última versão que funcionava.
+
+**Como funciona.** Cerca de 30 segundos após carregar e depois a cada hora, o plugin verifica se precisa consultar o GitHub. Pula essa etapa com um jogo aberto. Depois de uma consulta bem-sucedida, espera 24 horas para outra busca automática. Se houver falha, pode tentar de novo após uma hora. A verificação manual e a nova conferência antes da instalação não precisam aguardar esse intervalo.
+
+A busca considera os 30 lançamentos públicos mais recentes de [lucascaetano/Decky-ZeroFG-VK](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases), incluindo pré-lançamentos com versão `X.Y.Z-deck.N`. Só aceita o ZIP exato do plugin com SHA-256 informado pelo GitHub. O ZeroFG confere novamente versão, endereço e hash antes de [pedir a instalação ao Decky](https://github.com/SteamDeckHomebrew/decky-loader/blob/main/backend/decky_loader/browser.py#L288-L304). O Decky baixa o arquivo e verifica a soma. A busca não instala nada sozinha. Não é necessário cadastrar uma loja ou uma chave do GitHub. O pedido de consulta não inclui os seus jogos ou perfis.
+
+## Trails in the Sky 2nd Chapter (remake) com FPS variáveis
+
+1. Feche o jogo e instale o ZIP **v0.6.0-deck.7** pelo menu do Decky. Os atalhos com final `deckfg60`, `deckfg3`, `deckfg4`, `deckfg5` e `deckfg6` baixam versões anteriores. O controle **Real primeiro** aproveita a preferência já salva em **Resposta rápida a 30 FPS**.
 2. Deixe o FPS do jogo livre e desligue o limitador do Steam. Ligue **Gerar quadros**, **60 FPS dinâmicos** e **Real primeiro**. Confira o **Perfil para este jogo**. Não precisa travar em 30 ou 44 FPS.
 3. Abra **Mostrar FPS no jogo → Detalhes** e caminhe entre duas áreas de pesos diferentes. O primeiro número acompanha o jogo. A 37 FPS, o ZeroFG tenta acrescentar 23 quadros por segundo. A 48, tenta acrescentar 12. O painel pode continuar em **Real primeiro** mesmo quando quase todos os quadros vêm do jogo. Ao chegar a 60 FPS reais, confira se aparece **Nativo**.
 4. Se aparecer **Movimento simplificado**, o ZeroFG reduziu a resolução da estimativa de movimento para aliviar a GPU. Os quadros do jogo continuam na resolução escolhida. Pode haver mais rastros em detalhes pequenos. Se o custo ainda estiver um pouco alto, o plugin pode pular um quadro gerado para preservar o próximo quadro real.
@@ -68,7 +83,7 @@ Os testes usam cenas sintéticas com taxas fixas e variáveis. A confirmação n
 
 ### Teste opcional antes de instalar
 
-[Baixe o teste portátil](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.6/DeckFG-Teste-v0.6.0-deck.6.zip) e extraia esse ZIP separado no modo Desktop. Abra um terminal dentro de `DeckFG-Teste` e execute `python3 medir.py --variar` para simular mudanças entre 30 e 60 FPS na mesma partida. Para comparar quatro rodadas com e sem **Real primeiro**, use `python3 medir.py --comparar 44` ou substitua 44 por uma taxa de 30 a 59. Use a tela em 60 Hz. A [cena sintética](bench/LEIA-ME.md) usa a mesma biblioteca do plugin e grava o resultado localmente.
+[Baixe o teste portátil](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.7/DeckFG-Teste-v0.6.0-deck.7.zip) e extraia esse ZIP separado no modo Desktop. Abra um terminal dentro de `DeckFG-Teste` e execute `python3 medir.py --variar` para simular mudanças entre 30 e 60 FPS na mesma partida. Para comparar quatro rodadas com e sem **Real primeiro**, use `python3 medir.py --comparar 44` ou substitua 44 por uma taxa de 30 a 59. Use a tela em 60 Hz. A [cena sintética](bench/LEIA-ME.md) usa a mesma biblioteca do plugin e grava o resultado localmente.
 
 ## Ajuste recomendado
 

@@ -33,12 +33,15 @@ class DeckPackageTest(unittest.TestCase):
         self.header[16:20] = b"\x03\x00\x3e\x00"
         self.lib.write_bytes(self.header + b"predict_30 deck_pressure reduced_flow generation_p95_ms completion_p95_ms "
                              b"direct_reals predicted_frames phase_locked layer_p95_ms busy_slots")
-        (self.root / "dist/index.js").write_bytes(b"predict_30 deck_pressure reduced_flow vkd3d_low_latency 30 to 59 fps")
+        (self.root / "dist/index.js").write_bytes(
+            b"predict_30 deck_pressure reduced_flow vkd3d_low_latency 30 to 59 fps "
+            b"lucascaetano/Decky-ZeroFG-VK utilities/install_plugin decky-zerofg-vk-deck-updates-v1")
 
     def test_rejects_stale_panel_or_layer(self):
         panel = self.root / "dist/index.js"
         latest = panel.read_bytes()
-        for old in (b"deck_60", b"predict_30", b"predict_30 deck_pressure", latest.split(b"30 to 59 fps")[0]):
+        for old in (b"deck_60", b"predict_30", b"predict_30 deck_pressure", latest.split(b"30 to 59 fps")[0],
+                    latest.split(b"lucascaetano")[0], latest.replace(b"lucascaetano", b"sherkovpt")):
             panel.write_bytes(old)
             with self.assertRaisesRegex(SystemExit, "outdated panel"):
                 package.main()
