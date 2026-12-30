@@ -1,6 +1,6 @@
 {
   "name": "decky-zerofg-vk",
-  "version": "0.6.0-deck.7",
+  "version": "0.6.0-deck.8",
   "description": "Dynamic 60 fps frame generation for Steam Deck LCD and OLED.",
   "type": "module",
   "private": true,

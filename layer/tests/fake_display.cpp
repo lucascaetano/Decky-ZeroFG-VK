@@ -217,7 +217,11 @@ VKAPI_ATTR VkResult VKAPI_CALL WaitForFences(VkDevice device, uint32_t count, co
     // errors or disturb the game's and worker's blocking waits.
     std::lock_guard<std::mutex> lock(g_mutex);
     static unsigned polls = 0;
-    if (g_notify.count(*fences) && ++polls == 36) {
+    // A successful blocking wait below removes the submission. The layer
+    // must not poll it again after the presentation worker has retired it.
+    if (!g_notify.count(*fences)) {
+      fprintf(stderr, "VALIDATION: redundant poll of a completed worker fence\n");
+    } else if (++polls == 36) {
       fprintf(stderr, "TEST: injected busy slot\n");
       return VK_TIMEOUT;
     }

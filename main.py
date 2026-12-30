@@ -5,6 +5,7 @@ from pathlib import Path
 
 import decky
 from zerofg_vk import Files, PowerLog, Settings, describe_atoms, detect_refresh, read_watts, running
+from zerofg_vk.upscale import AutoUpscale
 
 PLAYING_S, IDLE_S = 2, 15
 INSPECT_S = 5
@@ -19,6 +20,9 @@ class Plugin:
         self.power = PowerLog()
         self.inspected = (None, 0.0, "")  # the game, when, and what was found
         self.told = None
+        self.upscale = AutoUpscale()
+        self.upscale_status = (None, "")
+        self.wake = asyncio.Event()
         self._install()
         self.watcher = asyncio.create_task(self._watch_refresh())
 
@@ -35,15 +39,26 @@ class Plugin:
     async def _watch_refresh(self):
         """Keeps the panel's refresh where the layer reads it: it changes with the game's profile and the power mode."""
         while True:
+            self.wake.clear()
             try:
-                refresh = await asyncio.to_thread(detect_refresh)
+                now_playing = self.files.playing()
+                appid, status = now_playing or (None, {})
+                prefs = self.settings.for_game(appid)
+                if not (prefs["enabled"] and prefs["deck_60"] and prefs["auto_upscale"] and not prefs["hdr"]):
+                    appid = None
+                if appid or self.upscale.game or self.upscale.owned:
+                    refresh, message = await asyncio.to_thread(self.upscale.poll, appid, status)
+                    self.upscale_status = appid, message
+                else:
+                    refresh = await asyncio.to_thread(detect_refresh)
+                    self.upscale_status = None, ""
                 if refresh:
                     if refresh != self.refresh_hz:
                         decky.logger.info("refresh %.3f Hz", refresh)
                     self.refresh_hz = refresh
                 playing = self.files.games_running()
                 watts = 0.0  # written only for an overlay that shows it: it changes all the time
-                if now_playing := self.files.playing():
+                if now_playing:
                     self.power.add(time.monotonic(), *now_playing, await asyncio.to_thread(read_watts))
                     if self.settings.for_game(now_playing[0])["overlay"] == 2:
                         watts = self.power.watts(time.monotonic())
@@ -52,7 +67,10 @@ class Plugin:
             except OSError as error:
                 decky.logger.warning("refresh: %s", error)
                 playing = False
-            await asyncio.sleep(PLAYING_S if playing else IDLE_S)
+            try:
+                await asyncio.wait_for(self.wake.wait(), PLAYING_S if playing or self.upscale.owned else IDLE_S)
+            except asyncio.TimeoutError:
+                pass
 
     async def _why(self, appid, status):
         """Why a running game shows no generated frames yet: one of the words of zerofg_vk.running, or ""."""
@@ -75,8 +93,12 @@ class Plugin:
 
     async def _unload(self):
         self.watcher.cancel()
+        if not await asyncio.to_thread(self.upscale.close):
+            decky.logger.warning("Could not restore the scaling filter. Check the Steam performance menu.")
 
     async def _uninstall(self):
+        if hasattr(self, "upscale"):
+            await asyncio.to_thread(self.upscale.close)
         Files(decky.DECKY_USER_HOME, decky.DECKY_PLUGIN_DIR).uninstall()
 
     # ---- called by the interface ----
@@ -91,6 +113,7 @@ class Plugin:
             "launch_wrapper": self.files.launch_wrapper(),
             "launch_options_plugin": self.files.launch_options_plugin(),
             "refresh_hz": self.refresh_hz,
+            "upscale": self.upscale_status[1] if appid and str(appid) == self.upscale_status[0] else "",
             "own_profile": str(appid) in self.settings.games,
             "settings": {key: value for key, value in self.settings.for_game(appid).items() if key != "name"},
             "status": status,
@@ -101,11 +124,16 @@ class Plugin:
     async def set_setting(self, appid, key, value):
         self.settings.set(appid, key, value)
         self.files.write_settings(self.settings)
+        if key in ("enabled", "auto_upscale", "deck_60", "hdr"):
+            self.upscale_status = None, ""
+            self.wake.set()
         return await self.get_state(appid)
 
     async def set_profile(self, appid, name, own):
         self.settings.set_profile(appid, name, own)
         self.files.write_settings(self.settings)
+        self.upscale_status = None, ""
+        self.wake.set()
         return await self.get_state(appid)
 
     async def reinstall(self, appid=None):

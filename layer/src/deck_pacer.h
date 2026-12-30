@@ -83,6 +83,7 @@ class DeckPacer {
   bool predicting() const { return predicting_; }
   uint64_t period_ns() const { return period_; }
   bool phase_locked() const { return phase_.matches == 4; }
+  uint64_t display_lead_ns() const { return phase_.lead; }
 
   // Observe the game at entry to present, before any work or wait imposed by the layer.
   // A short moving window and separate entry/exit thresholds reject one-off spikes.
@@ -306,7 +307,8 @@ class DeckPacer {
   // Back off if a platform has an irreducible presentation delay.
   void Presented(uint64_t sent, uint64_t shown) {
     if (mode_ != Mode::kFill || shown <= sent || (predicting_ && sent < phase_.since)) return;
-    if (predicting_ && panel_ == period_ && shown - sent < 3 * period_) phase_.Sample(shown, period_);
+    if (predicting_ && panel_ == period_ && shown - sent < 3 * period_)
+      phase_.Sample(sent, shown, period_);
     if (drain_ || shown < check_queue_) return;
     const uint64_t slack = phase_locked() ? phase_.lead + kTolerance : 4000000;
     const bool late = shown - sent > period_ + slack;
@@ -320,7 +322,10 @@ class DeckPacer {
     } else if (++queued_ >= 3 || std::popcount(phase_.overruns) >= 3) {
       phase_.overruns = 0;
       // On persistent overruns allow for a longer compositor pipeline.
-      if (phase_locked()) phase_.lead = std::min<uint64_t>(phase_.lead + 1000000, 9500000);
+      if (phase_locked()) {
+        phase_.raised = true;
+        phase_.lead = std::min<uint64_t>(phase_.lead + 1000000, 9500000);
+      }
       queued_ = 0;
       drain_ = true;
       check_queue_ = shown + drain_backoff_;
@@ -389,13 +394,16 @@ class DeckPacer {
   // from a run of confirmations on the output grid. Keep the game thread
   // independent of feedback, including when the compositor stops reporting.
   struct DisplayPhase {
+    static constexpr uint64_t kDefaultLead = 4500000;
     uint64_t since = 0;
     uint64_t anchor = 0;
-    uint64_t lead = 4500000;  // initial allowance for render, copy and compositor
+    uint64_t lead = kDefaultLead;  // allowance for render, copy and compositor
+    uint64_t best = kDefaultLead;
+    bool raised = false;
     unsigned matches = 0;
     unsigned overruns = 0;
 
-    void Sample(uint64_t shown, uint64_t period) {
+    void Sample(uint64_t sent, uint64_t shown, uint64_t period) {
       if (shown <= anchor) return;
       const uint64_t delta = shown - anchor;
       const uint64_t ticks = (delta + period / 2) / period;
@@ -403,9 +411,18 @@ class DeckPacer {
       if (anchor && ticks >= 1 && ticks <= 4 && std::abs(error) <= 1200000) {
         matches = std::min(matches + 1, 4u);
         anchor = uint64_t(int64_t(shown) - 3 * error / 4);
+        // A short send-to-display interval bounds compositor work from above.
+        // Require two distinct fast confirmations on the locked clock. Keep
+        // 1.25 ms of headroom and never undo a queue-pressure correction.
+        if (matches == 4 && !raised) {
+          const uint64_t sample = std::max<uint64_t>(2500000, shown - sent + 1250000);
+          lead = std::min(lead, std::max(sample, best));
+          best = std::min(best, sample);
+        }
       } else {
         anchor = shown;
         matches = overruns = 0;
+        if (!raised) best = lead = kDefaultLead;
       }
     }
 
@@ -443,7 +460,15 @@ class DeckPacer {
       for (int i = 1; i <= 4; ++i)
         weighted += (9 - 2 * i) * (int64_t(Recent(i)) - int64_t(Recent(9 - i)));
       const int64_t slope = weighted / 84;
-      if (std::abs(slope) <= 150000) return mean_;
+      if (std::abs(slope) <= 150000) {
+        // Around a steady cadence a late wake often shortens the next
+        // interval. Only compensate a small reversal around the mean.
+        const int64_t error = int64_t(Recent(1)) - int64_t(mean_);
+        const int64_t prev = int64_t(Recent(2)) - int64_t(mean_);
+        if ((error < 0) != (prev < 0) && std::abs(error) >= 400000 && std::abs(error) <= 1500000)
+          return uint64_t(int64_t(mean_) - error / 2);
+        return mean_;
+      }
       // Without display feedback add work conservatively on a slowdown.
       const int64_t delta = slope * (slope > 0 && !phase_locked() ? 3 : 9) / 2;
       return uint64_t(int64_t(mean_) + std::clamp<int64_t>(delta, -4000000, 4000000));

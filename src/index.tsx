@@ -49,6 +49,7 @@ interface GameSettings {
   enabled: boolean;
   deck_60: boolean;
   predict_30: boolean;
+  auto_upscale: boolean;
   auto: boolean;
   saver: boolean;
   multiplier: number;
@@ -73,6 +74,7 @@ interface State {
   refresh_hz: number;
   own_profile: boolean;
   settings: GameSettings;
+  upscale?: Extract<Parameters<typeof t>[0], `upscale${string}`> | "";
   status: LayerStatus | null;
   /** Why a running game shows nothing yet, or "". */
   why: string;
@@ -385,6 +387,18 @@ function Content() {
               checked={settings.predict_30}
               disabled={!settings.enabled}
               onChange={(value) => change("predict_30", value)}
+            />
+          </PanelSectionRow>
+        )}
+        {settings.deck_60 && (
+          <PanelSectionRow>
+            <ToggleField
+              label={t("autoUpscale")}
+              description={t(settings.hdr ? "upscaleHDR" :
+                (settings.enabled && settings.auto_upscale && state.upscale) || "upscaleHint")}
+              checked={!!settings.auto_upscale}
+              disabled={!settings.enabled || settings.hdr}
+              onChange={(value) => change("auto_upscale", value)}
             />
           </PanelSectionRow>
         )}

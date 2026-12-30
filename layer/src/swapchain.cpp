@@ -316,7 +316,7 @@ void Swapchain::DestroyResources() {
   tried_reduced_flow_ = reduced_flow_ = false;
   const VkDevice dev = device_.handle;
   for (Slot& slot : slots_) {
-    if (slot.submitted) device_.WaitForFences(dev, 1, &slot.fence, VK_TRUE, kFenceNs);
+    if (slot.fence_owner != FenceOwner::kNone) device_.WaitForFences(dev, 1, &slot.fence, VK_TRUE, kFenceNs);
   }
   if (queue_) {
     // The fences say nothing about the presents, which still hold their semaphores.
@@ -618,16 +618,16 @@ VkResult Swapchain::TryAcquire(VkSemaphore semaphore, uint32_t* index, bool wait
 }
 
 zerofg::InlinePacer::Plan Swapchain::PlanPair(const Settings& settings, uint64_t now, uint64_t period, float& ahead,
-                                           bool& direct) {
+                                           bool& direct, bool& idle) {
   if (settings.deck_60) {
-    bool backlog, single_real;
+    bool single_real;
     {
       std::lock_guard<std::mutex> lock(job_mutex_);
-      backlog = pending_ > 0;
+      idle = pending_ == 0;
       single_real = pending_ == 1 && !pending_fills_;
     }
     std::lock_guard<std::mutex> lock(pace_mutex_);
-    const auto times = deck_.Schedule(now, have_previous_, backlog, settings.predict_30 && engine_->CanPredict(), single_real);
+    const auto times = deck_.Schedule(now, have_previous_, !idle, settings.predict_30 && engine_->CanPredict(), single_real);
     ahead = times.ahead;
     direct = times.direct;
     zerofg::InlinePacer::Plan plan;
@@ -660,7 +660,7 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
     // The slots in use depend on the multiplier: start the new one with none in flight.
     Flush();
     for (Slot& slot : slots_) {
-      if (slot.submitted) device_.WaitForFences(dev, 1, &slot.fence, VK_TRUE, kFenceNs);
+      if (slot.fence_owner != FenceOwner::kNone) device_.WaitForFences(dev, 1, &slot.fence, VK_TRUE, kFenceNs);
     }
     multiplier_ = settings.multiplier;
     next_slot_ = 0;
@@ -670,8 +670,8 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
 
   const uint64_t period = settings.refresh_hz > 0 && !probing_ ? uint64_t(1e9 / double(settings.refresh_hz)) : 0;
   float ahead = 0;
-  bool direct = false;
-  auto plan = PlanPair(settings, now, period, ahead, direct);
+  bool direct = false, idle = false;
+  auto plan = PlanPair(settings, now, period, ahead, direct, idle);
   latency_ns_ = plan.latency_ns;
   if (have_previous_ && !probing_) {
     skipped_count_ += plan.skipped;
@@ -683,14 +683,14 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
 
   // A free slot: everything it used is presented and off the GPU.
   const uint32_t slots = std::min(slot_count_, context_count_ / (multiplier_ - 1));
-  // Dynamic 60 has two slots. At most the previous job can be in flight at submit.
-  WaitPending(slots - 1);
+  // PlanPair observed pending_ under job_mutex_. Only this thread can add jobs.
+  const bool poll = idle && (direct || ahead > 0) && settings.refresh_hz >= 59 && settings.refresh_hz <= 60;
+  if (!poll) WaitPending(slots - 1);
   Slot& slot = slots_[next_slot_];
-  if (slot.submitted) {
-    // These real-first plans are issued only when no queued job can be
-    // overtaken. A previous direct copy may still own this slot on the GPU.
-    const bool poll = settings.deck_60 && (direct || ahead > 0) &&
-                      settings.refresh_hz >= 59 && settings.refresh_hz <= 60;
+  // FenceLoop waits or records an error before PresentLoop retires the job.
+  // No such guarantee exists for a copy that bypassed both workers.
+  const bool confirmed = poll && slot.fence_owner == FenceOwner::kWorker && last_result_.load() >= 0;
+  if (slot.fence_owner != FenceOwner::kNone && !confirmed) {
     const auto ready = device_.WaitForFences(dev, 1, &slot.fence, VK_TRUE, poll ? 0 : kFenceNs);
     if (poll && ready == VK_TIMEOUT) {
       // Preserve the fence, index and all GPU resources. Forward the game
@@ -751,7 +751,7 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
     return result;
   };
 
-  slot.submitted = false;
+  slot.fence_owner = FenceOwner::kNone;
   RecordCopy(slot, targets_[real.image].image, overlay);
   if (predict || direct) {
     // No acquisition, descriptor updates or motion estimation on the real
@@ -778,7 +778,7 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
     const uint64_t sent = PresentJob(job);
     const VkResult shown = VkResult(last_result_.load());
     if (direct) {
-      slot.submitted = true;
+      slot.fence_owner = FenceOwner::kGame;
       next_slot_ = (next_slot_ + 1) % slots;
       have_previous_ = true;
       if (info.pResults) info.pResults[0] = shown;
@@ -851,7 +851,7 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
   }
   const VkResult result = enqueue(submit, slot.fence);
   if (result != VK_SUCCESS) return failed(result);
-  slot.submitted = true;
+  slot.fence_owner = job.count ? FenceOwner::kWorker : FenceOwner::kGame;
   next_slot_ = (next_slot_ + 1) % slots;
   have_previous_ = true;
 #ifdef ZFGL_DUMP

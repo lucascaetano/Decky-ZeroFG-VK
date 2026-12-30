@@ -36,12 +36,12 @@ def parse_refresh(text):
     return refresh if 20 <= refresh <= 500 else 0.0
 
 
-def read_atoms(run=subprocess.run):
+def read_atoms(run=subprocess.run, extra=()):
     """Each X server's answer. Gamescope gives Steam and the games one each, and keeps its properties on Steam's."""
     for display in (":0", ":1"):
         try:
             result = run(
-                [XPROP, "-display", display, "-root", *_ATOMS],
+                [XPROP, "-display", display, "-root", *_ATOMS, *extra],
                 capture_output=True,
                 text=True,
                 timeout=3,

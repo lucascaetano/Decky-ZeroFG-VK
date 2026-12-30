@@ -964,6 +964,34 @@ static void TestDeckPhase() {
   EXPECT(samples >= 275, "lost predictions with alternating wake times");
 }
 
+static void TestDisplayLead() {
+  constexpr uint64_t tick = 16666667;
+  DeckPacer clock;
+  uint64_t now = 10000000000;
+  const auto step = [&](uint64_t latency) {
+    now += 2 * tick;
+    if (clock.Observe(now, 60, true) != DeckPacer::Mode::kFill) return;
+    const auto plan = clock.Schedule(now, true, false, true);
+    EXPECT(plan.real_ns == now, "changed a real deadline while learning the display lead");
+    clock.Presented(now - latency, now);
+  };
+  for (int i = 0; i < 24; ++i) step(9000000);
+  EXPECT(clock.phase_locked() && clock.display_lead_ns() == 4500000, "bad initial lead");
+  step(1000000);
+  clock.Presented(now - 1000000, now);
+  EXPECT(clock.display_lead_ns() == 4500000, "counted a duplicate confirmation");
+  step(2000000);
+  EXPECT(clock.display_lead_ns() == 3250000, "did not retain headroom on the slower confirmation");
+  step(1000000);
+  EXPECT(clock.display_lead_ns() == 2500000, "missing display lead floor");
+  DeckPacer stale = clock;
+  stale.Observe(now + 5 * tick, 60, true);
+  EXPECT(!stale.phase_locked() && stale.display_lead_ns() == 4500000, "stale fast lead");
+  for (int i = 0; i < 3; ++i) step(tick + 6000000);
+  for (int i = 0; i < 6; ++i) step(1000000);
+  EXPECT(clock.display_lead_ns() == 3500000, "lost queue protection after fast confirmations");
+}
+
 // On a 60 Hz display a fixed 40 fps game alternates between two phases.
 // A consistently obstructed real can hide behind an on-time one forever.
 static void TestAlternatingQueue() {
@@ -1008,6 +1036,7 @@ static void TestAlternatingQueue() {
 }
 
 int main() {
+  TestDisplayLead();
   TestAlternatingQueue();
   TestDeck();
   TestDeckPhase();

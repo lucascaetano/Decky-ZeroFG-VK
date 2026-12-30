@@ -84,13 +84,16 @@ class Swapchain {
     VkImage image = VK_NULL_HANDLE;
     VkSemaphore present_ready = VK_NULL_HANDLE;  // reused only once the image is acquired again
   };
+  // Only the game thread changes this. Direct copies and cancelled predictions
+  // have no worker to observe their fence before the slot is reused.
+  enum class FenceOwner { kNone, kGame, kWorker };
   struct Slot {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkCommandBuffer prediction = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkQueryPool timestamps = VK_NULL_HANDLE;
     std::array<VkSemaphore, kMaxGenerated> acquired{};
-    bool submitted = false;
+    FenceOwner fence_owner = FenceOwner::kNone;
   };
   struct Output {
     uint32_t image = 0;
@@ -140,7 +143,7 @@ class Swapchain {
   VkResult Passthrough(Queue& queue, const VkPresentInfoKHR& info, bool overlay = false);
   VkResult Generate(Queue& queue, const VkPresentInfoKHR& info, const Settings& settings, uint64_t now, bool overlay);
   zerofg::InlinePacer::Plan PlanPair(const Settings& settings, uint64_t now, uint64_t period, float& ahead,
-                                    bool& direct);
+                                    bool& direct, bool& idle);
   void RecordCopy(Slot& slot, VkImage game_image, bool overlay);
   void RecordOutputs(Slot& slot, Job& job, const std::array<float, kMaxGenerated>& phases, bool overlay);
   VkResult TryAcquire(VkSemaphore semaphore, uint32_t* index, bool wait);
