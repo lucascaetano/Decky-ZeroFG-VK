@@ -81,6 +81,7 @@ void SleepUntilNs(uint64_t when) {
 ConfigWatcher::ConfigWatcher() {
   game_.path = EnvPath("ZEROFG_CONFIG");
   runtime_.path = EnvPath("ZEROFG_RUNTIME");
+  menu_.path = EnvPath("ZEROFG_MENU");
 }
 
 bool ConfigWatcher::Changed(File& file) {
@@ -121,6 +122,7 @@ void ConfigWatcher::Parse(const std::string& path, Settings& out) {
     else if (key == "compat") out.compat = atoi(value) != 0;
     else if (key == "overlay") out.overlay = uint32_t(std::clamp(atoi(value), 0, 2));
     else if (key == "watts") out.watts = std::clamp(strtof(value, nullptr), 0.0f, 500.0f);
+    else if (key == "menu_until_ns") out.menu_until_ns = strtoull(value, nullptr, 10);
     else if (key == "refresh_hz") {
       const float hz = strtof(value, nullptr);
       out.refresh_hz = hz >= 20.0f && hz <= 500.0f ? hz : 0.0f;
@@ -140,6 +142,7 @@ void ConfigWatcher::Reload() {
   if (!next.refresh_forced) next.refresh_hz = detected;
   // The consumption changes every few seconds: nothing for the log.
   settings_.watts = next.watts;
+  next.menu_until_ns = settings_.menu_until_ns;
   if (std::exchange(loaded_, true) && settings_ == next) return;
   settings_ = next;
   Log("settings: enabled=%d deck_60=%d predict_30=%d auto=%d saver=%d multiplier=%u fps_cap=%.0f refresh=%.2f%s compat=%d overlay=%u",
@@ -148,6 +151,14 @@ void ConfigWatcher::Reload() {
 }
 
 const Settings& ConfigWatcher::Poll(uint64_t now_ns) {
+  if (now_ns >= next_menu_ns_ && !menu_.path.empty()) {
+    next_menu_ns_ = now_ns + 125000000;
+    if (Changed(menu_)) {
+      Settings focus;
+      Parse(menu_.path, focus);
+      settings_.menu_until_ns = focus.menu_until_ns;
+    }
+  }
   if (now_ns < next_poll_ns_) return settings_;
   next_poll_ns_ = now_ns + kPollNs;
   const bool game = Changed(game_);
@@ -168,7 +179,7 @@ bool BiggerWindowElsewhere(uint32_t width, uint32_t height) {
   if (!file) return false;
   struct stat st{};
   timespec now{};
-  char text[2048];
+  char text[4096];
   const bool ok = fstat(fileno(file), &st) == 0 && clock_gettime(CLOCK_REALTIME, &now) == 0;
   text[fread(text, 1, sizeof(text) - 1, file)] = 0;
   fclose(file);
@@ -209,6 +220,11 @@ void WriteStatus(const StatusInfo& info) {
           "\"feedback_samples\":%u,\"recovery_probes\":%u,\"recovery_hits\":%u,"
           "\"budget_samples\":%u,\"budget_risks\":%u,\"budget_late\":%u,"
           "\"budget_hits\":%u,"
+          "\"repeated_frames\":%u,\"direct_rgba_frames\":%u,\"medium_frames\":%u,\"short_frames\":%u,"
+          "\"queue_end_samples\":%u,\"queue_end_p95_ms\":%.3f,\"menu_suspended\":%s,"
+          "\"late_pairs\":%u,\"late_waits\":%u,\"late_submit_p95_ms\":%.3f,"
+          "\"ontime_pairs\":%u,\"ontime_waits\":%u,\"ontime_submit_p95_ms\":%.3f,"
+          "\"repeat_driver_p95_ms\":%.3f,\"repeat_gpu_p95_ms\":%.3f,"
           "\"backend\":\"%s\",\"pid\":%d,\"time\":%lld}\n",
           info.state, JsonEscape(info.reason).c_str(), info.width, info.height, info.multiplier, double(info.real_fps),
           double(info.shown_fps), double(info.fps_cap), info.automatic ? "true" : "false", double(info.refresh_hz),
@@ -227,6 +243,10 @@ void WriteStatus(const StatusInfo& info) {
           info.feedback_samples, info.recovery_probes, info.recovery_hits,
           info.budget_samples, info.budget_risks, info.budget_late,
           info.budget_hits,
+          info.repeated, info.rgba, info.medium, info.short_levels,
+          info.timed, info.queue_end, info.menu ? "true" : "false",
+          info.late_pairs, info.late_waits, info.late_submit,
+          info.ontime_pairs, info.ontime_waits, info.ontime_submit, info.repeat_driver, info.repeat_gpu,
           info.backend, int(getpid()), static_cast<long long>(time(nullptr)));
   const bool ok = fclose(file) == 0;
   if (!ok || rename(temporary.c_str(), path.c_str()) != 0) unlink(temporary.c_str());

@@ -107,6 +107,83 @@ class DeckBudget {
   size_t count_ = 0;
 };
 
+// No wall-clock waits influence the search level. Only completed timestamp
+// queries can request a cheaper search or prove sustained GPU headroom.
+class DeckQuality {
+ public:
+  uint32_t Iterations(bool near30, bool stable, bool reduced) const {
+    return reduced ? 4 : near30 ? 2 : stable && medium_ ? 3 : 4;
+  }
+  void Sample(uint64_t gpu, uint64_t elapsed, bool reduced) {
+    if (!gpu) return;
+    if (reduced) {
+      if (gpu > 6000000 || elapsed > 13500000) spare_ = 0;
+      else if (spare_ < 240) ++spare_;
+      return;
+    }
+    if (gpu >= 11500000) {
+      good_ = 0;
+      if (hot_ < 5) ++hot_;
+      if (hot_ == 5) medium_ = true;
+    } else {
+      hot_ = 0;
+      if (gpu > 8000000) good_ = 0;
+      else if (++good_ >= 48) { medium_ = false; good_ = 0; }
+    }
+  }
+  bool Ready() const { return spare_ == 240; }
+  void Pressure() { spare_ = 0; }
+ private:
+  bool medium_ = false;
+  unsigned spare_ = 0, hot_ = 0, good_ = 0;
+};
+
+// Match adjacent real frames by issue timestamp, even if the game called
+// Acquire or Present before the preceding prediction's fence was observed.
+class DeckSequence {
+ public:
+  struct Group {
+    uint32_t pairs = 0, waits = 0;
+    FrameDelays submit;
+  };
+  struct Results { Group late, ontime; };
+  void Begin(uint64_t now) {
+    items_[cursor_++ % items_.size()] = {now, last_};
+    last_ = now;
+  }
+  void Acquire(uint64_t start, uint64_t elapsed) {
+    if (auto* e = Find(last_); e && start >= last_ && !e->acquired) {
+      e->wait = elapsed;
+      e->acquired = true;
+    }
+  }
+  void Done(uint64_t issue, bool late) {
+    if (auto* e = Find(issue)) { e->completed = true; e->late = late; }
+  }
+  void Sent(uint64_t issue, uint64_t sent, Results& results) {
+    auto* now = Find(issue);
+    auto* prev = now ? Find(now->prev) : nullptr;
+    if (!prev || !prev->completed || !prev->acquired || issue-prev->issue > 50000000 || sent < issue) return;
+    Group& g = prev->late ? results.late : results.ontime;
+    ++g.pairs;
+    g.waits += prev->wait >= 2000000;
+    g.submit.Add(sent - issue);
+    prev->completed = false;
+  }
+ private:
+  struct Item {
+    uint64_t issue = 0, prev = 0, wait = 0;
+    bool acquired = false, completed = false, late = false;
+  };
+  Item* Find(uint64_t issue) {
+    if (issue) for (auto& item : items_) if (item.issue == issue) return &item;
+    return nullptr;
+  }
+  std::array<Item, 6> items_{};
+  uint64_t last_ = 0;
+  unsigned cursor_ = 0;
+};
+
 // The Deck profile works in *driver submission* time. The output clock is independent of
 // the panel clock (in particular, 60 fps on a 90 Hz OLED). Never manufacture more than one
 // image from a pair or wait for an extra refresh just to fit a synthetic frame.
@@ -157,6 +234,7 @@ class DeckPacer {
     float ahead = 0;            // nonzero: show the real first, predict this fraction of the last pair
     bool direct = false;        // real only: signal the copy and present it without a host wait
     bool short_search = false;  // limit fine refinement on consecutive 30 -> 60 pairs
+    bool stable = false;
   };
 
   Mode mode() const { return mode_; }
@@ -356,7 +434,8 @@ class DeckPacer {
       const auto near_30 = [](uint64_t dt) { return dt >= 30000000 && dt <= 36000000; };
       const bool continuous = panel_ == period_ && period_ <= 17000000 &&
                               steady && near_30(span) && near_30(prior) && near_30(Recent(3));
-      return {now + delay, now, false, float(delay) / float(span), false, continuous};
+      return {now + delay, now, false, float(delay) / float(span), false, continuous,
+              panel_ == period_ && steady && Usable(Recent(3))};
     }
     // A warm-up spike can leave e.g. 40 -> 60 permanently half a tick behind.
     // Reclaim only slack shared by the last several interpolations. Adjust the

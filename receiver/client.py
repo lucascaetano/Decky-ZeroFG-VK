@@ -84,8 +84,9 @@ def accept(home, proof, message):
         if dest.exists():
             saved = read(dest)
             # Lost acknowledgement during the receiver upgrade. Only enrich
-            # an existing .10 projection when every shared field agrees.
-            if item["schema"] == 2 and report_ok(saved) and saved == legacy_report(item):
+            # an existing older projection when every shared field agrees.
+            if (report_ok(saved) and saved["schema"] < item["schema"]
+                    and saved == legacy_report(item, saved["schema"])):
                 persist(dest, item)
             elif saved != item:
                 raise ValueError("Relatório em conflito")
@@ -146,12 +147,14 @@ def pull(home, context, config):
     def save(msg):
         return accept(home, proof, msg)
 
-    try:
-        return exchange(context, config["ip"], "pull2", save)
-    except EOFError:
-        # A .10 Deck closes on an unknown operation. Keep the same TLS
-        # identity, address, proof and strict validation for the retry.
-        return exchange(context, config["ip"], "pull", save)
+    for operation in ("pull3", "pull2", "pull"):
+        try:
+            return exchange(context, config["ip"], operation, save)
+        except EOFError:
+            # Older servers close on an unknown operation. Never downgrade
+            # authentication or retry on a validation failure.
+            if operation == "pull":
+                raise
 
 
 def watch(home):

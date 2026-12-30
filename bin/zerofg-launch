@@ -41,6 +41,8 @@ if [[ -n $appid && -f $config/default.conf ]]; then
     export ZEROFG_CONFIG=$settings
     export ZEROFG_RUNTIME=$cache/runtime.conf
     export ZEROFG_STATUS=$cache/status-$appid.json
+  export ZEROFG_MENU=$cache/menu-$appid.conf
+  export ZEROFG_PIPELINE_CACHE=$cache/pipeline-12.bin
     export ZEROFG_LOG=$log
     # With this line alone in the log, the wrapper ran and Vulkan did not load the layer.
     printf '[zerofg-launch] %(%F %T)T game %s: %s\n' -1 "$appid" "$(grep -v '^#' "$settings" | tr '\n' ' ')" >>"$log"

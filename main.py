@@ -5,7 +5,7 @@ from pathlib import Path
 
 import decky
 from zerofg_vk import Files, PowerLog, Settings, describe_atoms, detect_refresh, read_watts, running
-from zerofg_vk.upscale import AutoUpscale
+from zerofg_vk.upscale import AutoUpscale, MenuWatch
 from zerofg_vk.monitor import Monitor
 
 PLAYING_S, IDLE_S = 2, 15
@@ -23,6 +23,7 @@ class Plugin:
         self.inspected = (None, 0.0, "")  # the game, when, and what was found
         self.told = None
         self.upscale = AutoUpscale()
+        self.menu = MenuWatch(self.files.cache)
         self.upscale_status = (None, "")
         self.wake = asyncio.Event()
         self._install()
@@ -46,14 +47,17 @@ class Plugin:
                 now_playing = self.files.playing()
                 appid, status = now_playing or (None, {})
                 prefs = self.settings.for_game(appid)
+                watching = prefs["enabled"] and prefs["deck_60"] and status.get("state") in ("active", "native")
+                menu_game = appid if watching else None
                 if not (prefs["enabled"] and prefs["deck_60"] and prefs["auto_upscale"] and not prefs["hdr"]):
                     appid = None
-                if appid or self.upscale.game or self.upscale.owned:
-                    refresh, message = await asyncio.to_thread(self.upscale.poll, appid, status)
-                    self.upscale_status = appid, message
+                if menu_game or appid or self.upscale.game or self.upscale.owned:
+                    refresh, message = await asyncio.to_thread(self.upscale.poll, appid, status, watching)
+                    self.upscale_status = appid, message if appid else ""
                 else:
                     refresh = await asyncio.to_thread(detect_refresh)
                     self.upscale_status = None, ""
+                await self.menu.update(menu_game, self.upscale.panel)
                 if refresh:
                     if refresh != self.refresh_hz:
                         decky.logger.info("refresh %.3f Hz", refresh)
@@ -75,6 +79,7 @@ class Plugin:
                     except (OSError, ValueError):
                         decky.logger.warning("Could not sample local performance data")
             except OSError as error:
+                await self.menu.close()
                 decky.logger.warning("refresh: %s", error)
                 playing = False
             try:
@@ -101,13 +106,20 @@ class Plugin:
                 self.files.write_log(f"game {appid} runs without generated frames: {found}")
         return found
 
-    async def _unload(self):
+    async def _stop_watchers(self):
         self.watcher.cancel()
+        await asyncio.gather(self.watcher, return_exceptions=True)
+        await self.menu.close()
+
+    async def _unload(self):
+        await self._stop_watchers()
         await asyncio.to_thread(self.monitor.close)
         if not await asyncio.to_thread(self.upscale.close):
             decky.logger.warning("Could not restore the scaling filter. Check the Steam performance menu.")
 
     async def _uninstall(self):
+        if hasattr(self, "watcher"):
+            await self._stop_watchers()
         if hasattr(self, "monitor"):
             await asyncio.to_thread(self.monitor.close, True)
         else:

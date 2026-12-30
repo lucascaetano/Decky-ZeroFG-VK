@@ -50,7 +50,7 @@ headers=$deps/vulkan-headers
 if [[ -z ${ZEROFG_DIR:-} ]]; then
   checkout https://github.com/ZeroFGLabs/ZeroFG.git "$ZEROFG_COMMIT" "$zerofg"
   git -C "$zerofg" checkout -q -- .
-  git -C "$zerofg" apply "$root"/layer/patches/*.patch
+  for patch in "$root"/layer/patches/*.patch; do git -C "$zerofg" apply "$patch"; done
 fi
 checkout https://github.com/KhronosGroup/Vulkan-Headers.git "$VULKAN_HEADERS_COMMIT" "$headers"
 
@@ -82,8 +82,13 @@ compile() { # arch objects-directory extra-flags...
 link() { # arch objects-directory output flags...
   local arch=$1 objects=$2 out=$3
   shift 3
+  # Use the same order as compilation. Avoid stale objects from previous builds.
+  local source files=()
+  for source in "${engine[@]}" "$root"/layer/src/*.cpp ${test_sources[@]+"${test_sources[@]}"}; do
+    files+=("$objects/$(basename "$source").o")
+  done
   "$zig" c++ -target "$arch-linux-gnu.$GLIBC" -Wno-nullability-completeness -shared "$@" -Wl,--no-undefined -Wl,-z,now -Wl,-z,nodelete \
-    -Wl,--version-script="$root/layer/layer.map" "$objects"/*.o -lpthread -o "$out"
+    -Wl,--version-script="$root/layer/layer.map" "${files[@]}" -lpthread -o "$out"
 }
 
 test_sources=()
@@ -108,6 +113,11 @@ if [[ -z ${GLSLANG:-} && ! -x $glslang ]]; then
 fi
 mkdir -p "$build/generated"
 "$glslang" -V --target-env vulkan1.1 --vn deck_predict_spv -o "$build/generated/deck_predict.h" "$root/layer/shaders/deck_predict.comp"
+"$glslang" -V --target-env vulkan1.1 -DDECK_RGBA=1 --vn deck_predict_rgba_spv -o "$build/generated/deck_predict_rgba.h" "$root/layer/shaders/deck_predict.comp"
+for n in cam dense down up; do
+  "$glslang" -V --target-env vulkan1.1 -I"$zerofg/shaders/df" --vn "deck_df_${n}_spv" -o "$build/generated/deck_df_${n}.h" "$zerofg/shaders/df/df_${n}.comp"
+done
+"$glslang" -V --target-env vulkan1.1 -I"$zerofg/shaders/df" -DZFG_DF_LANES=8 --vn deck_df_patch_q8_spv -o "$build/generated/deck_df_patch_q8.h" "$zerofg/shaders/df/df_patch_q.comp"
 
 if [[ ${1:-} == --test ]]; then
   test_sources=("$root/layer/tests/dump.cpp")

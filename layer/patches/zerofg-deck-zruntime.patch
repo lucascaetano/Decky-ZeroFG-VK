@@ -1,0 +1,159 @@
+--- a/include/zerofg/zerofg.h
++++ b/include/zerofg/zerofg.h
+@@ -128,4 +128,6 @@
+   // Rebuild one flow level coarser on sustained GPU overload. Output size stays constant.
+   bool reduce_flow = false;
++  bool deck_rgba = false;
++  VkPipelineCache deck_cache = VK_NULL_HANDLE;
+ };
+
+@@ -158,6 +160,7 @@
+   // and 3 (flow). The caller owns the pool and reads it after completion.
+   bool CanPredict() const;
++  bool DirectPrediction() const;
+   Status Predict(VkCommandBuffer cmd, uint32_t index, const Image& previous,
+-                 const Image& current, float ahead, const Image& output, bool short_search,
++                 const Image& current, float ahead, const Image& output, uint32_t iterations,
+                  VkQueryPool timestamps = VK_NULL_HANDLE, PFN_vkCmdWriteTimestamp stamp = nullptr);
+
+--- a/src/algorithm.h
++++ b/src/algorithm.h
+@@ -11,6 +11,7 @@
+   virtual ~AlgorithmContext() = default;
+
++  virtual bool DirectPrediction() const { return false; }
+   virtual bool CanPredict() const { return false; }
+-  virtual Status Predict(VkCommandBuffer, const Image&, const Image&, float, const Image&, bool,
++  virtual Status Predict(VkCommandBuffer, const Image&, const Image&, float, const Image&, uint32_t,
+                          VkQueryPool, PFN_vkCmdWriteTimestamp) {
+     return Status::kUnsupported;
+--- a/src/zerofg.cc
++++ b/src/zerofg.cc
+@@ -82,4 +82,8 @@
+ Interpolator::~Interpolator() = default;
+
++bool Interpolator::DirectPrediction() const {
++  return CanPredict() && contexts_[0]->DirectPrediction();
++}
++
+ bool Interpolator::CanPredict() const {
+   return contexts_.size() == 1 && contexts_[0]->CanPredict();
+@@ -87,10 +91,10 @@
+
+ Status Interpolator::Predict(VkCommandBuffer cmd, uint32_t index, const Image& previous,
+-                             const Image& current, float ahead, const Image& output, bool short_search,
++                             const Image& current, float ahead, const Image& output, uint32_t iterations,
+                              VkQueryPool timestamps, PFN_vkCmdWriteTimestamp stamp) {
+   if (index >= frame_context_count_) return Status::kInvalidArgument;
+   if (!CanPredict()) return Status::kUnsupported;
+   pair_valid_ = false;  // A prediction is never another phase of a previous interpolation.
+-  return contexts_[0]->Predict(cmd, previous, current, ahead, output, short_search, timestamps, stamp);
++  return contexts_[0]->Predict(cmd, previous, current, ahead, output, iterations, timestamps, stamp);
+ }
+
+--- a/src/df/df_context.cc
++++ b/src/df/df_context.cc
+@@ -48,4 +48,5 @@
+ #include "df_final.h"
+ #include "df_final_phase.h"
++#include "deck_predict_rgba.h"
+ #include "deck_predict.h"  // Deck edition: compiled from layer/shaders/deck_predict.comp
+ #include "df_patch_q.h"
+@@ -157,4 +158,5 @@
+   VkPipelineLayout layout = VK_NULL_HANDLE;
+   VkPipeline pipeline = VK_NULL_HANDLE;
++  VkPipeline rgba_pipeline = VK_NULL_HANDLE;
+   VkPipeline predict_pipeline = VK_NULL_HANDLE;
+   VkPipeline phase_pipeline = VK_NULL_HANDLE;  // the final pass only: its phase form (MFG), same layout and sets, made on first use
+@@ -184,4 +186,10 @@
+     enable_prediction_ = product && create_info.enable_prediction;
+     reduce_flow_ = product && create_info.reduce_flow;
++    allow_rgba_ = enable_prediction_ && create_info.deck_rgba;
++    cache_ = create_info.deck_cache;
++  }
++
++  bool DirectPrediction() const override {
++    return passes_[uint32_t(Stage::kFinal)].rgba_pipeline != VK_NULL_HANDLE;
+   }
+
+@@ -190,10 +198,10 @@
+   }
+
+-  Status Predict(VkCommandBuffer cmd, const Image& a, const Image& b, float ahead, const Image& out, bool short_search,
++  Status Predict(VkCommandBuffer cmd, const Image& a, const Image& b, float ahead, const Image& out, uint32_t iterations,
+                  VkQueryPool timestamps, PFN_vkCmdWriteTimestamp stamp) override {
+     if (!CanPredict()) return Status::kUnsupported;
+     if (!(ahead > 0.0f && ahead <= 0.55f)) return Status::kInvalidArgument;
+     // Use the dense flow and scene-cut reduction, replacing just the synthesis pass.
+-    short_search_ = short_search && !reduce_flow_;
++    iterations_ = reduce_flow_ || iterations < 2 || iterations > 4 ? 4 : iterations;
+     prediction_timestamps_ = timestamps;
+     prediction_stamp_ = timestamps != VK_NULL_HANDLE ? stamp : nullptr;
+@@ -203,5 +211,5 @@
+     prediction_stamp_ = nullptr;
+     prediction_timestamps_ = VK_NULL_HANDLE;
+-    short_search_ = false;
++    iterations_ = 4;
+     return result;
+   }
+@@ -319,4 +327,5 @@
+       }
+     }
++    cache_ = VK_NULL_HANDLE;  // Borrowed during initial Resize only.
+     if (status != Status::kSuccess) {
+       DestroyWorking();
+@@ -364,5 +373,7 @@
+       if (status != Status::kSuccess) return status;
+     }
+-    const bool write_direct = output_or_null && direct_output_ && (output_or_null->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
++    rgba_active_ = ahead_ > 0 && DirectPrediction() && output_or_null &&
++                   (output_or_null->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
++    const bool write_direct = output_or_null && (direct_output_ || rgba_active_) && (output_or_null->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+     if (output_or_null && !write_direct && (output_or_null->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0) {
+       return Status::kInvalidArgument;
+@@ -623,5 +634,5 @@
+     cpi.stage.pSpecializationInfo = &spec_info;
+     cpi.layout = layout;
+-    const VkResult result = dispatch_.create_compute_pipelines(vulkan_.device, VK_NULL_HANDLE, 1, &cpi, vulkan_.allocator, pipeline);
++    const VkResult result = dispatch_.create_compute_pipelines(vulkan_.device, cache_, 1, &cpi, vulkan_.allocator, pipeline);
+     dispatch_.destroy_shader_module(vulkan_.device, module, vulkan_.allocator);
+     return result == VK_SUCCESS;
+@@ -736,4 +747,7 @@
+       if (!CreatePipeline(final.layout, deck_predict_spv, sizeof(deck_predict_spv), 0, final_opts, &final.predict_pipeline))
+         final.predict_pipeline = VK_NULL_HANDLE;
++      if (allow_rgba_ && output_format_ == VK_FORMAT_R8G8B8A8_UNORM &&
++          !CreatePipeline(final.layout, deck_predict_rgba_spv, sizeof(deck_predict_rgba_spv), 0, final_opts, &final.rgba_pipeline))
++        final.rgba_pipeline = VK_NULL_HANDLE;
+     }
+     P(Stage::kCrop).stride = 2;
+@@ -889,5 +903,5 @@
+     VkPipeline pipeline = pass.pipeline;
+     if (stage == Stage::kFinal && Phased()) pipeline = pass.phase_pipeline;
+-    if (stage == Stage::kFinal && ahead_ > 0) pipeline = pass.predict_pipeline;
++    if (stage == Stage::kFinal && ahead_ > 0) pipeline = rgba_active_ ? pass.rgba_pipeline : pass.predict_pipeline;
+     dispatch_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+     dispatch_.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.layout, 0, 1, &pass.sets[set + pass.stride * slot_], 0, nullptr);
+@@ -996,6 +1010,6 @@
+       // Continuous real-first pairs can warm-start the finest motion search.
+       // Keep the full coarse search, initial pair and all discontinuities.
+-      if (short_search_ && have_last_ && pyramid_reuse_ && l == int(finest_))
+-        patch.c[1] = 2;
++      if (iterations_ < 4 && have_last_ && pyramid_reuse_ && l == int(finest_))
++        patch.c[1] = int32_t(iterations_);
+       if (starts_ && l <= int(finest_) + kStartLevels) {
+         patch.p[0] = 1.0f;
+@@ -1182,4 +1196,5 @@
+     if (pass->pool != VK_NULL_HANDLE) dispatch_.destroy_descriptor_pool(vulkan_.device, pass->pool, vulkan_.allocator);
+     if (pass->pipeline != VK_NULL_HANDLE) dispatch_.destroy_pipeline(vulkan_.device, pass->pipeline, vulkan_.allocator);
++    if (pass->rgba_pipeline != VK_NULL_HANDLE) dispatch_.destroy_pipeline(vulkan_.device, pass->rgba_pipeline, vulkan_.allocator);
+     if (pass->predict_pipeline != VK_NULL_HANDLE) dispatch_.destroy_pipeline(vulkan_.device, pass->predict_pipeline, vulkan_.allocator);
+     if (pass->phase_pipeline != VK_NULL_HANDLE) dispatch_.destroy_pipeline(vulkan_.device, pass->phase_pipeline, vulkan_.allocator);
+@@ -1225,5 +1240,7 @@
+   bool enable_prediction_ = false;
+   bool reduce_flow_ = false;
+-  bool short_search_ = false;
++  uint32_t iterations_ = 4;
++  bool allow_rgba_ = false, rgba_active_ = false;
++  VkPipelineCache cache_ = VK_NULL_HANDLE;
+   float ahead_ = 0;
+   VkQueryPool prediction_timestamps_ = VK_NULL_HANDLE;

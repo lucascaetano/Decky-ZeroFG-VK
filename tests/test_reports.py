@@ -178,11 +178,44 @@ class Reports(unittest.TestCase):
                 field[keys[-1]] = value
                 self.assertFalse(report_ok(obj))
 
+    def test_sequence_per_band_and_safe_downgrade(self):
+        self.offline()
+        self.m.version = "0.6.0-deck.12"
+        for fps in (27, 30, 37, 42, 55, 60):
+            self.m.game = GAME
+            status = dict(STATUS, **DETAILS, real_fps=fps, late_pairs=6, late_waits=3,
+                          ontime_pairs=20, ontime_waits=2, queue_end_samples=0, repeated_frames=1,
+                          direct_rgba_frames=20, medium_frames=2, short_frames=10, queue_end_p95_ms=0,
+                          late_submit_p95_ms=2.5, ontime_submit_p95_ms=0.6,
+                          repeat_driver_p95_ms=1.2, repeat_gpu_p95_ms=0.1)
+            self.m.window.add(status, {}, "", 60, None)
+        self.sample(None)
+        item = self.m.queue[0][1]
+        self.assertEqual(item["schema"], 3)
+        self.assertNotIn("NOT FOR TRANSFER", json.dumps(item))
+        self.assertLess(len(encode({"proof": self.m.proof, "items": [item]})), LIMIT)
+        for schema in (1, 2, 3):
+            msg = legacy_report(item, schema)
+            self.assertTrue(report_ok(msg))
+            self.assertEqual(msg["schema"], schema)
+            self.assertEqual("sequence" in msg["data"], schema == 3)
+            client.accept(self.pc, self.m.proof, {"proof": self.m.proof, "items": [msg]})
+        v = client.summarize(self.pc)["versions"][self.m.version]
+        seq = v["by_fps"]["28to33"]["diagnostics"]["sequence"]
+        self.assertEqual(seq["late_wait_pct"], 50)
+        self.assertEqual(seq["ontime_wait_pct"], 10)
+        self.assertNotIn("queue_end_p95_ms", seq["stats"])
+        self.assertFalse(report_ok({**item, "schema": 2}))
+        for key, value in (("late_waits", 50), ("short_frames", True), ("unknown", "private")):
+            copy = json.loads(encode(item))
+            copy["data"]["sequence"]["28to33"]["counts"][key] = value
+            self.assertFalse(report_ok(copy))
+
     def test_retry_pull_on_old_deck_only(self):
         config = {"ip": "192.168.0.1", "proof": "a" * 64}
-        with patch.object(client, "exchange", side_effect=[EOFError(), 2]) as request:
+        with patch.object(client, "exchange", side_effect=[EOFError(), EOFError(), 2]) as request:
             self.assertEqual(client.pull(self.pc, None, config), 2)
-            self.assertEqual([args[0][2] for args in request.call_args_list], ["pull2", "pull"])
+            self.assertEqual([args[0][2] for args in request.call_args_list], ["pull3", "pull2", "pull"])
         with patch.object(client, "exchange", side_effect=ValueError()) as request:
             with self.assertRaises(ValueError):
                 client.pull(self.pc, None, config)
@@ -234,6 +267,23 @@ class Reports(unittest.TestCase):
             self.assertEqual(json.loads(contents)["schema"], 2)
             for private in (GAME, "NOT FOR TRANSFER", "PRIVATE", "/home/steam", "private options", self.m.proof):
                 self.assertNotIn(private, contents)
+            # Both earlier clients can inspect the next report without
+            # acknowledging it. Only the .12 client requests the extra data.
+            self.m.version = "0.6.0-deck.12"
+            self.stamp.write_text("new window")
+            self.m.stamp = None
+            extra = dict(DETAILS, late_pairs=4, late_waits=1, ontime_pairs=23, ontime_waits=0,
+                         late_submit_p95_ms=1.2, ontime_submit_p95_ms=0.2, short_frames=26,
+                         medium_frames=0, direct_rgba_frames=0, repeated_frames=0, queue_end_samples=0)
+            with patch.object(monitor, "MAX_SAMPLES", 1), patch.dict(STATUS, extra):
+                self.sample()
+            item = self.m.queue[0][1]
+            self.assertEqual(item["schema"], 3)
+            self.assertEqual(client.exchange(ctx, address, "pull2")["items"], [legacy_report(item, 2)])
+            self.assertEqual(client.exchange(ctx, address, "pull")["items"], [legacy_report(item)])
+            self.assertEqual(client.pull(self.pc, ctx, config), 1)
+            version = client.summarize(self.pc)["versions"][self.m.version]
+            self.assertEqual(version["diagnostics"]["sequence"]["late_wait_pct"], 25)
             self.m.close(True)
 
 

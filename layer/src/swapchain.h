@@ -17,6 +17,7 @@
 #include "config.h"
 #include "deck_pacer.h"
 #include "device.h"
+#include "deck_timing.h"
 #include "overlay.h"
 #include "refresh_probe.h"
 #include "zerofg/inline_pacer.h"
@@ -85,6 +86,7 @@ class Swapchain {
     VkDeviceMemory memory = VK_NULL_HANDLE;
   };
   struct TargetImage {
+    VkImageView output_view = VK_NULL_HANDLE;
     VkImage image = VK_NULL_HANDLE;
     VkSemaphore present_ready = VK_NULL_HANDLE;  // reused only once the image is acquired again
   };
@@ -103,12 +105,14 @@ class Swapchain {
     uint32_t image = 0;
     uint64_t show_ns = 0;  // planned vsync (Deck: submission time), 0 = as soon as possible
     bool real = false;
+    bool repeated = false, direct_rgba = false;
   };
   struct Job {
     Queue* queue = nullptr;
     VkFence fence = VK_NULL_HANDLE;
     VkQueryPool timestamps = VK_NULL_HANDLE;
     bool fills = false, reduced_flow = false, short_search = false;
+    uint32_t iterations = 4;
     float ahead = 0;
     uint64_t issue_ns = 0, done_ns = 0;  // game present, observed fence (0 when handed directly to WSI)
     uint64_t prediction_start_ns = 0;
@@ -184,6 +188,15 @@ class Swapchain {
   const bool copy_output_;  // sRGB or packed ten-bit output that the engine cannot blit to
 
   ConfigWatcher config_;
+  DeckTiming timing_;
+  std::mutex timing_query_;
+  bool direct_storage_ = false, menu_ = false;
+  void TryRestoreGrid(uint64_t now, bool eligible);
+  std::thread restoration_;
+  EngineBuild restored_;
+  std::atomic<bool> restore_ready_{false};
+  bool restoring_ = false;
+  uint64_t restore_after_ns_ = 0;
   bool retired_ = false, failed_ = false, failed_compat_ = false, engine_compat_ = false;
   bool tried_reduced_flow_ = false, reduced_flow_ = false;
   uint32_t slot_count_ = kSlots, context_count_ = kEngineContexts;
@@ -235,6 +248,8 @@ class Swapchain {
   std::mutex pace_mutex_;
   DeckPacer deck_;
   DeckBudget budget_;
+  DeckQuality quality_;
+  DeckSequence sequence_;
   unsigned stage_counter_ = 0;  // game thread
   struct Samples {
     FrameDelays acquire_poll, acquire_finite, acquire_infinite;
@@ -245,6 +260,9 @@ class Swapchain {
     uint32_t feedback_samples = 0, recovery_probes = 0, recovery_hits = 0;
     uint32_t budget_samples = 0, budget_risks = 0, budget_late = 0;
     uint32_t budget_hits = 0;
+    DeckSequence::Results next;
+    FrameDelays queue_end, repeat_driver, repeat_gpu;
+    uint32_t repeated = 0, rgba = 0, medium = 0, short_levels = 0, timed = 0;
   } samples_;  // pace_mutex_
   FrameDelays submit_delays_, return_delays_, hold_delays_, display_delays_;
   uint32_t direct_reals_ = 0, predicted_frames_ = 0;
@@ -327,8 +345,10 @@ VkResult Swapchain::AcquireForGame(uint64_t timeout_ns, Acquire&& acquire) {
       samples_.acquire_finite.Add(elapsed);
       ++samples_.finite_samples;
     }
-    if (timeout_ns && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR))
+    if (timeout_ns && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)) {
       budget_.Wait(std::min(elapsed, overlap));
+      sequence_.Acquire(start, elapsed);
+    }
   }
   return result;
 }

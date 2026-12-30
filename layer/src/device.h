@@ -27,7 +27,8 @@ class Swapchain;
   X(GetPhysicalDeviceFormatProperties)         \
   X(GetPhysicalDeviceMemoryProperties)         \
   X(GetPhysicalDeviceQueueFamilyProperties)    \
-  X(GetPhysicalDeviceSurfaceCapabilitiesKHR)
+  X(GetPhysicalDeviceSurfaceCapabilitiesKHR)   \
+  X(GetPhysicalDeviceSurfaceCapabilities2KHR)
 
 #define ZFGL_DEVICE_FUNCTIONS(X)  \
   X(DestroyDevice)                \
@@ -53,6 +54,9 @@ class Swapchain;
   X(ReleaseSwapchainImagesKHR)    \
   X(WaitForPresentKHR)            \
   X(WaitForPresent2KHR)           \
+  X(SetSwapchainPresentTimingQueueSizeEXT) \
+  X(GetSwapchainTimeDomainPropertiesEXT)   \
+  X(GetPastPresentationTimingEXT)          \
   X(CreateImage)                  \
   X(DestroyImage)                 \
   X(GetImageMemoryRequirements)   \
@@ -92,6 +96,7 @@ struct Instance {
   std::string engine;  // what the game says it runs on, such as "DXVK 3.2.1"
   PFN_vkGetInstanceProcAddr gipa = nullptr;
   uint32_t api_version = VK_API_VERSION_1_0;
+  bool surface_caps2 = false;
 #define X(name) PFN_vk##name name = nullptr;
   ZFGL_INSTANCE_FUNCTIONS(X)
 #undef X
@@ -125,6 +130,7 @@ struct Device {
   std::string reason;    // why not
   zerofg::Capabilities caps;
   Feedback feedback = Feedback::kNone;
+  bool present_timing = false;  // layer owns both the timing queue and the presentation IDs
   VkPhysicalDeviceMemoryProperties memory{};
   float timestamp_ns = 0;
 

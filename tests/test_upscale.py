@@ -1,17 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
+import asyncio
 import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "py_modules"))
-from zerofg_vk.upscale import AutoUpscale  # noqa: E402
+from zerofg_vk.upscale import AutoUpscale, MenuWatch, _MenuSignal  # noqa: E402
 
 FILTER = "GAMESCOPE_NEW_SCALING_FILTER"
 LEGACY = "GAMESCOPE_SCALING_FILTER"
 FOCUS = "GAMESCOPE_FOCUSED_APP_GFX"
+INPUT = "GAMESCOPE_FOCUSED_APP"
 EXTERNAL = "GAMESCOPE_DISPLAY_IS_EXTERNAL"
 HZ = "GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK"
 GAME = dict(state="active", width=1152, height=720, deck_mode="predict")
@@ -127,3 +130,126 @@ class UpscaleTest(unittest.TestCase):
         self.fail = False
         self.assertTrue(self.scale.close())
         self.assertEqual(self.values[FILTER], 0)
+
+    def test_menu_does_not_claim_or_restore_fsr(self):
+        self.values[INPUT] = 769
+        self.poll()
+        self.assertFalse(self.writes)
+        self.values[INPUT] = 570
+        self.poll()
+        for gfx in (570, 769):
+            self.values.update({INPUT: 769, FOCUS: gfx})
+            self.poll(state="native")
+        self.assertEqual(self.writes, [(":0", FILTER, 2)])
+        self.assertTrue(self.scale.close())
+        self.assertEqual(self.writes[-1], (":0", FILTER, 0))
+
+    def test_menu_without_fsr_uses_one_probe_and_only_the_internal_panel(self):
+        self.scale.poll(None, GAME, True)
+        self.assertEqual(self.scale.panel, (":0", self.values))
+        self.assertEqual(len(self.reads), 1)
+        for atom, value in [(HZ, 90), (EXTERNAL, 1), (EXTERNAL, "unknown")]:
+            with mock.patch.dict(self.values, {atom: value}):
+                self.scale.poll(None, GAME, True)
+                self.assertIsNone(self.scale.panel)
+        self.assertFalse(self.writes)
+
+
+class MenuTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.cache = Path(temporary.name)
+        self.path = self.cache / "menu-570.conf"
+
+    def test_twenty_cycles_debounce_and_lease(self):
+        signal = _MenuSignal(self.cache, "570")
+        for cycle in range(20):
+            start = (cycle + 1) * 3_000_000_000
+            gfx = 769 if cycle % 2 else 570
+            signal.advance(f"{FOCUS}(CARDINAL) = {gfx}", start)
+            signal.advance(f"{INPUT}(CARDINAL) = 769", start)
+            signal.advance(None, start + 249_999_999)
+            self.assertFalse(self.path.exists())
+            signal.advance(None, start + 250_000_000)
+            expected = f"menu_until_ns={start + 1_750_000_000}\n".encode()
+            self.assertEqual(self.path.read_bytes(), expected)
+            signal.advance(None, start + 849_999_999)
+            self.assertEqual(self.path.read_bytes(), expected)
+            signal.advance(None, start + 850_000_000)
+            self.assertEqual(self.path.read_bytes(), f"menu_until_ns={start + 2_350_000_000}\n".encode())
+            signal.advance(f"{INPUT}(CARDINAL) = 570", start + 900_000_000)
+            self.assertFalse(list(self.cache.iterdir()))
+
+    def test_unknown_focus_or_short_overlay_does_not_suspend(self):
+        signal = _MenuSignal(self.cache, "570")
+        signal.advance(f"{INPUT}(CARDINAL) = 769", 0)
+        signal.advance(None, 1_000_000_000)
+        self.assertFalse(self.path.exists())
+        invalid = [f"{INPUT}: not found.", f"{FOCUS}(CARDINAL) = 0", f"{INPUT}(CARDINAL) = 769, 570",
+                   f"{FOCUS}(CARDINAL) = 730", f"{INPUT}(INTEGER) = 769", "unknown"]
+        for index, line in enumerate(invalid):
+            start = 2_000_000_000 * (1 + index)
+            signal.advance(f"{FOCUS}(CARDINAL) = 570", start)
+            signal.advance(f"{INPUT}(CARDINAL) = 769", start)
+            signal.advance(line, start + 100_000_000)
+            signal.advance(None, start + 1_000_000_000)
+            self.assertFalse(self.path.exists())
+
+        signal.advance(f"{FOCUS}(CARDINAL) = 570", 20_000_000_000)
+        signal.advance(f"{INPUT}(CARDINAL) = 769", 20_000_000_000)
+        signal.advance(None, 20_250_000_000)
+        self.assertTrue(self.path.exists())
+        signal.advance(f"{INPUT}: not found.", 20_300_000_000)
+        self.assertFalse(self.path.exists())
+
+    def test_missing_xprop_or_invalid_game(self):
+        async def scenario():
+            menu = MenuWatch(self.cache)
+            panel = (":0", {FOCUS: 570, INPUT: 769})
+            with mock.patch("asyncio.create_subprocess_exec", side_effect=FileNotFoundError) as launch:
+                await menu.update("../570", panel)
+                self.assertIsNone(menu.task)
+                self.path.write_bytes(b"menu_until_ns=99999999999\n")
+                await menu.update("570", panel)
+                await menu.task
+                self.assertFalse(self.path.exists())
+                await menu.update("570", panel)
+                launch.assert_awaited_once()
+                await menu.close()
+
+        asyncio.run(scenario())
+
+    def test_one_spy_removed_on_exit_and_eof(self):
+        async def scenario():
+            menu = MenuWatch(self.cache)
+            panel = (":1", {FOCUS: 570, INPUT: 769})
+            for eof in (False, True):
+                stream = asyncio.StreamReader()
+                child = types.SimpleNamespace(stdout=stream, returncode=None, terminate=mock.Mock(),
+                                              wait=mock.AsyncMock(return_value=0))
+                with mock.patch("asyncio.create_subprocess_exec", return_value=child) as launch:
+                    await menu.update("570", panel)
+                    stream.feed_data(f"{FOCUS}(CARDINAL) = 570\n{INPUT}(CARDINAL) = 769\n".encode())
+                    for _ in range(100):
+                        await menu.update("570", panel)
+                        if self.path.exists():
+                            break
+                        await asyncio.sleep(0.01)
+                    self.assertTrue(self.path.exists())
+                    launch.assert_awaited_once()
+                    self.assertEqual(launch.call_args.args, ("/usr/bin/xprop", "-display", ":1", "-root",
+                                                             "-spy", FOCUS, INPUT))
+                    if eof:
+                        stream.feed_eof()
+                        await asyncio.wait_for(menu.task, 1)
+                        self.assertFalse(self.path.exists())
+                        await menu.update("570", panel)
+                        launch.assert_awaited_once()  # retry cooldown
+                    await menu.update(None, None)
+                    child.terminate.assert_called_once()
+                    child.wait.assert_awaited_once()
+                    self.assertFalse(self.path.exists())
+            await menu.close()
+
+        asyncio.run(scenario())

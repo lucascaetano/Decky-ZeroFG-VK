@@ -147,7 +147,7 @@ class Monitor:
             self._reset()
             return
         data = self.window.summary()
-        item = {"schema": 2 if "diagnostics" in data else 1, "id": secrets.token_hex(12),
+        item = {"schema": 3 if "sequence" in data else 2 if "diagnostics" in data else 1, "id": secrets.token_hex(12),
                 "version": self.version, "data": data}
         if not report_ok(item):
             self._reset()
@@ -255,11 +255,12 @@ class Monitor:
             if request == {"op": "pair"} and time.monotonic() < self.deadline:
                 send(stream, {"proof": self.proof})
                 return
-            if request not in ({"op": "pull"}, {"op": "pull2"}):
+            if request not in ({"op": "pull"}, {"op": "pull2"}, {"op": "pull3"}):
                 return
             batch = [report for game, report in self.queue[:BATCH] if game in self.allowed and report_ok(report)]
-            if request == {"op": "pull"}:
-                batch = [legacy_report(item) for item in batch]
+            if request["op"] != "pull3":
+                schema = 2 if request["op"] == "pull2" else 1
+                batch = [legacy_report(item, schema) for item in batch]
             # Preserve the original wire limit even for six populated FPS bands.
             while len(batch) > 1 and len(encode({"proof": self.proof, "items": batch})) > LIMIT:
                 batch.pop()

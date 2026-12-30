@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline analysis of validated, de-identified reports from both schemas."""
+"""Offline analysis of validated, de-identified reports from all supported schemas."""
 
 from collections import Counter, defaultdict
 from statistics import median
@@ -52,6 +52,17 @@ def _diagnostics(rows, name):
                             "false_alarms": counts["budget_risks"] - hits,
                             "on_time_predicted": (counts["budget_samples"] - counts["budget_risks"]
                                                   - counts["budget_late"] + hits)}
+    paired = [row["sequence"][name] for row in rows if name in row.get("sequence", {})]
+    if paired:
+        counts = Counter()
+        for row in paired:
+            counts.update(row["counts"])
+        seq = {"counts": dict(counts), "reports": len(paired),
+               "stats": _distributions(row["stats"] for row in paired)}
+        for cohort in ("late", "ontime"):
+            if counts[cohort + "_pairs"]:
+                seq[cohort + "_wait_pct"] = round(100 * counts[cohort + "_waits"] / counts[cohort + "_pairs"], 2)
+        result["sequence"] = seq
     return {"diagnostics": result}
 
 

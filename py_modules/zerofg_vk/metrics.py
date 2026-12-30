@@ -44,6 +44,11 @@ _DETAIL_COUNTS = ("poll_samples", "finite_samples", "infinite_samples", "queue_s
                   "synthetic_samples", "stage_samples", "feedback_samples", "recovery_probes",
                   "recovery_hits", "budget_samples", "budget_risks", "budget_late", "budget_hits")
 _COVERAGE = ("windows", "feedback_windows", "phase_windows")
+_FOLLOW_COUNTS = ("late_pairs", "late_waits", "ontime_pairs", "ontime_waits", "queue_end_samples",
+                  "repeated_frames", "direct_rgba_frames", "medium_frames", "short_frames")
+_FOLLOW_TIMES = {"late_submit_p95_ms": "late_pairs", "ontime_submit_p95_ms": "ontime_pairs",
+                 "queue_end_p95_ms": "queue_end_samples", "repeat_driver_p95_ms": "repeated_frames",
+                 "repeat_gpu_p95_ms": "repeated_frames"}
 _MAX_COUNT = 10_000_000  # application polls may be much more frequent than presents
 
 
@@ -72,6 +77,27 @@ def _coherent(counts):
             and counts["budget_risks"] + counts["budget_late"] - counts["budget_hits"] <= counts["budget_samples"])
 
 
+def _paired(counts):
+    return (counts["late_waits"] <= counts["late_pairs"] and counts["ontime_waits"] <= counts["ontime_pairs"])
+
+
+class _Follow:
+    def __init__(self):
+        self.counts = Counter()
+        self.values = {key: [] for key in _FOLLOW_TIMES}
+
+    def add(self, status):
+        self.counts.update({key: status[key] for key in _FOLLOW_COUNTS})
+        self.counts["windows"] += 1
+        for key, source in _FOLLOW_TIMES.items():
+            if status[source] and _number(status.get(key), _TIME):
+                self.values[key].append(status[key])
+
+    def summary(self):
+        return {"counts": dict(self.counts),
+                "stats": {key: _stats(values) for key, values in self.values.items()}}
+
+
 class _Details:
     def __init__(self):
         self.counts = Counter()
@@ -83,7 +109,7 @@ class _Details:
         self.counts["feedback_windows"] += status["feedback_samples"] > 0
         self.counts["phase_windows"] += status["phase_locked"]
         for key, source in _OBSERVATIONS.items():
-            n = status["queue_samples"] - status["synthetic_samples"] if source == "real_samples" else status[source]
+            n = status["queue_samples"] - status["synthetic_samples"] - status.get("repeated_frames", 0) if source == "real_samples" else status[source]
             value = status.get(key)
             # A measured delay can round to zero. A zero sample count is missing.
             if n and _number(value, _TIME):
@@ -105,6 +131,7 @@ class Window:
         self._series = {key: [] for key in _SERIES}
         self._bands = {}
         self._details = {}
+        self._follow = {}
 
     def add(self, status, prefs, upscale, hz, watts):
         if (self.count >= MAX_SAMPLES or type(status) is not dict or type(prefs) is not dict
@@ -120,11 +147,16 @@ class Window:
             self._bands[band] = {key: [] for key in _BY_FPS}
         series = self._bands[band]
         if (type(status.get("phase_locked")) is bool
-                and all(_count(status.get(key), _MAX_COUNT) for key in _DETAIL_COUNTS) and _coherent(status)):
+                and all(_count(status.get(key), _MAX_COUNT) for key in _DETAIL_COUNTS) and _coherent(status)
+                and _count(status.get("repeated_frames", 0), status["queue_samples"] - status["synthetic_samples"])):
             for group in ("all", band):
                 if group not in self._details:
                     self._details[group] = _Details()
                 self._details[group].add(status)
+                if all(_count(status.get(k), _MAX_COUNT) for k in _FOLLOW_COUNTS) and _paired(status):
+                    if group not in self._follow:
+                        self._follow[group] = _Follow()
+                    self._follow[group].add(status)
         size = status.get("width"), status.get("height")
         resolution = _SIZES.get(size, "other") if all(type(x) is int for x in size) else "other"
         pressure = status.get("deck_pressure", "")
@@ -166,6 +198,8 @@ class Window:
         }
         if self._details:
             result["diagnostics"] = {key: details.summary() for key, details in self._details.items()}
+        if self._follow:
+            result["sequence"] = {k: v.summary() for k, v in self._follow.items()}
         return result
 
 
@@ -219,10 +253,36 @@ def _valid_details(details, bands, samples):
                     for key, stats in total["stats"].items()))
 
 
+def _valid_follow(rows, details):
+    if type(rows) is not dict or "all" not in rows or not rows.keys() <= details.keys():
+        return False
+    for name, row in rows.items():
+        limit = details[name]["counts"]["windows"]
+        if not _keys(row, ("counts", "stats")):
+            return False
+        c = row["counts"]
+        if not _counts(c, (*_FOLLOW_COUNTS, "windows"), limit * _MAX_COUNT):
+            return False
+        n = c["windows"]
+        if not (1 <= n <= limit and _paired(c) and _valid_stats(row["stats"], dict.fromkeys(_FOLLOW_TIMES, _TIME), n)):
+            return False
+        if any(c[k] > n * _MAX_COUNT for k in _FOLLOW_COUNTS):
+            return False
+        if any(row["stats"][k]["n"] > c[v] for k, v in _FOLLOW_TIMES.items()):
+            return False
+        d = details[name]["counts"]
+        if c["repeated_frames"] + d["synthetic_samples"] > d["queue_samples"]:
+            return False
+    parts = [v for k, v in rows.items() if k != "all"]
+    return (all(count == sum(v["counts"][k] for v in parts) for k, count in rows["all"]["counts"].items())
+            and all(st["n"] == sum(v["stats"][k]["n"] for v in parts) for k, st in rows["all"]["stats"].items()))
+
+
 def valid_summary(data):
     """Revalidate an untrusted JSON object before upload, including every nested key."""
     keys = ("samples", *_GROUPS, "on", "totals", "stats", "by_fps")
-    if not (_keys(data, keys) or _keys(data, (*keys, "diagnostics"))):
+    if not (_keys(data, keys) or _keys(data, (*keys, "diagnostics"))
+            or _keys(data, (*keys, "diagnostics", "sequence"))):
         return False
     n = data["samples"]
     if not _count(n, MAX_SAMPLES) or not n:
@@ -247,4 +307,5 @@ def valid_summary(data):
             return False
     return (all(sum(series[key]["n"] for series in bands.values()) == data["stats"][key]["n"]
                 for key in _BY_FPS)
-            and ("diagnostics" not in data or _valid_details(data["diagnostics"], bands, n)))
+            and ("diagnostics" not in data or _valid_details(data["diagnostics"], bands, n))
+            and ("sequence" not in data or _valid_follow(data["sequence"], data["diagnostics"])))

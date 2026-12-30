@@ -7,7 +7,12 @@ layout(binding = 13) uniform sampler2D realA;
 layout(binding = 14) uniform sampler2D realB;
 layout(binding = 15) uniform sampler2D forwardFlow;
 layout(binding = 16) uniform sampler2D backwardFlow;
+#ifdef DECK_RGBA
+layout(binding = 20, rgba8) uniform writeonly image2D picture;
+#else
 layout(binding = 20, rgb10_a2) uniform writeonly image2D picture;
+#endif
+layout(std430, binding = 7) readonly buffer FixedCells { float cells[]; };
 // df_cut.comp writes its decision at byte 56 of binding 25.
 layout(std430, binding = 25) readonly buffer Cut { layout(offset = 56) int cut; };
 layout(push_constant) uniform Push { ivec4 a; ivec4 b; ivec4 c; vec4 p; } pc;
@@ -70,6 +75,49 @@ float screenDetail(vec2 point, vec3 color, vec2 direction) {
   return smoothstep(0.22, 0.42, edge);
 }
 
+// The engine maintains agreement over several real pairs. Use the blend
+// plane only on matching pixels near edges, never the flow exclusion plane.
+float fixedWeight(vec2 point, vec3 color, vec2 direction) {
+  float edge = screenDetail(point, color, direction);
+  // A uniform moving object can agree with its old colour for several
+  // frames. Never let the temporal mask alone stick its trailing edge.
+  if (pc.c.w == 0 || edge <= 0.0 || edge >= 1.0) return edge;
+  int w = pc.c.w & 4095, h = (pc.c.w >> 12) & 4095;
+  ivec2 cell = min(ivec2(point) / (4 * max(1, pc.c.w >> 24)), ivec2(w-1,h-1));
+  float hold = cells[w*h + cell.y*w + cell.x];
+  return max(edge, smoothstep(0.55, 0.96, hold) * 0.85);
+}
+float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+
+// Only revisit a bilinear sample at a disputed silhouette. Weight the
+// four original flow samples by agreement with B at the source.
+vec2 guided(vec2 p, vec3 color, vec2 fallback) {
+  vec2 q = p / float(pc.a.w), t = fract(q);
+  float y = 255.0 * luma(color), total = 0.0;
+  vec2 sum = vec2(0.0);
+  for (int i=0; i<4; ++i) {
+    ivec2 d = ivec2(i&1,i>>1);
+    vec3 tap = texelFetch(backwardFlow, min(ivec2(q)+d, pc.b.xy-1), 0).xyz;
+    vec2 b = mix(1.0-t, t, vec2(d));
+    float w = b.x*b.y * (1.0-smoothstep(8.0, 35.0, abs(tap.z-y)));
+    sum += w * tap.xy;
+    total += w;
+  }
+  return total > 0.18 ? sum * (float(pc.a.w)/total) : fallback;
+}
+
+// A five-point cross on actual image data breaks ties on reversals.
+float crossError(vec2 point, vec2 v) {
+  vec2 b = point + pc.p.w*v, a = b+v;
+  if (!inside(a) || !inside(b)) return 6.0;
+  const vec2 offsets[5] = vec2[5](vec2(0), vec2(2,0), vec2(-2,0), vec2(0,2), vec2(0,-2));
+  float error = 0.0;
+  for (int i=0; i<5; ++i)
+    error += abs(luma(textureLod(realA, uv(a+offsets[i]), 0.0).rgb) -
+                 luma(textureLod(realB, uv(b+offsets[i]), 0.0).rgb));
+  return error;
+}
+
 // An arriving foreground may not cover this pixel in B yet. Use its motion
 // only when the candidate source really would land here. Prefer the closer
 // (faster) object when the background and the foreground both cover a pixel.
@@ -88,6 +136,7 @@ void incoming(vec2 point, vec2 offset, inout vec2 v) {
     if (!inside(previous)) return;
     vec2 residual = flow(forwardFlow, previous) + candidate;
     if (dot(residual, residual) > 2.25 + 0.02 * speed2) return;
+    if (crossError(point, v) <= crossError(point, candidate) + 0.025) return;
   }
   v = candidate;
 }
@@ -123,6 +172,18 @@ vec3 predict(ivec2 pixel) {
   float change = distanceRGB(warped, now);
   if (change > 0.16 &&
       (cycle > tolerance || difference > 0.10 || length(back - v) > max(2.2, 0.32 * speed))) {
+    vec2 refined = guided(source, warped, back);
+    vec2 alt = source + refined;
+    if (length(refined-v) < tolerance && inside(alt)) {
+      float altCycle = length(flow(forwardFlow, alt) + refined);
+      float altDiff = distanceRGB(textureLod(realA, uv(alt), 0.0).rgb, warped);
+      if (altCycle < min(tolerance, cycle) && altDiff <= min(0.10, difference)) {
+        back = refined;
+        a = alt;
+        cycle = altCycle;
+        difference = altDiff;
+      }
+    }
     // Uncovered background has no reliable match of its own. Verify the
     // outgoing edge in both directions before letting it vacate this pixel.
     vec2 edge = point + v;
@@ -147,9 +208,9 @@ vec3 predict(ivec2 pixel) {
     if (trust <= 0.0) return now;
     vec2 direction = v / max(abs(v.x), abs(v.y));
     if (distanceRGB(now, texelFetch(realA, pixel, 0).rgb) < 0.012)
-      trust *= 1.0 - screenDetail(point, now, direction);
+      trust *= 1.0 - fixedWeight(point, now, direction);
     if (distanceRGB(warped, textureLod(realA, uv(source), 0.0).rgb) < 0.012)
-      trust *= 1.0 - screenDetail(source, warped, direction);
+      trust *= 1.0 - fixedWeight(source, warped, direction);
   }
   return mix(now, warped, trust);
 }

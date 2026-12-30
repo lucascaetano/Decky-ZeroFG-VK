@@ -1,75 +1,79 @@
-# ZeroFG para Steam Deck a 60 Hz · v0.6.0-deck.11
+# ZeroFG no Steam Deck a 60 Hz · v0.6.0-deck.12
 
-[Atualizar pelo Decky](README.md#como-atualizar-pelo-decky) · [Pesquisa e referências](PESQUISA-FRAMEGEN.md) · [Diagnósticos no PC](receiver/LEIA-ME.md)
+**O alvo é 60 FPS com prioridade para o real. Ainda não há medição de botão até a tela no Trails.** A previsão usa dois quadros anteriores e não acrescenta uma nova leitura do controle. Em 30 FPS reais, o jogo recebe um quadro novo a cada 33,3 ms. Na tela de 60 Hz, uma atualização leva 16,7 ms. A fase da leitura de entrada, o tempo do jogo, a fila, o compositor e o painel determinam quanto tempo o jogador espera. Não dá para afirmar que o conjunto fica abaixo de 80 ms.
 
-**Tempo do botão até a tela abaixo de 80 ms ainda não confirmado.** As medições abaixo usam uma cena sintética, simulação e um PC. Não há medição do Trails no Steam Deck nesta versão. A 30 FPS o jogo produz um quadro a cada 33,33 ms. A previsão intermediária não inclui uma nova leitura dos controles.
+## O que entrou e como testar
 
-## O que mudou
+| Mudança em relação à [.11](https://github.com/lucascaetano/Decky-ZeroFG-VK/blob/v0.6.0-deck.11/VALIDACAO.md) | Critério de verificação |
+|---|---|
+| Cópias por erro separadas das previsões | Em falha induzida após a aquisição, 180 reais em ordem e 167 repetições. Zero previsões e zero amostras do estimador de custo. |
+| Nível intermediário e recuperação da grade | Testes unitários com pressão, folga, espera no driver, telemetria ausente e cancelamento. A troca exige ausência de uso da grade antiga e previsão disponível na nova. Custo de memória e promoção sustentada no Deck ainda precisam de teste. |
+| Busca com metade das amostras no primeiro refinamento dos pares curtos | Teste analítico dos 32 pontos, normalização, variação de brilho e segundo passo completo. Comparação de imagens abaixo. |
+| Máscara temporal, brilho nas bordas e desempate com cinco pontos | Pares reais idênticos como entrada da cena sintética, inversão de sentido, fios e traço fixo. As verificações unitárias de transparência e sombra usam valores sintéticos. Ainda falta filmar texto semitransparente e giro de câmera no jogo. |
+| Relação entre previsão e próximo real | Testes de ordem dos eventos, ausência de aquisição, entrega após atraso, perfis por FPS e validação dos [relatórios](receiver/LEIA-ME.md). Limiar de espera de 2 ms. Nenhum bloqueio de geração baseado apenas nessa associação. |
+| Corte antes da busca | A troca de cena mantém o último real. Os passes consultam a decisão na GPU, sem leitura no processador. |
+| Dois níveis de luminância por despacho | Comparação do filtro separado e fundido, bordas e reutilização. O primeiro nível permanece separado. |
+| Escrita direta em RGBA8 | Em superfície virtual sem janela, 30 de 30 previsões por janela final escritas diretamente. O X11 da VM usou a cópia normal. Suporte do Trails no SteamOS ainda desconhecido. |
+| Cache local de pipelines | Driver simulado verificou criação, gravação e rejeição de dados inválidos. Na VM o Mesa não gerou arquivo reutilizável. Nenhum ganho de inicialização presumido. |
+| Menu do Steam | Vinte ciclos com eventos simulados e teste do xprop no Xvfb. Com sinal de menu na camada, 360 reais em ordem, saída 60 → 30 → 60 e retomada após expiração. |
+| Tempo de fila opcional | Testes de negociação, IDs, domínio de relógio e fila limitada com funções Vulkan simuladas. Não houve confirmação de suporte a `VK_EXT_present_timing` no aparelho. |
 
-- O envio do quadro real continua em primeiro lugar. Para testar se a fila está limitando o jogo, a camada exige seis intervalos seguidos de 30,5 a 35,7 ms. Em cada um, uma aquisição bem-sucedida com geração pendente precisa ter esperado pelo menos um quinto do intervalo. Consultas de prazo zero não acionam o teste.
-- A próxima previsão viável é omitida uma vez, sem tomar outra imagem e sem acumular dívida. A primeira amostra é descartada. Para registrar recuperação, cada um dos dois intervalos seguintes precisa ficar mais de 3 ms abaixo da referência. A espera para repetir começa em 3 segundos e dobra até 60 se não houver reação. Ocasionalmente uma mudança de cena pode explicar a recuperação. A sondagem custa um quadro gerado quando não há ganho.
-- O cálculo de prazo roda em paralelo à decisão. Estima a duração entre o retorno do real e a conclusão observada da previsão pelas últimas dez amostras, a partir de quatro, com um desvio padrão e 0,25 ms de margem. Zera o histórico após inatividade. Conta atrasos, acertos e falsos alertas. Os alertas ficam apenas no diagnóstico. Continuam valendo a proteção anterior contra sobrecarga e o descarte de um prazo já expirado.
-- A composição evita trabalho em regiões lentas ou imóveis com uma margem de cinco pixels. A busca densa do motor continua disponível antes da composição. Em particular, a .11 não desliga o fluxo óptico de uma região com base em um pixel imóvel. O refinamento curto da .9 continua em pares estáveis perto de 30.
-- O status separa aquisição, espera pelos dois bloqueios de apresentação, duração da chamada sintética e atraso ao enviá-la. Mede aproximadamente uma em oito previsões com quatro timestamps de GPU. As etapas incluem preparação, busca e composição até a saída. Não representam tempos exclusivos de cada shader. A leitura reaproveita a conclusão já aguardada pela camada. Sem suporte ou sem amostras válidas, a análise omite os tempos.
-- As faixas de FPS são determinadas pela média de cada janela de status. O receptor relata a parcela de janelas com confirmação de apresentação e fase estável. A medição da fila nessa rotina cobre apresentações da camada, excluindo repasses nativos diretos. A confirmação do driver pode diferir da mudança física de um pixel.
+As otimizações de busca dependem do caminho de GPU compatível. A variante anterior pode ser usada na compilação com `ZFG_DECK_NO_CHECKER`, `ZFG_DECK_NO_EARLY_CUT` ou `ZFG_DECK_NO_FUSION` em `df_context.cc`. A criação de pipelines possui recuo para o caminho comum. A [pesquisa que motivou a versão](PESQUISA-FRAMEGEN-11.md) detalha as fontes.
 
-## GPU do PC
+## Custo na GPU do PC
 
-[Doze passagens em 1152×720](validacao/radeon-60-v11.csv), ordem .10, .11, .11, .10 por perfil. Foram 420 quadros reais por passagem, analisando 300 centrais. O jogo de teste usou 30 fixos, 30 com oscilação e mudanças entre 30 e 59. A tela simulada foi usada no primeiro e no último perfil. O perfil oscilante ficou sem confirmação de exibição. O ensaio usou uma Radeon RX 7800 XT, uma adaptação Win32 local da camada e timestamps Vulkan. Não inclui Proton, Gamescope, upscale, consumo do Deck ou rotinas do Trails.
+[Doze passagens a 1152×720](validacao/radeon-60-v12.csv) em uma Radeon RX 7800 XT, com adaptação de teste Win32 do aplicativo e da camada Vulkan. Para cada carga, a ordem foi .11, .12, .12, .11. Cada passagem teve 420 quadros reais e 300 analisados. Somente as cenas de 30 fixos e de transições entre 30 e 59 tiveram confirmação de tela simulada. A cena oscilante a 30 ficou sem essa confirmação. Todos os números da tabela são médias de duas passagens por versão.
 
-| Média das seis passagens por versão | .10 | .11 |
-|---|---:|---:|
-| FPS enviados | 59,74 | 59,99 |
-| Mediana de geração na GPU | 0,1763 ms | 0,1719 ms |
-| p95 de retorno do real ao concluir a chamada do driver | 0,1815 ms | 0,1815 ms |
-| p95 da chamada na camada | 0,3525 ms | 0,3600 ms |
+| Carga | Versão | Envios/s | Mediana GPU (ms) | p95 da camada (ms) | p95 entre envios (ms) |
+|---|---|---:|---:|---:|---:|
+| 30 fixos | .11 | 59,999 | 0,17140 | 0,422 | 17,712 |
+| 30 fixos | .12 | 60,009 | 0,16685 | 0,398 | 17,604 |
+| 30 com oscilação | .11 | 59,998 | 0,17155 | 0,400 | 18,114 |
+| 30 com oscilação | .12 | 60,000 | 0,16550 | 0,364 | 18,379 |
+| 30 a 59 | .11 | 58,955 | 0,17175 | 0,450 | 20,569 |
+| 30 a 59 | .12 | 59,477 | 0,16460 | 0,416 | 20,200 |
 
-A diferença de 0,0044 ms na geração é pequena. O p95 da chamada completa subiu 0,0075 ms em média. O primeiro ensaio da .10 acumulou nove intervalos sem atualização simulada, o segundo de 30 fixos não teve nenhum. A dispersão e as duas repetições por cenário não sustentam uma promessa de menor latência.
+O analisador rejeitou a primeira coleta da última passagem .11 por encontrar um arquivo de cancelamento de uma execução anterior. A passagem foi repetida em uma pasta nova. Não houve alteração no teste de sequência.
+
+As pequenas diferenças de GPU e de envio ao driver não demonstram menor latência física. Com 30 fixos, o p95 de entrada na camada até a tela **simulada** variou de 11,33 a 19,54 ms na .11 e de 19,59 a 20,31 ms na .12. O resultado depende da fase do relógio. Não inclui a leitura do botão, a simulação do jogo, o render do Trails, o Proton, o Gamescope, o upscale ou o painel do Deck.
 
 ## Qualidade por região
 
-A cena de 640×360 inclui uma caixa texturizada, seis fios com um pixel de espessura e um traço fixo sobre o movimento. O jogo se move oito pixels por quadro real. Só depois de gerar a previsão, o teste calcula uma imagem independente a meia etapa, 16,67 ms à frente em movimento uniforme. Na inversão, a referência prolonga a última direção conhecida. O teste mede o deslocamento proposto, não a capacidade de adivinhar uma ação futura.
+A [cena de referência](bench/reference.py) de 640×360 avança oito pixels por quadro. A referência prolonga a última direção conhecida por meia etapa. Para reduzir o efeito da captura, o relógio de teste foi desacelerado oito vezes. A comparação usa apenas pares únicos de entrada comuns. Os valores representam erro absoluto médio por canal de 0 a 255, seguido do pior erro médio de um par.
 
-| Região | Pares únicos idênticos | Erro médio .10 | Erro médio .11 |
+| Região | Pares | .11 média / pior | .12 média / pior |
 |---|---:|---:|---:|
-| Traço de texto fixo | 21 | 0 | 0 |
-| Fios | 20 | 0,7597 | 0,7425 |
-| Borda dianteira | 20 | 1,9049 | 1,8743 |
-| Fundo revelado | 20 | 4,7265 | 4,6888 |
-| Corte de câmera | 1 | 0 | 0 |
+| Traço fixo | 21 | 0 / 0 | 0 / 0 |
+| Fios | 20 | 0,7953 / 1,2111 | 0,7183 / 1,2611 |
+| Contorno dianteiro | 20 | 1,8871 / 2,7178 | 1,9400 / 2,8314 |
+| Fundo revelado | 20 | 4,7235 / 6,3068 | 4,7670 / 6,2197 |
+| Corte | 1 | 0 / 0 | 0 / 0 |
 
-Erro absoluto por canal RGB de 0 a 255 na Radeon. O pior par de borda passou de 2,6705 para 2,8295 e o de fios de 1,2111 para 1,3167. Ainda são possíveis rastros e falhas em fontes de baixo contraste. Um corte observado é insuficiente para generalizar. A coleta de imagens usou o relógio de teste oito vezes mais lento para acomodar a cópia dos pixels, separada dos ensaios de tempo. Somente imagens da cena artificial entraram nessa análise.
+O primeiro protótipo prendia a borda traseira de superfícies uniformes. O erro médio no fundo revelado chegava a 79,37. A correção exige contraste local persistente para a máscara influenciar a cor. A .12 final preservou o traço e o corte, melhorou a média dos fios e piorou ligeiramente a média do contorno e do fundo. Na variante de controle sem amostragem alternada, o pior contorno teve erro 3,3220 e o pior fundo 6,8939. A versão publicada mantém a amostragem alternada.
 
-Para reproduzir, use `python3 bench/reference.py --prepare /tmp/reference.cpp`. Compile a cópia no lugar de `layer/tests/test_game.cpp` com o diretório de testes nos includes, preservando o restante da configuração de testes. Execute com `--motion-test --fps 30 --frames 94 --size 640x360 --no-catch-up`, `ZEROFG_DUMP_PAIR=1`, `ZEROFG_TEST_TIME_SCALE=8`, `ZEROFG_FAKE_HZ=60` e `ZEROFG_DUMP` em pastas separadas. Ative o perfil Deck, Real primeiro e a tela de teste. Use `python3 bench/reference.py --score pasta11 --match pasta10` e inverta os argumentos. O script usa o hash dos dois reais para excluir pares repetidos ou ausentes.
+## Cadência e integração
 
-## Simulação
+- O [replay](bench/replay.cpp) reproduziu as 120 linhas da versão deck.8 tanto no [ensaio padrão](validacao/replay-60-v8.csv) quanto no [estresse](validacao/stress-60-v8.csv). Os [48 casos de pressão](validacao/pressure-60-v11.csv) também permanecem iguais aos da .11. Eles conferem a política de cadência, não o custo dos shaders.
+- Unidades C++ e 11 cenários simulados de criação de dispositivo passaram. O script de compilação reproduziu os sete cabeçalhos de shader e o link dos mesmos objetos gerou os mesmos binários. A biblioteca Linux x86-64 de produção tem SHA-256 `92078907d6abc2dfb799e50add69e9a899d4b97d70055c94807322f96943b6a0`.
+- O Linux passou em 79 testes Python do plugin. Dez verificações de movimento e busca, 21 testes Node e a verificação de tipos passaram. O teste local TLS validou o esquema 3 e as projeções 2 e 1. O receptor empacotado também foi testado.
+- A instalação do ZIP em usuário comum e a atualização .11 → .12 na VM preservaram dois perfis, DXVK, upscale automático e coleta desligada. O painel compilado da .11, em uma ponte Decky simulada, verificou a versão e o hash, bloqueou o pedido durante a partida e solicitou confirmação com o jogo fechado. A instalação no Deck físico depende da confirmação do usuário.
 
-O [replay padrão](validacao/replay-60-v8.csv) e o [de estresse](validacao/stress-60-v8.csv) reproduziram as 240 linhas a 60 Hz da referência deck.8 com os cabeçalhos .10 e .11. Eles exercitam o relógio de saída, sem medir a nova classificação de blocos ou as esperas de aquisição.
+### Linux virtualizado
 
-[Quarenta e oito casos adicionais](validacao/pressure-60-v11.csv) variam a geração entre 8, 12, 16 e 20 ms. Incluem retorno lento do driver, perda intermitente de confirmação, limite fixo, fila recuperável e transições de 30 a 59 FPS. Cada linha representa 1.800 quadros reais incluindo aquecimento. A coluna `guard` liga a nova lógica, preservando o mesmo agendador.
+A [matriz final](validacao/linux-60-v12.csv) passou nos oito cenários com 1.686 pares verificados em Debian, Xvfb, lavapipe e validação Khronos 1.4.370. Foram dois segundos de máquina por segundo simulado. No teste de inversão, as duas bordas avançaram quatro pixels para um movimento de oito pixels e recuaram quatro na volta. No teste de produção a 30 FPS, sete janelas finais seguidas ficaram em 60 envios/s.
 
-- Com 30 estáveis e geração de 8, 12 ou 16 ms, foram 59,85 envios/s, incluindo aquecimento, com e sem a nova lógica. Nenhuma sonda foi acionada. Com 20 ms constantes, a proteção de sobrecarga reduziu a saída a 31,45 envios/s nos dois casos.
-- Com uma espera de 8,5 ms e um limite fixo a 30, houve cinco sondagens e zero recuperações em um minuto com GPU de 8 ms. A saída passou de 59,85 para 59,77. O modelo recuperável assume por construção que a primeira sonda libera o jogo para 40 FPS. Esse modelo valida o contador e a reação da camada, sem prever os FPS do Trails.
-- Com 16 ms de GPU e bloqueios do driver, 238 das 1.549 previsões avaliáveis terminaram depois do prazo. O estimador sinalizou as 238 nesse cenário determinístico. A frequência de erros em jogos precisa ser medida.
+O [teste portátil da .12](validacao/portatil-60-v12.csv) com o ZIP final durou 36 segundos a 480×270 com FPS variáveis, sem desacelerar o relógio. Abaixo estão as 33 janelas após as duas primeiras de aquecimento. A mesma VM executou os controles da .11. Os tempos mostram a mediana dos p95 por janela, considerando só aquelas com amostras de etapa para a busca.
 
-Compile com `c++ -std=c++20 -O2 -Ilayer/src bench/pressure.cpp -o /tmp/pressure` e execute `/tmp/pressure`. Para o ensaio anterior, troque `pressure` por `replay` e rode sem argumentos e com `--stress`.
+| Versão | Mediana reais → envios/s | Camada | Busca | Pausas por GPU | Extras pulados |
+|---|---:|---:|---:|---:|---:|
+| [.11 A](validacao/controle-11a-v12.csv) | 39,2 → 60 | 0,467 ms | 7,168 ms | 1 | 1 |
+| [.11 B](validacao/controle-11b-v12.csv) | 39,2 → 60 | 0,469 ms | 10,894 ms | 1 | 4 |
+| .12 | 39,2 → 60 | 0,477 ms | 8,265 ms | 1 | 2 |
 
-## Integração
-
-A [matriz Linux](validacao/linux-60-v11.csv) passou nos 18 cenários finais em máquina virtual, com Xvfb, Mesa lavapipe, validação Khronos 1.4.370 e relógio de teste. Os 4.048 pares finais não apresentaram inversão da ordem real/previsão nem divergência no cálculo do prazo. Isso não significa que a GPU sempre concluiu o trabalho a tempo. Nas últimas janelas dos 18 casos, houve 401 previsões avaliadas, 35 conclusões tardias identificadas, um falso alarme e nenhum atraso sem aviso.
-
-O CSV conserva as 21 execuções. Dois testes iniciais de recuperação não injetaram o pico porque o simulador esperava um buffer de exatamente dois timestamps. O simulador passou a aceitar dois e quatro, com a mesma carga simulada. As repetições tiveram uma pausa e uma troca de grade cada, terminando em 30 → 60 e 44 → 59,7 FPS. Uma passagem extra a 30 FPS com cache aquecido também terminou em 60. Para reproduzir os totais, use a maior tentativa por cenário.
-
-Em outro ensaio na Radeon, o aplicativo de teste adquiriu a próxima imagem antes de esperar o próximo intervalo. O driver simulado reservou a imagem do gerador e reteve a do jogo por 9 ms. Em 207 quadros reais, o limite fixo a 30 gerou duas sondagens, sem falsa recuperação. Quando o aplicativo foi programado para recuperar 40 FPS após a liberação da fila, a camada registrou uma sondagem e uma recuperação. Bloquear também a imagem do gerador acionou a proteção por falta de imagens. A sondagem exige que a geração esteja funcionando.
-
-Os testes unitários C++, os três testes de regiões, os 72 testes Python no Linux, a verificação de tipos e os 21 testes Node passaram. Foram exercitados os módulos empacotados, com 17 testes de relatórios, e as combinações Deck .10 com receptor .11, Deck .11 com receptor .10 e ambos .11 por TLS local. A transferência detalhada usa lotes limitados a 32 KiB. O pareamento na rede física ainda precisa de teste.
-
-O painel compilado da .10 foi exercitado com uma ponte Decky simulada. A busca manual e a automática pedem confirmação para o ZIP da .11 com o SHA-256 correspondente, conferem novamente o lançamento e impedem a instalação durante o jogo. O teste não executa uma instalação física no Deck.
-
-O [teste portátil Linux](validacao/portatil-60-v11.csv) executou a biblioteca de produção por 36 segundos a 480×270, sem desacelerar o relógio e sem confirmações do monitor físico. A primeira janela incluiu a compilação a frio. Descartando as duas primeiras, as 34 restantes tiveram medianas de 39,1 FPS reais e 60 enviados, com saída de 57 a 60,5, sem pausa ou salto registrado. A mediana dos p95 da chamada na camada foi 0,382 ms. O estimador avaliou 612 previsões, identificou 254 atrasos, deixou passar oito e gerou 50 falsos alarmes. Esse segundo resultado é um motivo para manter os alertas em observação.
-
-O pacote instalado em ambiente limpo atingiu 30 reais e 60 enviados após o aquecimento. O teste de atualização .10 → .11 preservou os perfis e manteve a coleta desligada. Também passaram a exportação de diagnóstico e a desinstalação.
+A .12 registrou 1.271 reais diretos e 567 previsões. Dessas, 195 selecionaram o refinamento intermediário e 45 o curto. A camada vinculou 341 previsões atrasadas e 225 no prazo à próxima aquisição e ao envio do real seguinte. Nenhuma dessas aquisições atingiu 2 ms. Os resultados não justificam cortar previsões apenas por atraso no prazo interno. A variação entre os controles é grande demais para concluir que a busca ficou mais rápida na VM. Estes resultados não medem consumo ou desempenho da APU.
 
 ## Comparação no Trails
 
-Use o mesmo trecho em 60 Hz com 1152×720, FSR confirmado, mesma potência e mesma configuração de fila. Compare duas passagens de cada versão, em ordem .10, .11, .11, .10. Separe quedas breves, trechos sustentados perto de 30 e recuperação até 55–59 FPS. Observe textos, bordas, intervalos longos, FPS reais e os [resumos por faixa](receiver/LEIA-ME.md). Para medir a meta de 80 ms, filme o botão e a tela juntos com câmera rápida. A 240 quadros/s cada intervalo corresponde a 4,17 ms. Repita em pontos de ação equivalentes e compare a mediana e o p95. Não some percentis de etapas distintas.
+Use o mesmo percurso a 60 Hz, em 1152×720, com FSR confirmado e as mesmas opções de potência e fila. Compare .11, .12, .12 e .11. Separe trechos sustentados em 30, transições por 33–40 e recuperação para 55–59. Confira texto e bordas com a câmera em movimento. Se optar pelos relatórios, observe `diagnostics.sequence` na faixa `28to33` e compare quantidades de pares, espera e tempos do real seguinte.
+
+Para avaliar os 80 ms, filme o botão e a região de resposta da tela juntos. A 240 quadros por segundo, cada intervalo equivale a 4,17 ms. Repita a mesma ação, separe a mediana e o p95 e anote os FPS reais. Uma média abaixo do alvo pode esconder atrasos maiores em algumas ações.

@@ -28,6 +28,46 @@ static int g_failed = 0;
     }                                          \
   } while (0)
 
+#include "test_timing.cpp"
+
+static void TestDeck12() {
+  DeckQuality q;
+  EXPECT(q.Iterations(true, true, false) == 2, "stable 30");
+  for (int i = 0; i < 200; ++i) q.Sample(0, 30000000, false);
+  EXPECT(q.Iterations(false, true, false) == 4, "ignore CPU and missing timestamps");
+  for (int i = 0; i < 5; ++i) q.Sample(12000000, 12000000, false);
+  EXPECT(q.Iterations(false, true, false) == 3 && q.Iterations(false, false, false) == 4, "medium only when stable");
+  EXPECT(q.Iterations(true, true, true) == 4, "never double reduce");
+  for (int i = 0; i < 48; ++i) q.Sample(6000000, 8000000, false);
+  EXPECT(q.Iterations(false, true, false) == 4, "restore refinement");
+  for (int i = 0; i < 239; ++i) q.Sample(5000000, 9000000, true);
+  EXPECT(!q.Ready(), "hysteresis");
+  q.Sample(5000000, 16000000, true);
+  q.Sample(5000000, 9000000, true);
+  EXPECT(!q.Ready(), "no grid upgrade on thin margins");
+  for (int i = 0; i < 239; ++i) q.Sample(5000000, 9000000, true);
+  EXPECT(q.Ready(), "upgrade with headroom");
+  q.Pressure();
+  EXPECT(!q.Ready(), "cancel on pressure");
+  DeckSequence sequence;
+  DeckSequence::Results res;
+  sequence.Begin(1);
+  sequence.Acquire(1000, 2100000);
+  sequence.Begin(33000000);
+  sequence.Done(1, true);
+  sequence.Sent(33000000, 35000000, res);
+  sequence.Done(33000000, false);
+  sequence.Acquire(35000001, 30000);
+  sequence.Begin(66000000);
+  sequence.Sent(66000000, 66300000, res);
+  EXPECT(res.late.pairs == 1 && res.late.waits == 1 && res.late.submit.TakeP95Ms() == 2, "late followed by stall");
+  EXPECT(res.ontime.pairs == 1 && res.ontime.waits == 0, "on-time followed by no stall");
+  sequence.Done(66000000, true);
+  sequence.Begin(99000000);
+  sequence.Sent(99000000, 99300000, res);
+  EXPECT(res.late.pairs == 1, "ignore absent acquisition");
+}
+
 // What the probe says of a display of `hz` with a game that renders `fps`, when the times are read `noise_ms` off.
 static double Probe(double hz, double fps, double noise_ms, uint32_t seed) {
   std::mt19937 random(seed);
@@ -1106,6 +1146,8 @@ static void TestDeckBudget() {
 }
 
 int main() {
+  TestDeckTiming();
+  TestDeck12();
   TestDeckBudget();
   TestContinuousSearch();
   TestDisplayLead();

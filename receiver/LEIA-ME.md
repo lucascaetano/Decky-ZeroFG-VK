@@ -13,9 +13,19 @@ Em outro computador, extraia o ZIP do receptor para uma pasta pessoal fora da nu
 
 O PC consulta o endereço informado a cada 45 segundos. Com vários relatórios pendentes, busca até quatro de cada vez. Para evitar mudanças de IP, prefira uma reserva DHCP no roteador. Se o endereço mudar, aguarde o fim dos envios antes de mudar de rede, desfaça o pareamento e repita as etapas. Separação entre clientes Wi-Fi, outra sub-rede ou bloqueio de conexões no Deck podem impedir o pareamento.
 
-## Atualizar o receptor da .10
+## Atualizar o receptor
 
-Pare o receptor conforme as instruções abaixo. Extraia os arquivos do ZIP do receptor .11 na mesma pasta, mantendo `dados` e os atalhos. Remova o arquivo de parada que criou e reinicie o receptor. A atualização pelo Decky é independente. O receptor .11 continua aceitando dados da .10 e o receptor .10 ainda pode retirar o resumo básico. Um relatório já retirado pelo receptor antigo não volta à fila para ganhar os campos adicionais.
+Pare o receptor conforme as instruções abaixo. Extraia os arquivos do ZIP do receptor .12 na mesma pasta, mantendo `dados` e os atalhos. Remova o arquivo de parada que criou e reinicie o receptor. A atualização pelo Decky é independente. O receptor .12 lê as versões anteriores. O receptor .11 ainda recebe as métricas que conhece e o da .10 continua recebendo o resumo básico. Um relatório já retirado pelo receptor antigo não volta à fila para ganhar os campos adicionais.
+
+## Sequências da .12
+
+Em `dados/resumo.json`, procure a versão, `by_fps`, a faixa (por exemplo `28to33`), `diagnostics` e `sequence`. A faixa descreve os FPS da janela observada. Uma previsão concluída após o horário planejado de envio entra no grupo `late`. As demais entram em `ontime`. Só há par se a camada observou também uma aquisição com prazo positivo e o envio do próximo real na geração ativa, sem intervalo superior a 50 ms.
+
+- Compare `late_wait_pct` e `ontime_wait_pct` junto com o número de pares. Uma espera significa que a aquisição seguinte levou ao menos 2 ms. O agrupamento mostra associação. A causa pode estar no próprio jogo ou no compositor.
+- Os p95 de envio do real seguinte usam a entrada dele na camada como origem. O fim das operações de fila (`queue_end_p95_ms`) só aparece se houver amostras da extensão Vulkan. Nenhum desses tempos mede a resposta do botão até o pixel.
+- `repeated_frames` contabiliza cópias por erro depois da reserva de imagem. `direct_rgba_frames` conta previsões com escrita direta. `short_frames` e `medium_frames` indicam a seleção de dois e três passos. O motor ainda pode exigir busca completa se o histórico não puder ser reutilizado.
+
+As versões anteriores recebem uma projeção validada dos dados. Só saem do Deck contagens e tempos agregados em campos conhecidos.
 
 ## Diagnóstico da .11
 

@@ -68,6 +68,36 @@ def compose(a, b):
 
 
 class MotionRegions(unittest.TestCase):
+    def test_mask_needs_local_contrast_and_a_matching_real(self):
+        self.assertIn("edge <= 0.0", SHADER)
+        self.assertIn("pc.c.w == 0", SHADER)
+        self.assertIn("cells[w*h + cell.y*w + cell.x]", SHADER)
+
+        def hold(prev, curr, neighbours, weight):
+            if abs(prev - curr) >= 0.012:
+                return False
+            contrast = max(min(abs(curr-a), abs(curr-b)) for a, b in neighbours)
+            return contrast > 0.22 and weight >= 0.96
+
+        # Solid body with the same colour in both real frames. The edge
+        # exists only in B. A high cell weight must not pin the silhouette.
+        self.assertFalse(hold(0.91, 0.91, [(0.91, 0.91), (0.91, 0.20)], 1))
+        # A fixed translucent stroke over slowly moving scenery.
+        self.assertTrue(hold(0.60, 0.61, [(0.32, 0.35), (0.40, 0.42)], 1))
+        # A fade or a shadow crossing the stroke breaks agreement.
+        self.assertFalse(hold(0.55, 0.61, [(0.29, 0.31)], 1))
+
+    def test_cross_and_guidance_ambiguity(self):
+        self.assertIn("crossError(point, candidate) + 0.025", SHADER)
+        self.assertIn("total > 0.18", SHADER)
+        # Similar luminance along the two tracks in a pan. Break ties
+        # in favour of the shorter motion, including around a rotation.
+        def replace(current, candidate):
+            return sum(current) > sum(candidate) + 0.025
+
+        self.assertFalse(replace([0.04] * 5, [0.036] * 5))
+        self.assertTrue(replace([0, 0.3, 0.2, 0.1, 0.1], [0.04] * 5))
+
     def test_flow_footprint(self):
         # Check each axis independently. Their Cartesian product contains
         # every bilinear tap, including clamped probes on partial tiles.

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "swapchain.h"
+#include "pipeline_cache.h"
 #ifdef ZFGL_DUMP
 #include "../tests/test_clock.h"
 #endif
@@ -83,6 +84,10 @@ Swapchain::Swapchain(Device& device, VkSwapchainKHR handle, const VkSwapchainCre
       feedback_(SwapchainFeedback(device.feedback, info.flags)),
       copy_output_(engine_format_ != info.imageFormat),
       config_(std::move(config)) {
+  direct_storage_ = info.imageFormat == VK_FORMAT_R8G8B8A8_UNORM &&
+                    !(info.flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) &&
+                    (info.imageUsage & VK_IMAGE_USAGE_STORAGE_BIT);
+  timing_.Init(device_, handle_, info.flags);
   uint32_t count = 0;
   device_.GetSwapchainImagesKHR(device_.handle, handle_, &count, nullptr);
   std::vector<VkImage> images(count);
@@ -194,6 +199,15 @@ bool Swapchain::CreateResources(Queue& queue) {
   }
   for (TargetImage& target : targets_) {
     if (device_.CreateSemaphore(dev, &semaphore, nullptr, &target.present_ready) != VK_SUCCESS) return false;
+    if (deck_enabled_ && !engine_compat_ && direct_storage_) {
+      VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+      view.image = target.image;
+      view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      view.format = VK_FORMAT_R8G8B8A8_UNORM;
+      view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+      if (device_.CreateImageView(dev, &view, nullptr, &target.output_view) != VK_SUCCESS)
+        target.output_view = VK_NULL_HANDLE;
+    }
   }
   constexpr VkImageUsageFlags kUsage =
       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -218,6 +232,8 @@ Swapchain::EngineBuild Swapchain::CreateEngine(bool compat, uint32_t contexts, b
   if (std::getenv("ZEROFG_TEST_NO_PREDICTION")) info.enable_prediction = false;
 #endif
   info.reduce_flow = reduced_flow;
+  DeckCache cache;
+  if (deck && !compat) info.deck_cache = cache.Open(device_);
   info.capabilities = device_.caps;
   info.frame_context_count = contexts;
   EngineBuild build;
@@ -225,11 +241,13 @@ Swapchain::EngineBuild Swapchain::CreateEngine(bool compat, uint32_t contexts, b
   for (const auto backend : {zerofg::Backend::kAuto, zerofg::Backend::kCompat}) {
     if (compat && backend == zerofg::Backend::kAuto) continue;
     info.backend = backend;
+    info.deck_rgba = deck && direct_storage_ && backend == zerofg::Backend::kAuto;
     build.engine = zerofg::Interpolator::Create(info, &build.status);
     if (build.engine) build.status = build.engine->Resize(extent_.width, extent_.height, engine_format_, engine_format_);
     if (build.engine && build.status == zerofg::Status::kSuccess) {
       build.backend = backend == zerofg::Backend::kAuto ? "auto" : "compat";
       build.reduced_flow = reduced_flow;
+      cache.Save();
       break;
     }
     build.engine.reset();
@@ -309,7 +327,60 @@ void Swapchain::BuildDeckEngine(bool reduced_flow) {
   });
 }
 
+// Promotion is speculative. Keep using the working reduced engine during
+// compilation. Swap only between pairs with no GPU work still referencing it.
+void Swapchain::TryRestoreGrid(uint64_t now, bool eligible) {
+  if (restoration_.joinable()) {
+    if (!restore_ready_.load()) return;
+    eligible = eligible && restoring_ && restored_.engine && restored_.engine->CanPredict();
+    if (eligible) {
+      {
+        std::unique_lock lock(job_mutex_, std::try_to_lock);
+        if (!lock || pending_) return;
+      }
+      for (const Slot& s : slots_)
+        if (s.fence_owner == FenceOwner::kGame &&
+            device_.WaitForFences(device_.handle, 1, &s.fence, VK_TRUE, 0) != VK_SUCCESS) return;
+    }
+    restoration_.join();
+    if (!restoring_) return;
+    restoring_ = false;
+    auto old = std::move(restored_.engine);
+    if (eligible && old) {
+      engine_.swap(old);
+      backend_ = restored_.backend;
+      reduced_flow_ = tried_reduced_flow_ = false;
+      next_context_ = 0;
+      ForgetPair();
+      std::lock_guard lock(pace_mutex_);
+      quality_ = {};
+      budget_ = {};
+      Log("deck: full motion grid restored");
+    }
+    if (old) {
+      restore_ready_ = false;
+      restoration_ = std::thread([this, old = std::move(old)]() mutable {
+        old.reset();
+        restore_ready_ = true;
+      });
+    }
+    return;
+  }
+  if (!eligible || now < restore_after_ns_) return;
+  restore_after_ns_ = now + 60000000000ull;
+  restoring_ = true;
+  restore_ready_ = false;
+  restoration_ = std::thread([this, compat = engine_compat_, contexts = context_count_] {
+    restored_ = CreateEngine(compat, contexts, true, false);
+    restore_ready_ = true;
+  });
+}
+
 void Swapchain::DestroyResources() {
+  if (restoration_.joinable()) restoration_.join();
+  restored_ = {};
+  restoring_ = false;
+  restore_after_ns_ = 0;
   if (builder_.joinable()) builder_.join();
   prepared_ = {};
   backend_ = "none";
@@ -334,6 +405,8 @@ void Swapchain::DestroyResources() {
     slot = {};
   }
   for (TargetImage& target : targets_) {
+    if (target.output_view) device_.DestroyImageView(dev, target.output_view, nullptr);
+    target.output_view = VK_NULL_HANDLE;
     device_.DestroySemaphore(dev, target.present_ready, nullptr);
     target.present_ready = VK_NULL_HANDLE;
   }
@@ -387,7 +460,9 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
   const bool wanted = !retired_ && !yielded_ && settings.enabled && last_result_.load() >= 0;
   const bool deck = wanted && settings.deck_60;
   const bool automatic = wanted && !deck && settings.automatic;
-  if (deck != deck_enabled_) {
+  const bool menu = deck && settings.menu_until_ns > arrived && settings.menu_until_ns - arrived <= 2000000000;
+  if (deck != deck_enabled_ || menu != menu_) {
+    menu_ = menu;
     Flush();
     ForgetPair();
     deck_enabled_ = deck;
@@ -398,14 +473,19 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
     std::lock_guard<std::mutex> lock(pace_mutex_);
     deck_ = {};
     budget_ = {};
+    sequence_ = {};
+    quality_ = {};
     ClearDeckSamples();
     probe_.Stop();
     probed_for_ = -1;
     measured_hz_ = 0;
   }
   probing_ = false;
-  bool reduce_flow = false, pace_fills = false;
-  if (deck) {
+  bool reduce_flow = false, pace_fills = false, restore = false;
+  if (menu) {
+    settings.multiplier = 1;
+    settings.fps_cap = 0;
+  } else if (deck) {
     // Follow Gamescope, without injecting random probe delays into the game. Start
     // natively and defer engine allocation until the game actually needs a fill.
     std::lock_guard<std::mutex> lock(pace_mutex_);
@@ -413,7 +493,10 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
     // pipeline failed to build, preserve the original native cutoff.
     const bool matching = engine_ && queue_ == &queue && slot_count_ == kDeckSlots && settings.compat == engine_compat_;
     const bool real_first = settings.predict_30 && (!matching || engine_->CanPredict());
+    sequence_.Begin(arrived);
     const auto mode = deck_.Observe(arrived, settings.refresh_hz, real_first);
+    if (mode == DeckPacer::Mode::kBusy) quality_.Pressure();
+    restore = matching && reduced_flow_ && mode == DeckPacer::Mode::kFill && quality_.Ready();
     pace_fills = real_first && settings.refresh_hz >= 59 && settings.refresh_hz <= 60 &&
                  mode == DeckPacer::Mode::kFill;
     if (budget_.Observe(arrived, pace_fills)) ++samples_.recovery_hits;
@@ -432,6 +515,7 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
       settings.fps_cap = probing_ ? 0 : tuner_.mode().cap;
     }
   }
+  if (restore || restoration_.joinable()) TryRestoreGrid(arrived, restore);
   const bool generate = wanted && settings.Active() && EnsureEngine(queue, settings);
   if (deck && builder_.joinable()) settings.multiplier = 1;
   const bool native = (deck || automatic) && !settings.Active();
@@ -638,6 +722,7 @@ zerofg::InlinePacer::Plan Swapchain::PlanPair(const Settings& settings, uint64_t
     }
     job.ahead = times.ahead;
     job.short_search = times.short_search && !reduced_flow_;
+    job.iterations = quality_.Iterations(job.short_search, times.stable, reduced_flow_);
     direct = times.direct;
     zerofg::InlinePacer::Plan plan;
     if (times.generated_ns) plan.outputs[plan.count++] = {times.generated_ns, 0.5f, false};
@@ -985,13 +1070,19 @@ void Swapchain::RecordOutputs(Slot& slot, Job& job, const std::array<float, kMax
     TargetImage& target = targets_[job.outputs[i].image];
     barriers(kAll, kAll, {Barrier(target.image, 0, VK_ACCESS_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, kGeneral)});
     const auto render = [&](const zerofg::Image& out) {
+#ifdef ZFGL_DUMP
+      if (job.ahead > 0 && std::getenv("ZEROFG_TEST_REPEAT")) return zerofg::Status::kUnsupported;
+#endif
       if (job.ahead > 0)
-        return engine_->Predict(cmd, next_context_, a, b, job.ahead, out, job.short_search,
+        return engine_->Predict(cmd, next_context_, a, b, job.ahead, out, job.iterations,
                                 job.profile_stages ? job.timestamps : VK_NULL_HANDLE, device_.CmdWriteTimestamp);
       return engine_->Interpolate(cmd, next_context_, a, b, phases[i], out);
     };
     zerofg::Status status;
-    if (copy_output_) {
+    if (job.ahead > 0 && target.output_view && engine_->DirectPrediction()) {
+      status = render(describe(target.image, target.output_view, kGeneral, VK_IMAGE_USAGE_STORAGE_BIT));
+      job.outputs[i].direct_rgba = status == zerofg::Status::kSuccess;
+    } else if (copy_output_) {
       barriers(kAll, kAll, {Barrier(staging_.image, 0, VK_ACCESS_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, kGeneral)});
       const VkImageUsageFlags usage = engine_format_ != unorm_format_ ? VK_IMAGE_USAGE_STORAGE_BIT : VK_IMAGE_USAGE_TRANSFER_DST_BIT;
       status = render(describe(staging_.image, staging_.view, kGeneral, usage));
@@ -1001,6 +1092,7 @@ void Swapchain::RecordOutputs(Slot& slot, Job& job, const std::array<float, kMax
     }
     next_context_ = (next_context_ + 1) % context_count_;
     const bool ok = status == zerofg::Status::kSuccess;
+    job.outputs[i].repeated = !ok;
     if (!ok) {
       job.profile_stages = false;
       ++skipped_count_;
@@ -1184,6 +1276,21 @@ void Swapchain::ReportStatus(const Settings& settings, uint64_t now, const char*
       status.budget_risks = std::exchange(samples_.budget_risks, 0);
       status.budget_late = std::exchange(samples_.budget_late, 0);
       status.budget_hits = std::exchange(samples_.budget_hits, 0);
+      status.repeated = std::exchange(samples_.repeated, 0);
+      status.rgba = std::exchange(samples_.rgba, 0);
+      status.medium = std::exchange(samples_.medium, 0);
+      status.short_levels = std::exchange(samples_.short_levels, 0);
+      status.timed = std::exchange(samples_.timed, 0);
+      status.queue_end = samples_.queue_end.TakeP95Ms();
+      status.repeat_driver = samples_.repeat_driver.TakeP95Ms();
+      status.repeat_gpu = samples_.repeat_gpu.TakeP95Ms();
+      status.menu = menu_;
+      status.late_pairs = std::exchange(samples_.next.late.pairs, 0);
+      status.late_waits = std::exchange(samples_.next.late.waits, 0);
+      status.late_submit = samples_.next.late.submit.TakeP95Ms();
+      status.ontime_pairs = std::exchange(samples_.next.ontime.pairs, 0);
+      status.ontime_waits = std::exchange(samples_.next.ontime.waits, 0);
+      status.ontime_submit = samples_.next.ontime.submit.TakeP95Ms();
     }
   }
   if (*status.deck_pressure && status.deck_pressure != last_pressure_) {
@@ -1303,8 +1410,10 @@ void Swapchain::FenceLoop() {
         }
       }
       std::lock_guard<std::mutex> lock(pace_mutex_);
-      readiness_.ObserveCompleted(job.issue_ns, std::min(job.done_ns, job.issue_ns + kSlowestNs));
-      if (job.deck_60 && job.fills) {
+      const bool repeated = job.deck_60 && job.fills && job.outputs[0].repeated;
+      if (repeated && gpu_ns) samples_.repeat_gpu.Add(gpu_ns);
+      if (!repeated) readiness_.ObserveCompleted(job.issue_ns, std::min(job.done_ns, job.issue_ns + kSlowestNs));
+      if (job.deck_60 && job.fills && !repeated) {
         if (gpu_ns) generation_delays_.Add(gpu_ns);
         if (pyramid && search && compose && pyramid + search + compose <= gpu_ns + 3) {
           samples_.pyramid.Add(pyramid);
@@ -1314,6 +1423,8 @@ void Swapchain::FenceLoop() {
         }
         if (job.prediction_start_ns) {
           budget_.Completed(job.prediction_start_ns, job.done_ns);
+          sequence_.Done(job.issue_ns, job.done_ns > job.outputs[0].show_ns);
+          quality_.Sample(gpu_ns, job.done_ns - job.issue_ns, job.reduced_flow);
           if (job.risk != DeckBudget::Risk::kUnknown) {
             const bool risk = job.risk == DeckBudget::Risk::kLate;
             const bool late = job.done_ns > job.outputs[0].show_ns;
@@ -1369,9 +1480,12 @@ uint64_t Swapchain::PresentJob(const Job& job) {
     if (job.probe_delay_ns) SleepUntilNs(job.done_ns + job.probe_delay_ns);
     const void* chain = nullptr;
     uint64_t id = output.real && job.has_id ? job.id : 0;
-    if (feedback_ == Feedback::kLayer) id = ++layer_present_id_;
+    DeckTiming::Request timing;
+    if (job.deck_60 && !job.has_id && !job.has_id2) timing_.Attach(timing, chain, layer_present_id_);
+    if (timing.id) id = timing.id;
+    else if (feedback_ == Feedback::kLayer) id = ++layer_present_id_;
     VkPresentIdKHR present_id{VK_STRUCTURE_TYPE_PRESENT_ID_KHR, nullptr, 1, &id};
-    if (id) chain = &present_id;
+    if (id && !timing.id) chain = &present_id;
     VkPresentId2KHR present_id2{VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR, chain, 1, &job.id2};
     if (output.real && job.has_id2) chain = &present_id2;
     VkSwapchainPresentFenceInfoEXT present_fence{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT, chain, 1,
@@ -1388,14 +1502,23 @@ uint64_t Swapchain::PresentJob(const Job& job) {
     info.pSwapchains = &handle_;
     info.pImageIndices = &output.image;
     const uint64_t queued = job.deck_60 ? NowNs() : 0;
-    uint64_t started;
+    uint64_t started, ended, queue_end = 0;
     VkResult result;
     {
-      std::scoped_lock lock(swapchain_mutex_, job.queue->mutex);
+      std::unique_lock swap_lock(swapchain_mutex_, std::defer_lock);
+      std::unique_lock queue_lock(job.queue->mutex, std::defer_lock);
+      std::lock(swap_lock, queue_lock);
       started = NowNs();
       result = device_.QueuePresentKHR(job.queue->handle, &info);
+      ended = NowNs();
+      queue_lock.unlock();
+      // vkGetPastPresentationTimingEXT also requires exclusive host
+      // access to the swapchain. It never needs to keep the queue locked.
+      if (job.deck_60 && timing_.Active()) {
+        std::unique_lock observer(timing_query_, std::try_to_lock);
+        queue_end = timing_.Collect(timing, result, started, ended, observer.owns_lock());
+      }
     }
-    const uint64_t ended = NowNs();
     if (output.real) real_sent = started;
     NoteResult(result);
     if (output.real && (job.has_id || job.has_id2)) {
@@ -1413,7 +1536,11 @@ uint64_t Swapchain::PresentJob(const Job& job) {
       deck_.Submitted(started);
       samples_.queue_lock.Add(started - queued);
       ++samples_.queue_samples;
-      if (!output.real) {
+      if (queue_end) { samples_.queue_end.Add(queue_end); ++samples_.timed; }
+      if (output.repeated) {
+        ++samples_.repeated;
+        samples_.repeat_driver.Add(ended - started);
+      } else if (!output.real) {
         samples_.synthetic_driver.Add(ended - started);
         samples_.synthetic_late.Add(output.show_ns && started > output.show_ns ? started - output.show_ns : 0);
         ++samples_.synthetic_samples;
@@ -1426,7 +1553,11 @@ uint64_t Swapchain::PresentJob(const Job& job) {
         // populations overstates holding on fractional real-first runs.
         hold_delays_.Add(job.done_ns ? started - job.done_ns : 0);
         deck_.Returned(job.issue_ns, ended);
-      } else if (job.ahead > 0) {
+        sequence_.Sent(job.issue_ns, started, samples_.next);
+      } else if (job.ahead > 0 && !output.repeated) {
+        samples_.rgba += output.direct_rgba;
+        samples_.medium += job.iterations == 3;
+        samples_.short_levels += job.iterations == 2;
         ++predicted_frames_;
       }
     }
@@ -1443,6 +1574,7 @@ uint64_t Swapchain::PresentJob(const Job& job) {
 }
 
 VkResult Swapchain::WaitUntilShown(uint64_t id) {
+  std::lock_guard observer(timing_query_);
   constexpr uint64_t kTimeoutNs = 100000000;
   if (feedback_ != Feedback::kGame2) return device_.WaitForPresentKHR(device_.handle, handle_, id, kTimeoutNs);
   const VkPresentWait2InfoKHR info{VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, nullptr, id, kTimeoutNs};

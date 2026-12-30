@@ -1,0 +1,495 @@
+diff --git a/shaders/df/df_cam.comp b/shaders/df/df_cam.comp
+index 90c18bf..766e10f 100644
+--- a/shaders/df/df_cam.comp
++++ b/shaders/df/df_cam.comp
+@@ -12,6 +12,8 @@ layout(local_size_x = 64) in;
+ shared vec2 cam_sum[64];
+
+ void main() {
++  // The cut dispatch completed before the camera pass. This test is uniform.
++  if (pc.b.x != 0 && c_cut != 0) return;
+   const int side = 2 * DF_CAM_R + 1;
+   int idx = int(gl_WorkGroupID.x);
+   int dx = idx % side - DF_CAM_R, dy = idx / side - DF_CAM_R;
+diff --git a/shaders/df/df_common.glsl b/shaders/df/df_common.glsl
+index 58df4e2..4af5118 100644
+--- a/shaders/df/df_common.glsl
++++ b/shaders/df/df_common.glsl
+@@ -27,8 +27,14 @@ layout(binding = 13) uniform sampler2D realA;
+ layout(binding = 14) uniform sampler2D realB;
+ layout(binding = 15) uniform sampler2D flowT0;
+ layout(binding = 16) uniform sampler2D flowT1;
++#ifdef DECK_DOWN
++// Down has no flow writes. The same two storage-image slots can hold the next mip.
++layout(binding = 17, r16f) uniform writeonly image2D flowO0;
++layout(binding = 18, r16f) uniform writeonly image2D flowO1;
++#else
+ layout(binding = 17, rgba16f) uniform writeonly image2D flowO0;   // rg: the flow; b: its own Real's luma at that texel (the guide of full_flow_g)
+ layout(binding = 18, rgba16f) uniform writeonly image2D flowO1;
++#endif
+
+ // The mobile patch search (df_patch_t): per level, I0's luma and its central differences packed (T, gx, gy) in an RGBA16F texture per Real
+ // (df_grad writes them through the storage views), so a patch pixel costs one fetch instead of five.
+diff --git a/shaders/df/df_dense.comp b/shaders/df/df_dense.comp
+index 040dd78..9621482 100644
+--- a/shaders/df/df_dense.comp
++++ b/shaders/df/df_dense.comp
+@@ -18,6 +18,13 @@ void main() {
+   bool zd = pc.c.z != 0;
+   int d = DF_DIR;
+   int fo = pc.b.z + (zd ? d * w * h : 0), pb = zd ? d * nx * ny : 0;
++  if ((pc.c.z & 2) != 0 && c_cut != 0) {
++    // No motion survives a cut. A subsequent pair may reuse B's pyramid,
++    // but its temporal candidate must be stationary, never pre-cut flow.
++    flow[fo + y * w + x] = vec2(0.0);
++    if (pc.c.y != 0) store_flow_t(d, x, y, vec2(0.0));
++    return;
++  }
+   bool i0b = d != 0, i1b = !i0b;
+   float a0 = tex_at(i0b, x, y);
+   vec2 su = vec2(0.0);
+diff --git a/shaders/df/df_down.comp b/shaders/df/df_down.comp
+index 29855b9..841b1c4 100644
+--- a/shaders/df/df_down.comp
++++ b/shaders/df/df_down.comp
+@@ -13,6 +13,7 @@
+ // in the cache its bilinear taps just filled), the workgroup's 8 x 8 = 4 x 4 cells reduce in shared memory, and each cell's run, weight
+ // and estimator hold go to dens[] (binding 7): [0, n) the runs (as floats), [n, 2 n) w4, [2 n, 3 n) the hold, [3 n, 3 n + 8) the rule's
+ // numbers (bias, d, gx, gy, run, sat, run*low-d, gate; the host writes them). Features as rule_fit.py --no-e (see df_context.cc).
++#define DECK_DOWN
+ #include "df_common.glsl"
+ layout(local_size_x = 8, local_size_y = 8) in;
+
+@@ -78,7 +79,56 @@ void hud_cells(int x, int y, bool inside) {
+   dens[2 * nc + i] = clamp((w4 - lo) / max(1.0 - lo, 1e-3), 0.0, 1.0);   // the estimator's hold (df_common.glsl hud_hold)
+ }
+
++// Join two interior pyramid levels without changing their centres or the
++// [1 2 1] filter. Keep level 1 separate for Real sampling and HUD reduction.
++// A 16x16 tile emits 8x8 lower samples centred at even fine coordinates.
++// They touch its left/top neighbours, but never its right/bottom neighbours.
++shared uint fineTile[17 * 17];
++
++float fineValue(ivec2 p, bool side) {
++  vec2 f = vec2(p * 2) - 0.5;
++  float sum = 0.0;
++  for (int j = 0; j < 2; ++j)
++    for (int i = 0; i < 2; ++i) sum += tex_bil(side, f.x + float(i), f.y + float(j));
++  return sum * 0.25;
++}
++
++vec2 fineRow(int k) {
++  return (unpackHalf2x16(fineTile[k - 1]) + 2.0 * unpackHalf2x16(fineTile[k]) +
++          unpackHalf2x16(fineTile[k + 1])) * 0.25;
++}
++
++void deckPair() {
++  const bool both = (DF_OPTS & 2) == 0;
++  ivec2 origin = ivec2(gl_WorkGroupID.xy) * 16;
++  for (int k = int(gl_LocalInvocationIndex); k < 17 * 17; k += 64) {
++    ivec2 local = ivec2(k % 17, k / 17) - 1;
++    ivec2 p = origin + local;
++    ivec2 tap = clamp(p, ivec2(0), pc.a.xy - 1);
++    vec2 luma = vec2(0.0, fineValue(tap, true));
++    if (both) luma.x = fineValue(tap, false);
++    // Preserve the intermediate half precision of the two-dispatch path.
++    fineTile[k] = packHalf2x16(luma);
++    if (all(greaterThanEqual(local, ivec2(0))) && all(lessThan(p, pc.a.xy))) {
++      if (both) imageStore(outA, p, vec4(luma.x));
++      imageStore(outB, p, vec4(luma.y));
++    }
++  }
++  barrier();
++  ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
++  if (any(greaterThanEqual(dst, pc.c.zw))) return;
++  ivec2 center = 2 * ivec2(gl_LocalInvocationID.xy) + 1;
++  int m = center.y * 17 + center.x;
++  vec2 lower = (fineRow(m - 17) + 2.0 * fineRow(m) + fineRow(m + 17)) * 0.25;
++  if (both) imageStore(flowO0, dst, vec4(lower.x));
++  imageStore(flowO1, dst, vec4(lower.y));
++}
++
+ void main() {
++  if (pc.c.z != 0) {
++    deckPair();
++    return;
++  }
+   int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+   const bool inside = x < pc.a.x && y < pc.a.y;
+   if (pc.c.x == 2 && pc.c.y != 0) hud_cells(x, y, inside);   // uniform: the first level with the rule on
+diff --git a/shaders/df/df_patch_q.comp b/shaders/df/df_patch_q.comp
+index 778e558..a1eaec7 100644
+--- a/shaders/df/df_patch_q.comp
++++ b/shaders/df/df_patch_q.comp
+@@ -53,6 +53,7 @@ float start_cost(bool i1b, int bx, int by, vec2 u, float T[NPX], float W[NPX]) {
+ }
+
+ void main() {
++  if ((pc.c.z & 2) != 0 && c_cut != 0) return;
+   int nx = pc.b.x, ny = pc.b.y;
+   uint lane = gl_SubgroupInvocationID & (LANES - 1u);
+   int p = int(gl_WorkGroupID.x) * int(64u / LANES) + int(gl_LocalInvocationID.x / LANES);
+@@ -163,16 +164,39 @@ void main() {
+     float ixx = hs.z / det, ixy = -hs.y / det, iyy = hs.x / det;
+     for (int it = 0; it < pc.c.y; ++it) {
+       vec4 sb = vec4(0.0);
+-      for (int q = 0; q < NPX; ++q) {
+-        float e = tex_bil(i1b, float(bx + q % BW) + u.x, float(by + q / BW) + u.y) - T[q];
+-        sb += W[q] * vec4(ax[q] * e, ay[q] * e, 0.0, 0.0);
++      // One proposal on alternating pixels. The Hessian, second step and
++      // acceptance test still cover all 64. A sparse flat sample cannot
++      // finish the search early. Only a contiguous finest-level pair opts in.
++      const bool sparse = (pc.c.z & 4) != 0 && pc.c.y == 2 && it == 0;
++      if (sparse) {
++        // All lane origins are even. Positions (0,2,5,7) in a 4x2 lane
++        // give exactly 32 samples per patch. Remove the checker subset's
++        // own DC residual so a uniform brightness jump does not move it.
++        vec4 grad = vec4(0.0);
++        for (int k = 0; k < NPX; k += 2) {
++          int q = k + k / BW;
++          float e = tex_bil(i1b, float(bx + q % BW) + u.x, float(by + q / BW) + u.y) - T[q];
++          sb += W[q] * vec4(ax[q] * e, ay[q] * e, e, 1.0);
++          grad.xy += W[q] * vec2(ax[q], ay[q]);
++        }
++        vec4 chk = sum_group(sb);
++        sb.xy = 2.0 * (sb.xy - grad.xy * (chk.z / max(chk.w, 1e-6)));
++      } else {
++        for (int q = 0; q < NPX; ++q) {
++          float e = tex_bil(i1b, float(bx + q % BW) + u.x, float(by + q / BW) + u.y) - T[q];
++          sb += W[q] * vec4(ax[q] * e, ay[q] * e, 0.0, 0.0);
++        }
+       }
+       vec4 b = sum_group(sb);
+       vec2 du = vec2(ixx * b.x + ixy * b.y, ixy * b.x + iyy * b.y);
+       vec2 nu = u - du;
+-      if (abs(nu.x - u0.x) > 16.0 || abs(nu.y - u0.y) > 16.0) { u = u0; break; }
++      if (abs(nu.x - u0.x) > 16.0 || abs(nu.y - u0.y) > 16.0) {
++        u = u0;
++        if (sparse) continue;
++        break;
++      }
+       u = nu;
+-      if (dot(du, du) < 1e-4) break;
++      if (!sparse && dot(du, du) < 1e-4) break;
+     }
+     vec4 sd = vec4(0.0);
+     for (int q = 0; q < NPX; ++q) {
+diff --git a/shaders/df/df_up.comp b/shaders/df/df_up.comp
+index 9c8512c..deed95c 100644
+--- a/shaders/df/df_up.comp
++++ b/shaders/df/df_up.comp
+@@ -6,6 +6,7 @@
+ layout(local_size_x = 8, local_size_y = 8) in;
+
+ void main() {
++  if (pc.c.y != 0 && c_cut != 0) return;
+   int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+   if (x >= pc.a.x || y >= pc.a.y) return;
+   int i = y * pc.a.x + x;
+diff --git a/src/df/df_context.cc b/src/df/df_context.cc
+index e82e595..048d9b1 100644
+--- a/src/df/df_context.cc
++++ b/src/df/df_context.cc
+@@ -41,6 +41,11 @@
+ #define ZFG_DF_ALT_STEP 1
+ #endif
+ #endif
++#include "deck_df_cam.h"
++#include "deck_df_dense.h"
++#include "deck_df_down.h"
++#include "deck_df_patch_q8.h"
++#include "deck_df_up.h"
+ #include "df_cam.h"
+ #include "df_cut.h"
+ #include "df_dense.h"
+@@ -302,7 +307,17 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
+     PlanLevels();
+
+     Status status = CreateWorkingResources();
+-    if (status == Status::kSuccess) status = CreatePasses();
++    if (status == Status::kSuccess) {
++      deck_search_ = enable_prediction_ && product_ && use_quad_;
++      status = CreatePasses();
++      // The optional search must not prevent interpolation on a driver
++      // rejecting one of the larger workgroup or descriptor layouts.
++      if (deck_search_ && status != Status::kSuccess) {
++        for (Pass& pass : passes_) DestroyPass(&pass);
++        deck_search_ = false;
++        status = CreatePasses();
++      }
++    }
+     if (status != Status::kSuccess) {
+       DestroyWorking();
+       return status;
+@@ -562,7 +577,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
+       status = buffer->Create(vulkan_, dispatch_, size, storage);
+       if (status != Status::kSuccess) return status;
+     }
+-    status = clean_.Create(vulkan_, dispatch_, 64 + VkDeviceSize(Groups(PictureW(), 16)) * Groups(PictureH(), 16) * 2 * 4, storage | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
++    status = clean_.Create(vulkan_, dispatch_, 88 + VkDeviceSize(Groups(PictureW(), 16)) * Groups(PictureH(), 16) * 2 * 4, storage | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+     if (status != Status::kSuccess) return status;
+     // 1.2.1: the halo disguise's decision per 4 x 4 block (v, applies), from df_halo to the cleanup.
+     status = halo_.Create(vulkan_, dispatch_, (ProductOpts() & 512) != 0 ? VkDeviceSize(Groups(PictureW(), 4)) * Groups(PictureH(), 4) * 3 * 4 : 4, storage);
+@@ -705,26 +720,32 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
+     const uint32_t sets = uint32_t(levels_.size()) * (retain_pyramid_ ? 2u : 1u);
+     const VkDescriptorType kSampler = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+     const VkDescriptorType kImage = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+-    const uint32_t* patch_code = use_quad_ ? zerofg_df_patch_q8_spv : use_subgroup_ ? zerofg_df_patch_sg_spv : zerofg_df_patch_wg_spv;
+-    const size_t patch_bytes = use_quad_ ? sizeof(zerofg_df_patch_q8_spv)
++    const uint32_t* patch_code = deck_search_ ? deck_df_patch_q8_spv : use_quad_ ? zerofg_df_patch_q8_spv : use_subgroup_ ? zerofg_df_patch_sg_spv : zerofg_df_patch_wg_spv;
++    const size_t patch_bytes = deck_search_ ? sizeof(deck_df_patch_q8_spv) : use_quad_ ? sizeof(zerofg_df_patch_q8_spv)
+                                : use_subgroup_ ? sizeof(zerofg_df_patch_sg_spv) : sizeof(zerofg_df_patch_wg_spv);
+     // Known when a pipeline is built: the direction (the eight-patch search and the densification, one pipeline each), the final pass's form (the texture form, the sharp colour, the compact words, the output written here
+     // and the cleanup only around doubts), the densification's weight exponent, the listed cleanup.
+     const int final_opts = FinalOpts();
+     const bool ok =
+         MakePass(&passes_[uint32_t(Stage::kCrop)], zerofg_rc3_crop_spv, sizeof(zerofg_rc3_crop_spv), {kSampler, kImage}, 24, 2 * frame_contexts_) &&
+-        MakePass(&passes_[uint32_t(Stage::kDown)], zerofg_df_down_spv, sizeof(zerofg_df_down_spv), DfBindings(false), 64, sets * frame_contexts_) &&
+-        (!retain_pyramid_ || MakePass(&passes_[uint32_t(Stage::kDownB)], zerofg_df_down_spv, sizeof(zerofg_df_down_spv), DfBindings(false), 64, sets * frame_contexts_, 0, 2)) &&
+-        MakePass(&passes_[uint32_t(Stage::kUp)], zerofg_df_up_spv, sizeof(zerofg_df_up_spv), DfBindings(false), 64, 1) &&
++        MakePass(&passes_[uint32_t(Stage::kDown)], deck_search_ ? deck_df_down_spv : zerofg_df_down_spv,
++                 deck_search_ ? sizeof(deck_df_down_spv) : sizeof(zerofg_df_down_spv), DfBindings(false), 64, sets * frame_contexts_) &&
++        (!retain_pyramid_ || MakePass(&passes_[uint32_t(Stage::kDownB)], deck_search_ ? deck_df_down_spv : zerofg_df_down_spv,
++                 deck_search_ ? sizeof(deck_df_down_spv) : sizeof(zerofg_df_down_spv), DfBindings(false), 64, sets * frame_contexts_, 0, 2)) &&
++        MakePass(&passes_[uint32_t(Stage::kUp)], deck_search_ ? deck_df_up_spv : zerofg_df_up_spv,
++                 deck_search_ ? sizeof(deck_df_up_spv) : sizeof(zerofg_df_up_spv), DfBindings(false, deck_search_), 64, 1) &&
+         MakePass(&passes_[uint32_t(Stage::kPatch)], patch_code, patch_bytes, DfBindings(false, true), 64, sets, 0) &&
+         (!use_quad_ || MakePass(&passes_[uint32_t(Stage::kPatch1)], patch_code, patch_bytes, DfBindings(false, true), 64, sets, 1)) &&
+-        MakePass(&passes_[uint32_t(Stage::kDense)], zerofg_df_dense_spv, sizeof(zerofg_df_dense_spv), DfBindings(false), 64, sets, 0, ZFG_DF_DENSE_K) &&
+-        MakePass(&passes_[uint32_t(Stage::kDense1)], zerofg_df_dense_spv, sizeof(zerofg_df_dense_spv), DfBindings(false), 64, sets, 1, ZFG_DF_DENSE_K) &&
++        MakePass(&passes_[uint32_t(Stage::kDense)], deck_search_ ? deck_df_dense_spv : zerofg_df_dense_spv,
++                 deck_search_ ? sizeof(deck_df_dense_spv) : sizeof(zerofg_df_dense_spv), DfBindings(false, deck_search_), 64, sets, 0, ZFG_DF_DENSE_K) &&
++        MakePass(&passes_[uint32_t(Stage::kDense1)], deck_search_ ? deck_df_dense_spv : zerofg_df_dense_spv,
++                 deck_search_ ? sizeof(deck_df_dense_spv) : sizeof(zerofg_df_dense_spv), DfBindings(false, deck_search_), 64, sets, 1, ZFG_DF_DENSE_K) &&
+         MakePass(&passes_[uint32_t(Stage::kFinal)], zerofg_df_final_spv, sizeof(zerofg_df_final_spv), DfBindings(true, true), 64, frame_contexts_, 0, final_opts) &&
+         MakePass(&passes_[uint32_t(Stage::kClean)], zerofg_df_clean_t_spv, sizeof(zerofg_df_clean_t_spv), DfBindings(true, true), 64, frame_contexts_, 0, 1) &&
+         MakePass(&passes_[uint32_t(Stage::kCList)], zerofg_df_clist_spv, sizeof(zerofg_df_clist_spv), DfBindings(false, true), 64, 1) &&
+         MakePass(&passes_[uint32_t(Stage::kCut)], zerofg_df_cut_spv, sizeof(zerofg_df_cut_spv), DfBindings(false, true), 64, sets) &&
+-        MakePass(&passes_[uint32_t(Stage::kCam)], zerofg_df_cam_spv, sizeof(zerofg_df_cam_spv), DfBindings(false, true), 64, sets) &&
++        MakePass(&passes_[uint32_t(Stage::kCam)], deck_search_ ? deck_df_cam_spv : zerofg_df_cam_spv,
++                 deck_search_ ? sizeof(deck_df_cam_spv) : sizeof(zerofg_df_cam_spv), DfBindings(false, true), 64, sets) &&
+         MakePass(&passes_[uint32_t(Stage::kHalo)], zerofg_df_halo_spv, sizeof(zerofg_df_halo_spv), DfBindings(false, true), 64, frame_contexts_)
+ #ifdef ZFG_DF_ALT_PASS
+         && MakePass(&passes_[uint32_t(Stage::kAlt)], zerofg_df_alt_spv, sizeof(zerofg_df_alt_spv), DfBindings(false), 64, 1)
+@@ -804,8 +825,16 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
+         BindStorageImage(stage, set, 12, PyramidBank(1u - a_bank, level).view());
+         BindSampled(stage, set, 15, flow_image_[0].view(), general);
+         BindSampled(stage, set, 16, flow_image_[1].view(), general);
+-        BindStorageImage(stage, set, 17, flow_image_[0].view());
+-        BindStorageImage(stage, set, 18, flow_image_[1].view());
++        if (deck_search_ && (stage == Stage::kDown || stage == Stage::kDownB)) {
++          // The optional second output follows the SAME physical bank as
++          // the first. An unpaired last level never accesses these slots.
++          const uint32_t next = level + 1 < levels_.size() ? level + 1 : 0;
++          BindStorageImage(stage, set, 17, PyramidBank(a_bank, next).view());
++          BindStorageImage(stage, set, 18, PyramidBank(1u - a_bank, next).view());
++        } else {
++          BindStorageImage(stage, set, 17, flow_image_[0].view());
++          BindStorageImage(stage, set, 18, flow_image_[1].view());
++        }
+         // The Reals' bindings get valid placeholders until the first Interpolate writes them (passes that never read them keep these).
+         BindSampled(stage, set, 13, PyramidBank(a_bank, level).view(), general);
+         BindSampled(stage, set, 14, PyramidBank(1u - a_bank, level).view(), general);
+@@ -823,6 +852,9 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
+ #endif
+     for (Stage stage : {Stage::kCut, Stage::kCam, Stage::kPatch, Stage::kPatch1})
+       for (uint32_t set = 0; set < uint32_t(P(stage).sets.size()); ++set) BindBuffer(stage, set, 25, clean_);
++    if (deck_search_)
++      for (Stage stage : {Stage::kUp, Stage::kDense, Stage::kDense1})
++        for (uint32_t set = 0; set < uint32_t(P(stage).sets.size()); ++set) BindBuffer(stage, set, 25, clean_);
+     // RZ+ HUD hold: each pixel's run of pairs (shaders/df/df_final.comp, acc[]); the dummy elsewhere.
+     if (product_)
+       for (uint32_t set = 0; set < uint32_t(P(Stage::kFinal).sets.size()); ++set) BindBuffer(Stage::kFinal, set, 5, hud_runs_);
+@@ -919,6 +951,44 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
+     if (output_or_null) RecordPicturePart(cmd, *output_or_null, write_direct, flow);
+   }
+
++  bool EarlyDeckCut() const {
++#if defined(ZFG_DECK_NO_EARLY_CUT) || defined(ZFG_DF_ALT_PASS)
++    return false;
++#else
++    return deck_search_ && ahead_ > 0;
++#endif
++  }
++
++  void RecordCut(VkCommandBuffer cmd, bool first) {
++    (void)first;
++    uint32_t level = uint32_t(levels_.size()) - 1;
++    for (uint32_t k = 1; k < uint32_t(levels_.size()); ++k) {
++      if (levels_[k].w <= kCutLevelWidth) {
++        level = k;
++        break;
++      }
++    }
++    Push cut;
++    cut.a[0] = int32_t(levels_[level].w); cut.a[1] = int32_t(levels_[level].h);
++    cut.b[0] = kCutCorrelation;
++    Dispatch(cmd, Stage::kCut, PyramidSet(level), &cut, sizeof(cut), Groups(levels_[level].w, 8), Groups(levels_[level].h, 8));
++#if defined(ZFG_DF_ALT_PASS) && !defined(ZFG_DF_ALT_PATCH)
++    // Lab EDGE_CAND 6: the alternative motions beside the cut's first dispatch (both read only the pair's flow and pyramid), sharing its
++    // barrier: a pass of its own cost its barrier (~0.13 ms on the 840) more than its work. Once per pair.
++    if (first) {
++      const Level& F = levels_[finest_];
++      Push alt;
++      const uint32_t gw = Groups(F.w, ZFG_DF_ALT_STEP), gh = Groups(F.h, ZFG_DF_ALT_STEP);
++      alt.a[0] = int32_t(gw); alt.a[1] = int32_t(gh); alt.a[2] = (1 << finest_) * int32_t(PictureW() / width_);
++      Dispatch(cmd, Stage::kAlt, 0, &alt, sizeof(alt), Groups(gw, 8), Groups(gh, 8));
++    }
++#endif
++    ComputeBarrier(cmd);
++    cut.a[2] = 1;
++    Dispatch(cmd, Stage::kCut, PyramidSet(level), &cut, sizeof(cut), 1, 1);
++    ComputeBarrier(cmd);
++  }
++
+   // The pyramid and the flow: once per pair.
+   void RecordFlowPart(VkCommandBuffer cmd) {
+     const VkPipelineStageFlags2 kCompute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+@@ -929,8 +999,12 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
+       if (!pyramid_reuse_ || pyramid_a_ != 0) internal.push_back(pyr_a_[l].image());
+       if (!pyramid_reuse_ || pyramid_a_ != 1) internal.push_back(pyr_b_[l].image());
+     }
+-    internal.push_back(flow_image_[0].image());
+-    internal.push_back(flow_image_[1].image());
++    // Keep a known GENERAL layout when the search can read the previous
++    // vector field. Transitioning from UNDEFINED would discard the start.
++    if (!have_last_ || !starts_) {
++      internal.push_back(flow_image_[0].image());
++      internal.push_back(flow_image_[1].image());
++    }
+     for (VkImage image : internal) {
+       ImageBarrier(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, kCompute,
+                    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+@@ -959,7 +1033,22 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
+       q.c[0] = l == 1 ? 2 : 1;
+       if (l == 1 && HudRule() && rule_pair_ % kHudEvery == 0)   // the HUD rule's cells (df_down.comp)
+         q.c[1] = int32_t(RuleCellsW() | (RuleCellsH() << 16) | (kHudEvery << 28));
+-      Dispatch(cmd, pyramid_reuse_ ? Stage::kDownB : Stage::kDown, PyramidSet(uint32_t(l)), &q, sizeof(q), Groups(c.w, 8), Groups(c.h, 8));
++      const Stage down = pyramid_reuse_ ? Stage::kDownB : Stage::kDown;
++#ifndef ZFG_DECK_NO_FUSION
++      if (deck_search_ && ahead_ > 0 && l > 1 && l + 1 < levels_.size() && c.w >= 128 && c.h >= 64) {
++        // One 8x8 group writes 16x16 and 8x8. Both are available after
++        // the same barrier. Small/odd tails and incompatible paths retain
++        // the ordinary pass (the shader also clamps partial edge groups).
++        const Level& lower = levels_[l + 1];
++        q.c[2] = int32_t(lower.w);
++        q.c[3] = int32_t(lower.h);
++        Dispatch(cmd, down, PyramidSet(uint32_t(l)), &q, sizeof(q), Groups(lower.w, 8), Groups(lower.h, 8));
++        ++l;
++      } else
++#endif
++      {
++        Dispatch(cmd, down, PyramidSet(uint32_t(l)), &q, sizeof(q), Groups(c.w, 8), Groups(c.h, 8));
++      }
+       ComputeBarrier(cmd);
+     }
+     if (HudRule()) ++rule_pair_;
+@@ -967,11 +1056,15 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
+     // Coarse to fine: the starting flow, the patch search and the densification, both directions at once.
+     const int top = int(levels_.size()) - 1;
+     // RZ+: the camera's shift on the coarsest level (shaders/df/df_cam.comp), one group per candidate shift, into c_pad[0] of the cleanup
+-    // buffer, which the picture part zeroes only after the search has read it.
++    // buffer. The cut uses c_corr, c_cut and the first six c_words,
++    // disjoint from the camera's c_pad[0]. No readback to the game thread.
++    const bool early = EarlyDeckCut();
+     if (product_) {
+-      dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, 64, 0);
++      dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, early ? 88 : 64, 0);
+       MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, kCompute, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
++      if (early) RecordCut(cmd, true);
+       Push cam;
++      cam.b[0] = int32_t(early);
+       cam.a[0] = int32_t(levels_[size_t(top)].w); cam.a[1] = int32_t(levels_[size_t(top)].h);
+       cam.a[2] = HudExcludeWord(); cam.a[3] = 1 << top;   // the HUD rule's exclusion (0: off)
+       Dispatch(cmd, Stage::kCam, PyramidSet(uint32_t(top)), &cam, sizeof(cam), uint32_t(kCameraShifts), 1);
+@@ -986,6 +1079,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
+         up.b[0] = int32_t(C.w); up.b[1] = int32_t(C.h); up.b[2] = C.flow0; up.b[3] = C.flow1;
+       }
+       up.c[0] = l == top ? 1 : 0;
++      up.c[1] = int32_t(early);
+       Dispatch(cmd, Stage::kUp, 0, &up, sizeof(up), Groups(L.w, 8), Groups(L.h, 8));
+       ComputeBarrier(cmd);
+       Push patch;
+@@ -1010,6 +1104,13 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
+       // carried a thin wire in front of it (raycaster wires -1.6 dB); the coarse levels keep its reach (canonical_extreme +1.7).
+       if (product_ && l > int(finest_) + kCameraFineLevels) patch.c[3] = int32_t(levels_[size_t(top)].w);
+       if (use_quad_) {
++        // Bit 0 remains set for both directions. These flags are consumed
++        // only by the Deck variants. Never sample sparsely after a break.
++        if (early) patch.c[2] |= 2;
++#ifndef ZFG_DECK_NO_CHECKER
++        if (deck_search_ && ahead_ > 0 && have_last_ && pyramid_reuse_ &&
++            l == int(finest_) && patch.c[1] == 2) patch.c[2] |= 4;
++#endif
+         Dispatch(cmd, Stage::kPatch, PyramidSet(uint32_t(l)), &patch, sizeof(patch), (L.nx * L.ny + 7) / 8, 1);
+         Dispatch(cmd, Stage::kPatch1, PyramidSet(uint32_t(l)), &patch, sizeof(patch), (L.nx * L.ny + 7) / 8, 1);
+       } else {
+@@ -1019,7 +1120,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
+       Push dense;
+       dense.a[0] = int32_t(L.w); dense.a[1] = int32_t(L.h);
+       dense.b[0] = int32_t(L.nx); dense.b[1] = int32_t(L.ny); dense.b[2] = L.flow0; dense.b[3] = kPatch;
+-      dense.c[0] = kStride; dense.c[1] = l == int(finest_) ? 1 : 0; dense.c[2] = 1;
++      dense.c[0] = kStride; dense.c[1] = l == int(finest_) ? 1 : 0; dense.c[2] = early ? 3 : 1;
+       // The HUD rule's still layer (ZFG_DF_HUD_ZERO): on the finest level the held pixels' vectors go to zero (df_dense.comp).
+       if (l == int(finest_) && kHudZero && HudExcludeWord() != 0) {
+         const int32_t word = HudExcludeWord();
+@@ -1062,45 +1163,21 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
+     // the tile list nor the cleanup: the doubt marks the final pass still sets go nowhere.
+     const bool cleanup = (product_ || kBaseClean) && ahead_ == 0;
+     // The predictor reads the cut flag but does not write the midpoint tile list.
+-    if (cleanup || ahead_ > 0) {
++    const bool early = first && EarlyDeckCut();
++    if (!early && (cleanup || ahead_ > 0)) {
+       // Decky-ZeroFG-VK: the camera pass (or the last picture) wrote this buffer and the search read it.
+       MemoryBarrier(cmd, kCompute, VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+       const VkDeviceSize tiles = cleanup ? VkDeviceSize(Groups(PictureW(), 16)) * Groups(PictureH(), 16) * 4 : 0;
+-      dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, 64 + tiles, 0);
++      // The lit-pixel reduction uses c_words[0..5] even on prediction
++      // without a tile list, or a tiny image with fewer than six tiles.
++      dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, 64 + std::max<VkDeviceSize>(24, tiles), 0);
+       if (product_ && !hud_runs_zeroed_) {
+         dispatch_.cmd_fill_buffer(cmd, hud_runs_.buffer(), 0, VK_WHOLE_SIZE, 0);   // RZ+ HUD hold: every run starts at 0 pairs
+         hud_runs_zeroed_ = true;
+       }
+       MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, kCompute, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+     }
+-    if (product_) {
+-      uint32_t level = uint32_t(levels_.size()) - 1;
+-      for (uint32_t k = 1; k < uint32_t(levels_.size()); ++k) {
+-        if (levels_[k].w <= kCutLevelWidth) {
+-          level = k;
+-          break;
+-        }
+-      }
+-      Push cut;
+-      cut.a[0] = int32_t(levels_[level].w); cut.a[1] = int32_t(levels_[level].h);
+-      cut.b[0] = kCutCorrelation;
+-      Dispatch(cmd, Stage::kCut, PyramidSet(level), &cut, sizeof(cut), Groups(levels_[level].w, 8), Groups(levels_[level].h, 8));
+-#if defined(ZFG_DF_ALT_PASS) && !defined(ZFG_DF_ALT_PATCH)
+-      // Lab EDGE_CAND 6: the alternative motions beside the cut's first dispatch (both read only the pair's flow and pyramid), sharing its
+-      // barrier: a pass of its own cost its barrier (~0.13 ms on the 840) more than its work. Once per pair.
+-      if (first) {
+-        const Level& F = levels_[finest_];
+-        Push alt;
+-        const uint32_t gw = Groups(F.w, ZFG_DF_ALT_STEP), gh = Groups(F.h, ZFG_DF_ALT_STEP);
+-        alt.a[0] = int32_t(gw); alt.a[1] = int32_t(gh); alt.a[2] = (1 << finest_) * int32_t(PictureW() / width_);
+-        Dispatch(cmd, Stage::kAlt, 0, &alt, sizeof(alt), Groups(gw, 8), Groups(gh, 8));
+-      }
+-#endif
+-      ComputeBarrier(cmd);
+-      cut.a[2] = 1;
+-      Dispatch(cmd, Stage::kCut, PyramidSet(level), &cut, sizeof(cut), 1, 1);
+-      ComputeBarrier(cmd);
+-    }
++    if (product_ && !early) RecordCut(cmd, first);
+     // The middle picture (the texture form, the sharp colour, the compact words for the cleanup).
+     const Level& F = levels_[finest_];
+     Push fin;
+@@ -1243,6 +1320,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
+
+   bool initialized_ = false;
+   bool use_subgroup_ = false;
++  bool deck_search_ = false;
+   bool use_quad_ = false;
+   bool direct_output_ = false;
+   uint32_t width_ = 0, height_ = 0;

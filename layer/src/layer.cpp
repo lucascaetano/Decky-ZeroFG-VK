@@ -87,6 +87,10 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* info, 
   }
   instance->gipa = gipa;
   instance->api_version = api_version;
+  for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
+    if (!strcmp(info->ppEnabledExtensionNames[i], VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME))
+      instance->surface_caps2 = true;
+  }
 #define X(name) instance->name = PFN_vk##name(gipa(*out, "vk" #name));
   ZFGL_INSTANCE_FUNCTIONS(X)
 #undef X
@@ -135,9 +139,9 @@ bool HasExtension(const VkDeviceCreateInfo& info, const char* name) {
 
 std::vector<VkExtensionProperties> DeviceExtensions(const Instance& instance, VkPhysicalDevice physical) {
   uint32_t count = 0;
-  instance.EnumerateDeviceExtensionProperties(physical, nullptr, &count, nullptr);
+  if (instance.EnumerateDeviceExtensionProperties(physical, nullptr, &count, nullptr) != VK_SUCCESS || !count) return {};
   std::vector<VkExtensionProperties> list(count);
-  instance.EnumerateDeviceExtensionProperties(physical, nullptr, &count, list.data());
+  if (instance.EnumerateDeviceExtensionProperties(physical, nullptr, &count, list.data()) != VK_SUCCESS) return {};
   list.resize(count);
   return list;
 }
@@ -257,27 +261,62 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical, const VkD
     VkPhysicalDevicePresentIdFeaturesKHR add_id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
     VkPhysicalDevicePresentWaitFeaturesKHR add_wait{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
     add_id.presentId = add_wait.presentWait = VK_TRUE;
-    if (!app_id && !app_wait && !app_v1 && !app_v2 && has_id.presentId && has_wait.presentWait) {
-      const auto available = DeviceExtensions(*instance, physical);
-      const auto offers = [&](const char* name) {
-        return std::any_of(available.begin(), available.end(),
-                           [name](const VkExtensionProperties& e) { return strcmp(e.extensionName, name) == 0; });
-      };
-      if (offers(VK_KHR_PRESENT_ID_EXTENSION_NAME) && offers(VK_KHR_PRESENT_WAIT_EXTENSION_NAME)) {
-        extensions.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
-        extensions.push_back(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
-        add_id.pNext = const_cast<void*>(extra);
-        add_wait.pNext = &add_id;
-        extra = &add_wait;
-        device->feedback = Feedback::kLayer;
-      }
+    const bool own_ids = !app_id && !app_wait && !app_v1 && !app_v2 && !app_id2 && !app_wait2;
+    const auto available = own_ids ? DeviceExtensions(*instance, physical) : std::vector<VkExtensionProperties>{};
+    const auto offers = [&](const char* name, uint32_t revision = 1) {
+      return std::any_of(available.begin(), available.end(), [&](const VkExtensionProperties& e) {
+        return !strcmp(e.extensionName, name) && e.specVersion >= revision;
+      });
+    };
+    if (own_ids && has_id.presentId && has_wait.presentWait &&
+        offers(VK_KHR_PRESENT_ID_EXTENSION_NAME) && offers(VK_KHR_PRESENT_WAIT_EXTENSION_NAME)) {
+      extensions.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
+      extensions.push_back(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+      add_id.pNext = const_cast<void*>(extra);
+      add_wait.pNext = &add_id;
+      extra = &add_wait;
+      device->feedback = Feedback::kLayer;
     }
 
+    // Present IDs from v1 and v2 share a namespace. Never take it or a results queue from the game.
+    // Keep the ordinary frame-generation request intact for a retry without these optional features.
+    const auto ordinary_count = uint32_t(extensions.size());
+    const void* const ordinary_chain = extra;
+    VkPhysicalDevicePresentTimingFeaturesEXT timing{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT};
+    VkPhysicalDevicePresentId2FeaturesKHR id2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR, &timing};
+    if (own_ids && instance->surface_caps2 && instance->GetPhysicalDeviceSurfaceCapabilities2KHR &&
+        !HasExtension(*info, VK_EXT_PRESENT_TIMING_EXTENSION_NAME) &&
+        !HasExtension(*info, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) &&
+        !HasExtension(*info, VK_NV_LOW_LATENCY_2_EXTENSION_NAME) &&
+        !FindFeatures<VkPhysicalDevicePresentTimingFeaturesEXT>(
+            *info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT) &&
+        offers(VK_EXT_PRESENT_TIMING_EXTENSION_NAME, VK_EXT_PRESENT_TIMING_SPEC_VERSION) &&
+        offers(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && offers(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)) {
+      VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &id2};
+      instance->GetPhysicalDeviceFeatures2(physical, &supported);
+      if (id2.presentId2 && timing.presentTiming) {
+        timing.presentAtAbsoluteTime = timing.presentAtRelativeTime = VK_FALSE;
+        timing.pNext = const_cast<void*>(extra);
+        extra = &id2;
+        extensions.push_back(VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
+        if (!HasExtension(*info, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME))
+          extensions.push_back(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+        extensions.push_back(VK_EXT_PRESENT_TIMING_EXTENSION_NAME);
+        device->present_timing = true;
+      }
+    }
     raised.pNext = extra;
     raised.enabledExtensionCount = uint32_t(extensions.size());
     raised.ppEnabledExtensionNames = extensions.data();
     link->u.pLayerInfo = chain->pNext;
     result = create(physical, &raised, allocator, out);
+    if (result != VK_SUCCESS && device->present_timing) {
+      device->present_timing = false;
+      raised.pNext = ordinary_chain;
+      raised.enabledExtensionCount = ordinary_count;
+      link->u.pLayerInfo = chain->pNext;
+      result = create(physical, &raised, allocator, out);
+    }
     if (result != VK_SUCCESS) {
       device->capable = false;
       device->feedback = Feedback::kNone;
@@ -436,6 +475,15 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice handle, const VkSwapc
   raised.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
   ConfigWatcher config;
   const bool deck = config.Poll(NowNs()).deck_60;
+  const bool timed = deck && DeckTiming::Enable(*device, raised);
+  const auto transfer_usage = raised.imageUsage;
+  if (deck && info->imageFormat == VK_FORMAT_R8G8B8A8_UNORM &&
+      !(info->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) &&
+      (surface.supportedUsageFlags & VK_IMAGE_USAGE_STORAGE_BIT)) {
+    VkFormatProperties p{};
+    device->instance->GetPhysicalDeviceFormatProperties(device->physical, info->imageFormat, &p);
+    if (p.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) raised.imageUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
+  }
   raised.minImageCount += deck ? Swapchain::kDeckExtraImages : Swapchain::kExtraImages;
   if (surface.maxImageCount) raised.minImageCount = std::min(raised.minImageCount, std::max(surface.maxImageCount, info->minImageCount));
   // Any other mode drops or tears frames that the pacing put one after the other.
@@ -448,11 +496,19 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice handle, const VkSwapc
     modes->presentModeCount = 1;
     modes->pPresentModes = &kFifo;
   }
-  const VkResult result = device->CreateSwapchainKHR(handle, &raised, allocator, out);
+  VkResult result = device->CreateSwapchainKHR(handle, &raised, allocator, out);
+  if (result != VK_SUCCESS && (timed || raised.imageUsage != transfer_usage)) {
+    raised.flags = info->flags;
+    raised.imageUsage = transfer_usage;
+    raised.oldSwapchain = VK_NULL_HANDLE;  // retired even on failure
+    result = device->CreateSwapchainKHR(handle, &raised, allocator, out);
+  }
   if (modes) *modes = wanted;
   if (result != VK_SUCCESS) {
     Log("the driver refused the changed swapchain (%d): frame generation off", int(result));
-    return device->CreateSwapchainKHR(handle, info, allocator, out);
+    auto original = *info;
+    original.oldSwapchain = VK_NULL_HANDLE;
+    return device->CreateSwapchainKHR(handle, &original, allocator, out);
   }
   Log("swapchain %ux%u format %d color space %d: %u images asked, %u with frame generation", info->imageExtent.width,
       info->imageExtent.height, int(info->imageFormat), int(info->imageColorSpace), info->minImageCount, raised.minImageCount);

@@ -24,6 +24,7 @@ struct Settings {
   uint32_t overlay = 0;     // 1 = fps on the picture, 2 = with the mode, the delay and the consumption
   float watts = 0;          // what the device takes from its battery, as the plugin reads it, 0 = unknown
 
+  uint64_t menu_until_ns = 0;
   bool Active() const { return enabled && multiplier >= 2; }
   bool operator==(const Settings&) const = default;
 };
@@ -46,7 +47,8 @@ class ConfigWatcher {
   static void Parse(const std::string& path, Settings& out);
   void Reload();
 
-  File game_, runtime_;
+  File game_, runtime_, menu_;
+  uint64_t next_menu_ns_ = 0;
   Settings settings_;
   uint64_t next_poll_ns_ = 0;
   bool loaded_ = false;
@@ -70,6 +72,10 @@ struct StatusInfo {
   uint32_t feedback_samples = 0, recovery_probes = 0, recovery_hits = 0;
   uint32_t budget_samples = 0, budget_risks = 0, budget_late = 0;
   uint32_t budget_hits = 0;
+  uint32_t repeated = 0, rgba = 0, medium = 0, short_levels = 0, timed = 0;
+  uint32_t late_pairs = 0, late_waits = 0, ontime_pairs = 0, ontime_waits = 0;
+  float late_submit = 0, ontime_submit = 0, queue_end = 0, repeat_driver = 0, repeat_gpu = 0;
+  bool menu = false;
   uint32_t direct_reals = 0, predicted_frames = 0;  // successful real-first handoffs in this reporting interval
   bool phase_locked = false;  // stable display feedback on the 60 Hz grid
   float layer_p95_ms = 0;    // present entry through pacing, before status reporting
