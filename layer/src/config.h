@@ -62,6 +62,14 @@ struct StatusInfo {
   float target_fps = 0;  // nonzero for Dynamic 60 only
   float submit_p95_ms = 0, return_p95_ms = 0, hold_p95_ms = 0, display_p95_ms = 0;
   float generation_p95_ms = 0, completion_p95_ms = 0;
+  float acquire_poll_p95_ms = 0, acquire_finite_p95_ms = 0, acquire_infinite_p95_ms = 0;
+  float queue_lock_p95_ms = 0, synthetic_driver_p95_ms = 0, synthetic_late_p95_ms = 0;
+  float pyramid_p95_ms = 0, search_p95_ms = 0, compose_p95_ms = 0;
+  uint32_t poll_samples = 0, finite_samples = 0, infinite_samples = 0;
+  uint32_t queue_samples = 0, synthetic_samples = 0, stage_samples = 0;
+  uint32_t feedback_samples = 0, recovery_probes = 0, recovery_hits = 0;
+  uint32_t budget_samples = 0, budget_risks = 0, budget_late = 0;
+  uint32_t budget_hits = 0;
   uint32_t direct_reals = 0, predicted_frames = 0;  // successful real-first handoffs in this reporting interval
   bool phase_locked = false;  // stable display feedback on the 60 Hz grid
   float layer_p95_ms = 0;    // present entry through pacing, before status reporting

@@ -11,7 +11,8 @@ import threading
 import time
 
 from .metrics import MAX_SAMPLES, Window
-from .transfer import BATCH, PORT, display_code, fingerprint, key_ok, lan, persist, read, receive, report_ok, send
+from .transfer import (BATCH, LIMIT, PORT, display_code, encode, fingerprint, key_ok, lan,
+                       legacy_report, persist, read, receive, report_ok, send)
 
 MAX_REPORTS = 48
 PAIR_SECONDS = 180
@@ -58,7 +59,7 @@ class Monitor:
         self.pin = self.proof = ""
         self.allowed = set()
         self.queue = []
-        state = read(self.path, 512 * 1024)
+        state = read(self.path, (MAX_REPORTS + 1) * LIMIT)
         if (isinstance(state, dict) and key_ok(state.get("pin")) and key_ok(state.get("proof"))
                 and isinstance(state.get("allowed"), list) and isinstance(state.get("queue"), list)):
             self.pin, self.proof = state["pin"], state["proof"]
@@ -145,7 +146,9 @@ class Monitor:
         if not self.window.count or self.game not in self.allowed:
             self._reset()
             return
-        item = {"schema": 1, "id": secrets.token_hex(12), "version": self.version, "data": self.window.summary()}
+        data = self.window.summary()
+        item = {"schema": 2 if "diagnostics" in data else 1, "id": secrets.token_hex(12),
+                "version": self.version, "data": data}
         if not report_ok(item):
             self._reset()
             self.problem = "storage"
@@ -252,9 +255,14 @@ class Monitor:
             if request == {"op": "pair"} and time.monotonic() < self.deadline:
                 send(stream, {"proof": self.proof})
                 return
-            if request != {"op": "pull"}:
+            if request not in ({"op": "pull"}, {"op": "pull2"}):
                 return
             batch = [report for game, report in self.queue[:BATCH] if game in self.allowed and report_ok(report)]
+            if request == {"op": "pull"}:
+                batch = [legacy_report(item) for item in batch]
+            # Preserve the original wire limit even for six populated FPS bands.
+            while len(batch) > 1 and len(encode({"proof": self.proof, "items": batch})) > LIMIT:
+                batch.pop()
             # All fields are bounded. Never forward the local envelope or a raw status.
             stream.settimeout(1)
             send(stream, {"proof": self.proof, "items": batch})

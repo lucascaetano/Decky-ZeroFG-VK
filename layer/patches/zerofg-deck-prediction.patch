@@ -12,28 +12,32 @@
  };
 
  // CreateInfo::zero_options (slimming, 2026-11-18; lab docs/ZERO_SLIM_2026-11.md).
-@@ -146,6 +151,12 @@
+@@ -146,6 +151,15 @@
        Status* status = nullptr);
 
    ~Interpolator();
 +
 +  // Deck edition, ReallyZero only. The predicted picture is AFTER current.
 +  // Interpolate retains its original open interval and semantics.
++  // With a pool and a callback, write timestamps to reset queries 2 (pyramid)
++  // and 3 (flow). The caller owns the pool and reads it after completion.
 +  bool CanPredict() const;
 +  Status Predict(VkCommandBuffer cmd, uint32_t index, const Image& previous,
-+                 const Image& current, float ahead, const Image& output, bool short_search);
++                 const Image& current, float ahead, const Image& output, bool short_search,
++                 VkQueryPool timestamps = VK_NULL_HANDLE, PFN_vkCmdWriteTimestamp stamp = nullptr);
 
    Interpolator(const Interpolator&) = delete;
    Interpolator& operator=(const Interpolator&) = delete;
 --- a/src/algorithm.h
 +++ b/src/algorithm.h
-@@ -9,6 +9,11 @@
+@@ -9,6 +9,12 @@
  class AlgorithmContext {
   public:
    virtual ~AlgorithmContext() = default;
 +
 +  virtual bool CanPredict() const { return false; }
-+  virtual Status Predict(VkCommandBuffer, const Image&, const Image&, float, const Image&, bool) {
++  virtual Status Predict(VkCommandBuffer, const Image&, const Image&, float, const Image&, bool,
++                         VkQueryPool, PFN_vkCmdWriteTimestamp) {
 +    return Status::kUnsupported;
 +  }
 
@@ -41,7 +45,7 @@
                          VkFormat input_format,
 --- a/src/zerofg.cc
 +++ b/src/zerofg.cc
-@@ -80,6 +80,18 @@
+@@ -80,6 +80,19 @@
      : contexts_(std::move(contexts)), frame_context_count_(frame_context_count), create_info_(create_info) {}
 
  Interpolator::~Interpolator() = default;
@@ -51,11 +55,12 @@
 +}
 +
 +Status Interpolator::Predict(VkCommandBuffer cmd, uint32_t index, const Image& previous,
-+                             const Image& current, float ahead, const Image& output, bool short_search) {
++                             const Image& current, float ahead, const Image& output, bool short_search,
++                             VkQueryPool timestamps, PFN_vkCmdWriteTimestamp stamp) {
 +  if (index >= frame_context_count_) return Status::kInvalidArgument;
 +  if (!CanPredict()) return Status::kUnsupported;
 +  pair_valid_ = false;  // A prediction is never another phase of a previous interpolation.
-+  return contexts_[0]->Predict(cmd, previous, current, ahead, output, short_search);
++  return contexts_[0]->Predict(cmd, previous, current, ahead, output, short_search, timestamps, stamp);
 +}
 
  Status Interpolator::Resize(uint32_t width, uint32_t height,
@@ -78,7 +83,7 @@
    VkPipeline phase_pipeline = VK_NULL_HANDLE;  // the final pass only: its phase form (MFG), same layout and sets, made on first use
    VkDescriptorPool pool = VK_NULL_HANDLE;
    std::vector<VkDescriptorSet> sets;
-@@ -178,7 +180,26 @@
+@@ -178,7 +180,31 @@
  class DfContext final : public AlgorithmContext, public DenseFlowSource {
   public:
    explicit DfContext(const CreateInfo& create_info, uint32_t finest = kFinest, bool starts = false, bool product = false, bool retain_pyramid = false)
@@ -92,21 +97,26 @@
 +    return passes_[uint32_t(Stage::kFinal)].predict_pipeline != VK_NULL_HANDLE;
 +  }
 +
-+  Status Predict(VkCommandBuffer cmd, const Image& a, const Image& b, float ahead, const Image& out, bool short_search) override {
++  Status Predict(VkCommandBuffer cmd, const Image& a, const Image& b, float ahead, const Image& out, bool short_search,
++                 VkQueryPool timestamps, PFN_vkCmdWriteTimestamp stamp) override {
 +    if (!CanPredict()) return Status::kUnsupported;
 +    if (!(ahead > 0.0f && ahead <= 0.55f)) return Status::kInvalidArgument;
 +    // Use the dense flow and scene-cut reduction, replacing just the synthesis pass.
 +    short_search_ = short_search && !reduce_flow_;
++    prediction_timestamps_ = timestamps;
++    prediction_stamp_ = timestamps != VK_NULL_HANDLE ? stamp : nullptr;
 +    ahead_ = ahead;
 +    const Status result = InterpolateAt(cmd, a, b, 0.5f, out, false);
 +    ahead_ = 0.0f;
++    prediction_stamp_ = nullptr;
++    prediction_timestamps_ = VK_NULL_HANDLE;
 +    short_search_ = false;
 +    return result;
 +  }
 
    // ---- the RC6 proposal source (DenseFlowSource) ----
    Status Resize(uint32_t width, uint32_t height, VkFormat input_format) override {
-@@ -479,6 +500,7 @@
+@@ -479,6 +505,7 @@
      if (product_) {
        finest_ = 1;
        while (finest_ < 3 && (width_ >> finest_) > kFlowMaxWidth) ++finest_;
@@ -114,7 +124,7 @@
        finest_ = std::min<uint32_t>(finest_, uint32_t(levels_.size()) - 1);
      }
      int32_t pyr = 0, flow = 0;
-@@ -703,6 +725,12 @@
+@@ -703,6 +730,12 @@
          && MakePass(&passes_[uint32_t(Stage::kAlt)], zerofg_df_alt_spv, sizeof(zerofg_df_alt_spv), DfBindings(false), 64, 1)
  #endif
          ;
@@ -127,7 +137,7 @@
      P(Stage::kCrop).stride = 2;
      P(Stage::kDown).stride = sets;
      if (retain_pyramid_) P(Stage::kDownB).stride = sets;
-@@ -853,7 +881,10 @@
+@@ -853,7 +886,10 @@
    void Dispatch(VkCommandBuffer cmd, Stage stage, uint32_t set, const void* push, uint32_t push_bytes, uint32_t gx, uint32_t gy,
                  uint32_t gz = 1) {
      Pass& pass = P(stage);
@@ -139,7 +149,15 @@
      dispatch_.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.layout, 0, 1, &pass.sets[set + pass.stride * slot_], 0, nullptr);
      if (push_bytes) dispatch_.cmd_push_constants(cmd, pass.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes, push);
      dispatch_.cmd_dispatch(cmd, std::max(1u, gx), std::max(1u, gy), gz);
-@@ -955,6 +986,10 @@
+@@ -927,6 +963,7 @@
+       ComputeBarrier(cmd);
+     }
+     if (HudRule()) ++rule_pair_;
++    if (prediction_stamp_) prediction_stamp_(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, prediction_timestamps_, 2);
+     // Coarse to fine: the starting flow, the patch search and the densification, both directions at once.
+     const int top = int(levels_.size()) - 1;
+     // RZ+: the camera's shift on the coarsest level (shaders/df/df_cam.comp), one group per candidate shift, into c_pad[0] of the cleanup
+@@ -955,6 +992,10 @@
        patch.a[0] = int32_t(L.w); patch.a[1] = int32_t(L.h);
        patch.a[2] = HudExcludeWord(); patch.a[3] = 1 << l;   // the HUD rule's exclusion (0: off)
        patch.b[0] = int32_t(L.nx); patch.b[1] = int32_t(L.ny); patch.b[2] = L.flow0; patch.b[3] = kPatch;
@@ -150,7 +168,15 @@
 +        patch.c[1] = 2;
        if (starts_ && l <= int(finest_) + kStartLevels) {
          patch.p[0] = 1.0f;
-@@ -1018,11 +1053,13 @@
+@@ -1001,6 +1042,7 @@
+     }
+
+     have_last_ = true;
++    if (prediction_stamp_) prediction_stamp_(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, prediction_timestamps_, 3);
+   }
+
+   // The picture at the record's phase from the pair's flow: once per generated frame.
+@@ -1018,11 +1060,13 @@
      }
      // The final pass writes every pixel; the cleanup then redoes the tiles with a doubt. Zero's base without it (kBaseClean) records neither
      // the tile list nor the cleanup: the doubt marks the final pass still sets go nowhere.
@@ -167,7 +193,7 @@
        if (product_ && !hud_runs_zeroed_) {
          dispatch_.cmd_fill_buffer(cmd, hud_runs_.buffer(), 0, VK_WHOLE_SIZE, 0);   // RZ+ HUD hold: every run starts at 0 pairs
          hud_runs_zeroed_ = true;
-@@ -1070,6 +1107,7 @@
+@@ -1070,6 +1114,7 @@
      fin.c[2] = product_ ? int32_t((hud_pair_ << 1) | (first ? 1u : 0u)) : 0;
      fin.c[3] = HudBlendWord();   // the HUD rule's blend at the store (0: none; the shader reads nothing else here)
      fin.p[0] = 0.0f;  /* free: the warps are weighted by time alone (F0) */ fin.p[1] = kDisagreement; fin.p[2] = product_ ? kLoopAt640 * float(width_) / 640.0f : kLoop * float(picture_scale); fin.p[3] = Phased() ? phase_ : 1.0f;
@@ -175,7 +201,7 @@
      Dispatch(cmd, Stage::kFinal, 0, &fin, sizeof(fin), Groups(PictureW(), 8), Groups(PictureH(), 8));
      ComputeBarrier(cmd);
 
-@@ -1136,6 +1174,7 @@
+@@ -1136,6 +1181,7 @@
    void DestroyPass(Pass* pass) {
      if (pass->pool != VK_NULL_HANDLE) dispatch_.destroy_descriptor_pool(vulkan_.device, pass->pool, vulkan_.allocator);
      if (pass->pipeline != VK_NULL_HANDLE) dispatch_.destroy_pipeline(vulkan_.device, pass->pipeline, vulkan_.allocator);
@@ -183,7 +209,7 @@
      if (pass->phase_pipeline != VK_NULL_HANDLE) dispatch_.destroy_pipeline(vulkan_.device, pass->phase_pipeline, vulkan_.allocator);
      if (pass->layout != VK_NULL_HANDLE) dispatch_.destroy_pipeline_layout(vulkan_.device, pass->layout, vulkan_.allocator);
      if (pass->set_layout != VK_NULL_HANDLE) {
-@@ -1176,6 +1215,10 @@
+@@ -1176,6 +1222,12 @@
    bool have_last_ = false;     // the flow images hold last pair's answer
    uint64_t start_sequence_ = 0;  // the B (Image::sequence) of the pair that answer is from; 0 unknown
    bool flow_ready_ = false;    // the last record succeeded: its pyramid, flow and crops can serve another phase of its pair
@@ -191,6 +217,8 @@
 +  bool reduce_flow_ = false;
 +  bool short_search_ = false;
 +  float ahead_ = 0;
++  VkQueryPool prediction_timestamps_ = VK_NULL_HANDLE;
++  PFN_vkCmdWriteTimestamp prediction_stamp_ = nullptr;
    float phase_ = 0.5f;         // the record's phase (MFG); the final pass's phase form away from 0.5
    float picture_phase_ = 0.5f;  // SetPicturePhase, for the next RecordPicture / RecordPictureFrom
    bool picture_repeat_ = false, pair_repeat_ = false;

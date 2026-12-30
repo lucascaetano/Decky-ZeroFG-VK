@@ -28,6 +28,85 @@ class FrameDelays {
   size_t count_ = 0;
 };
 
+// Independent of the output clock. Only a persistent game-side wait is
+// allowed to sacrifice a tick. A cost estimate alone stays in shadow mode
+// until we have matching observations from real hardware.
+class DeckBudget {
+ public:
+  void Wait(uint64_t ns) { wait_ = std::max(wait_, ns); }
+
+  // Called once per real, before scheduling. Exclude the first interval after
+  // the probe (it may still contain the previous queue). Two faster reals
+  // are evidence of recovery, not proof that generation was the cause.
+  bool Observe(uint64_t now, bool active) {
+    if (!active || !last_ || now <= last_ || now - last_ > 100000000) {
+      *this = {};
+      if (active) last_ = now;
+      return false;
+    }
+    const uint64_t dt = now - last_, wait = wait_;
+    last_ = now;
+    wait_ = 0;
+    if (observe_) {
+      if (--observe_ == 1) first_ = dt;
+      if (!observe_) {
+        const bool faster = std::max(first_, dt) + 3000000 < baseline_;
+        if (faster) backoff_ = 3000000000ull;
+        retry_ = now + backoff_;
+        if (!faster) backoff_ = std::min<uint64_t>(backoff_ * 2, 60000000000ull);
+        return faster;
+      }
+      return false;
+    }
+    if (now < retry_ || dt < 30500000 || dt > 35700000 || wait < dt / 5) {
+      slow_ = 0;
+      return false;
+    }
+    baseline_ = slow_ ? (3 * baseline_ + dt) / 4 : dt;
+    if (slow_ < 6) ++slow_;
+    return false;
+  }
+
+  // Only call for an otherwise valid real-first prediction, without backlog.
+  bool Probe() {
+    if (slow_ < 6) return false;
+    slow_ = 0;
+    observe_ = 3;
+    return true;
+  }
+
+  // Residual from the return of the real to the *observed fence*. This
+  // includes GPU work, so adding timestamps or the real driver wait again
+  // would double count. Use the last ten samples and expire stale history.
+  void Completed(uint64_t start, uint64_t done) {
+    if (!start || done <= start || done - start > 100000000) return;
+    if (!recent_ || done <= recent_ || done - recent_ > 1500000000) count_ = 0;
+    recent_ = done;
+    costs_[count_++ % costs_.size()] = done - start;
+  }
+  enum class Risk { kUnknown, kSafe, kLate };
+  Risk Forecast(uint64_t start, uint64_t deadline) const {
+    if (count_ < 4 || start < recent_ || start - recent_ > 1500000000) return Risk::kUnknown;
+    const size_t n = std::min(count_, costs_.size());
+    double sum = 0, squares = 0;
+    for (size_t i = 0; i < n; ++i) {
+      const double cost = double(costs_[i]);
+      sum += cost;
+      squares += cost * cost;
+    }
+    const double mean = sum / double(n);
+    const double deviation = std::sqrt(std::max(0., squares / double(n) - mean * mean));
+    return start + uint64_t(mean + deviation) + 250000 > deadline ? Risk::kLate : Risk::kSafe;
+  }
+
+ private:
+  uint64_t wait_ = 0, last_ = 0, baseline_ = 0, first_ = 0, retry_ = 0, backoff_ = 3000000000ull;
+  unsigned slow_ = 0, observe_ = 0;
+  uint64_t recent_ = 0;
+  std::array<uint64_t, 10> costs_{};
+  size_t count_ = 0;
+};
+
 // The Deck profile works in *driver submission* time. The output clock is independent of
 // the panel clock (in particular, 60 fps on a 90 Hz OLED). Never manufacture more than one
 // image from a pair or wait for an extra refresh just to fit a synthetic frame.

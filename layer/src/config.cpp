@@ -201,6 +201,14 @@ void WriteStatus(const StatusInfo& info) {
           "\"direct_reals\":%u,\"predicted_frames\":%u,\"phase_locked\":%s,"
           "\"layer_p95_ms\":%.3f,\"busy_slots\":%u,"
           "\"deck_pressure\":\"%s\",\"reduced_flow\":%s,\"generation_p95_ms\":%.3f,\"completion_p95_ms\":%.3f,"
+          "\"acquire_poll_p95_ms\":%.3f,\"acquire_finite_p95_ms\":%.3f,\"acquire_infinite_p95_ms\":%.3f,"
+          "\"queue_lock_p95_ms\":%.3f,\"synthetic_driver_p95_ms\":%.3f,\"synthetic_late_p95_ms\":%.3f,"
+          "\"pyramid_p95_ms\":%.3f,\"search_p95_ms\":%.3f,\"compose_p95_ms\":%.3f,"
+          "\"poll_samples\":%u,\"finite_samples\":%u,\"infinite_samples\":%u,"
+          "\"queue_samples\":%u,\"synthetic_samples\":%u,\"stage_samples\":%u,"
+          "\"feedback_samples\":%u,\"recovery_probes\":%u,\"recovery_hits\":%u,"
+          "\"budget_samples\":%u,\"budget_risks\":%u,\"budget_late\":%u,"
+          "\"budget_hits\":%u,"
           "\"backend\":\"%s\",\"pid\":%d,\"time\":%lld}\n",
           info.state, JsonEscape(info.reason).c_str(), info.width, info.height, info.multiplier, double(info.real_fps),
           double(info.shown_fps), double(info.fps_cap), info.automatic ? "true" : "false", double(info.refresh_hz),
@@ -211,6 +219,14 @@ void WriteStatus(const StatusInfo& info) {
           double(info.layer_p95_ms), info.busy_slots,
           info.deck_pressure, info.reduced_flow ? "true" : "false",
           double(info.generation_p95_ms), double(info.completion_p95_ms),
+          double(info.acquire_poll_p95_ms), double(info.acquire_finite_p95_ms), double(info.acquire_infinite_p95_ms),
+          double(info.queue_lock_p95_ms), double(info.synthetic_driver_p95_ms), double(info.synthetic_late_p95_ms),
+          double(info.pyramid_p95_ms), double(info.search_p95_ms), double(info.compose_p95_ms),
+          info.poll_samples, info.finite_samples, info.infinite_samples,
+          info.queue_samples, info.synthetic_samples, info.stage_samples,
+          info.feedback_samples, info.recovery_probes, info.recovery_hits,
+          info.budget_samples, info.budget_risks, info.budget_late,
+          info.budget_hits,
           info.backend, int(getpid()), static_cast<long long>(time(nullptr)));
   const bool ok = fclose(file) == 0;
   if (!ok || rename(temporary.c_str(), path.c_str()) != 0) unlink(temporary.c_str());

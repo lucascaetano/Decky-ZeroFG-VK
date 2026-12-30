@@ -185,13 +185,15 @@ VKAPI_ATTR VkResult VKAPI_CALL GetQueryPoolResults(VkDevice device, VkQueryPool 
   auto next = PFN_vkGetQueryPoolResults(g_gdpa(device, "vkGetQueryPoolResults"));
   const VkResult result = next(device, pool, first, count, length, data, stride, flags);
   if (result == VK_SUCCESS && g_timestamp_ns > 0 && flags == VK_QUERY_RESULT_64_BIT &&
-      first == 0 && count == 2 && length == 16 && stride == 8) {
+      first == 0 && (count == 2 || count == 4) && stride == 8 && length >= count * stride) {
     std::lock_guard<std::mutex> lock(g_mutex);
     static int spikes = 0;
     if (spikes < 3 || kGpuMargin) {
       auto* times = static_cast<uint64_t*>(data);
       const double duration = spikes < 3 ? 22000000.0 : 18000000.0;
       times[1] = times[0] + uint64_t(duration * double(TestClockScale()) / double(g_timestamp_ns));
+      // The fake spike replaces the total. Do not attribute it to composition.
+      if (count == 4) times[2] = times[3] = times[0];
       ++spikes;
     }
   }

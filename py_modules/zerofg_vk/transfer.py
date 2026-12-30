@@ -39,10 +39,17 @@ def key_ok(value):
 
 def report_ok(r):
     return (type(r) is dict and r.keys() == {"schema", "id", "version", "data"}
-            and type(r["schema"]) is int and r["schema"] == 1
+            and type(r["schema"]) is int and r["schema"] in (1, 2)
             and type(r["id"]) is str and re.fullmatch("[a-f0-9]{24}", r["id"]) is not None
             and type(r["version"]) is str and re.fullmatch(r"[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}-deck\.[0-9]{1,5}", r["version"]) is not None
-            and valid_summary(r["data"]))
+            and valid_summary(r["data"]) and (r["schema"] == 2) == ("diagnostics" in r["data"]))
+
+
+def legacy_report(report):
+    """Project a validated report onto the original, strictly checked schema."""
+    base = dict(report["data"])
+    base.pop("diagnostics", None)
+    return {**report, "schema": 1, "data": base}
 
 
 def encode(value):

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline analysis of validated, de-identified schema 1 reports."""
+"""Offline analysis of validated, de-identified reports from both schemas."""
 
 from collections import Counter, defaultdict
 from statistics import median
@@ -33,9 +33,32 @@ def _snapshot(rows):
     return result
 
 
-def _band(rows):
-    return {"reports": len(rows), "samples": sum(row["real_fps"]["n"] for row in rows),
-            "stats": _distributions(rows)}
+def _diagnostics(rows, name):
+    available = [row["diagnostics"][name] for row in rows if name in row.get("diagnostics", {})]
+    if not available:
+        return {}
+    counts = Counter()
+    for row in available:
+        counts.update(row["counts"])
+    # Phase state and display feedback describe sampled windows. A display
+    # notification can refer to a submission in an earlier window.
+    result = {"counts": dict(counts), "reports": len(available),
+              "feedback_window_pct": round(100 * counts["feedback_windows"] / counts["windows"], 2),
+              "phase_locked_window_pct": round(100 * counts["phase_windows"] / counts["windows"], 2),
+              "stats": _distributions(row["stats"] for row in available)}
+    if counts["budget_samples"]:
+        hits = counts["budget_hits"]
+        result["budget"] = {"late_predicted": hits, "late_missed": counts["budget_late"] - hits,
+                            "false_alarms": counts["budget_risks"] - hits,
+                            "on_time_predicted": (counts["budget_samples"] - counts["budget_risks"]
+                                                  - counts["budget_late"] + hits)}
+    return {"diagnostics": result}
+
+
+def _band(rows, name):
+    values = [row["by_fps"][name] for row in rows]
+    return {"reports": len(rows), "samples": sum(row["real_fps"]["n"] for row in values),
+            "stats": _distributions(values), **_diagnostics(rows, name)}
 
 
 def _profile(row):
@@ -55,19 +78,20 @@ def _profile(row):
 def _version(rows):
     result = _snapshot(rows)
     result["stats"] = _distributions(row["stats"] for row in rows)
+    result.update(_diagnostics(rows, "all"))
     bands = defaultdict(list)
     groups = defaultdict(list)
     for row in rows:
-        for band, stats in row["by_fps"].items():
-            bands[band].append(stats)
+        for band in row["by_fps"]:
+            bands[band].append(row)
         groups[_profile(row)].append(row)
-    result["by_fps"] = {name: _band(samples) for name, samples in sorted(bands.items())}
+    result["by_fps"] = {name: _band(samples, name) for name, samples in sorted(bands.items())}
     result["profiles"] = []
     for (fsr, real_first, size, dxvk), group in sorted(groups.items()):
         # Never assign a report's pressure counts to just its 30 fps samples.
-        near = [row["by_fps"]["28to33"] for row in group if "28to33" in row["by_fps"]]
+        near = [row for row in group if "28to33" in row["by_fps"]]
         profile = {"fsr": fsr, "real_first_requested": real_first, "size": size,
-                   "dxvk_short_queue_requested": dxvk, "near_30": _band(near)}
+                   "dxvk_short_queue_requested": dxvk, "near_30": _band(near, "28to33")}
         counts = _snapshot(group)
         profile.update({key: counts[key] for key in ("reports", "samples", "mode", "pressure", "totals")})
         result["profiles"].append(profile)

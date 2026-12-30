@@ -15,12 +15,18 @@ sys.path.insert(0, str(ROOT / "py_modules"))
 sys.path.insert(0, str(ROOT))
 from receiver import client
 from zerofg_vk import monitor
-from zerofg_vk.transfer import lan, read, persist
+from zerofg_vk.transfer import LIMIT, encode, lan, legacy_report, read, persist, report_ok
 
 GAME = "4225980"
 STATUS = dict(state="active", fresh=True, width=1152, height=720, real_fps=30.1, shown_fps=60.0,
               deck_mode="predict", deck_pressure="", skipped=1, generation_p95_ms=6.1,
               name="NOT FOR TRANSFER", reason="/home/steam", command="private options")
+DETAILS = dict(phase_locked=True, poll_samples=120, finite_samples=0, infinite_samples=30, queue_samples=60,
+               synthetic_samples=30, stage_samples=4, feedback_samples=22, recovery_probes=1, recovery_hits=0,
+               budget_samples=26, budget_risks=4, budget_late=3, budget_hits=2, acquire_poll_p95_ms=0,
+               acquire_finite_p95_ms=0, acquire_infinite_p95_ms=7.5, queue_lock_p95_ms=0.001,
+               synthetic_driver_p95_ms=1.25, synthetic_late_p95_ms=0, pyramid_p95_ms=1, search_p95_ms=3.5,
+               compose_p95_ms=0.5, return_p95_ms=1.5, submit_p95_ms=0.15, hold_p95_ms=0, display_p95_ms=10)
 
 
 class Reports(unittest.TestCase):
@@ -122,6 +128,66 @@ class Reports(unittest.TestCase):
         with patch.object(client, "DAYS", 0):
             self.assertEqual(client.summarize(self.pc)["reports"], 0)
 
+    def test_diagnostics_by_fps_and_legacy_retry(self):
+        self.offline()
+        self.m.version = "0.6.0-deck.11"
+        for fps in (27, 30, 36, 40, 55, 60):
+            status = dict(STATUS, **DETAILS, real_fps=fps)
+            if fps != 30:
+                status.update(phase_locked=False, feedback_samples=0, acquire_infinite_p95_ms=15)
+            self.m.game = GAME
+            self.m.window.add(status, {}, "", 60, None)
+        self.sample(None)
+        report = self.m.queue[0][1]
+        self.assertEqual(report["schema"], 2)
+        self.assertLess(len(encode({"proof": self.m.proof, "items": [report]})), LIMIT)
+        self.assertNotIn("NOT FOR TRANSFER", json.dumps(report))
+        base = legacy_report(report)
+        self.assertTrue(report_ok(base))
+        self.assertNotIn("diagnostics", base["data"])
+        self.assertFalse(report_ok({**base, "schema": 2}))
+        self.assertFalse(report_ok({**report, "schema": 1}))
+        for item in (base, report, report):
+            msg = {"proof": self.m.proof, "items": [item]}
+            self.assertEqual(client.accept(self.pc, self.m.proof, msg), [report["id"]])
+        version = client.summarize(self.pc)["versions"][self.m.version]
+        near = version["by_fps"]["28to33"]["diagnostics"]
+        self.assertEqual(near, version["profiles"][0]["near_30"]["diagnostics"])
+        self.assertEqual(near["phase_locked_window_pct"], 100)
+        self.assertEqual(near["feedback_window_pct"], 100)
+        self.assertEqual(version["diagnostics"]["feedback_window_pct"], 16.67)
+        self.assertEqual(near["counts"]["stage_samples"], 4)
+        self.assertEqual(near["budget"], {"late_predicted": 2, "false_alarms": 2,
+                                         "late_missed": 1, "on_time_predicted": 21})
+        self.assertEqual(near["stats"]["acquire_infinite_p95_ms"]["max_report_p95"], 7.5)
+        self.assertNotIn("acquire_finite_p95_ms", near["stats"])
+        self.assertEqual(near["stats"]["acquire_poll_p95_ms"]["n"], 1)
+        self.assertEqual(near["stats"]["synthetic_late_p95_ms"]["median_of_medians"], 0)
+        self.assertEqual(version["diagnostics"]["stats"]["display_p95_ms"]["n"], 1)
+        for path, value in (("all.stats.search_p95_ms.pid", 1), ("all.counts.name", "PRIVATE"),
+                            ("28to33.counts.phase_windows", True), ("all.counts.budget_hits", 999),
+                            ("all.counts.budget_late", 0), ("all.counts.recovery_hits", 1),
+                            ("all.stats.synthetic_late_p95_ms.n", 0), ("60plus", {}),
+                            ("all.stats.acquire_infinite_p95_ms.p95", float("inf"))):
+            with self.subTest(path=path):
+                obj = json.loads(encode(report))
+                field = obj["data"]["diagnostics"]
+                keys = path.split(".")
+                for name in keys[:-1]:
+                    field = field[name]
+                field[keys[-1]] = value
+                self.assertFalse(report_ok(obj))
+
+    def test_retry_pull_on_old_deck_only(self):
+        config = {"ip": "192.168.0.1", "proof": "a" * 64}
+        with patch.object(client, "exchange", side_effect=[EOFError(), 2]) as request:
+            self.assertEqual(client.pull(self.pc, None, config), 2)
+            self.assertEqual([args[0][2] for args in request.call_args_list], ["pull2", "pull"])
+        with patch.object(client, "exchange", side_effect=ValueError()) as request:
+            with self.assertRaises(ValueError):
+                client.pull(self.pc, None, config)
+            self.assertEqual(request.call_count, 1)
+
     def test_real_tls_pair_and_pull(self):
         # Loopback only. No network discovery, no physical interface, no external firewall rule.
         address = "127.0.0.1"
@@ -142,7 +208,7 @@ class Reports(unittest.TestCase):
             self.m.change("confirm", None, code)
             config = {"ip": address, **client.exchange(ctx, address, "pair")}
             self.m.change("enable", GAME)
-            with patch.object(monitor, "MAX_SAMPLES", 1):
+            with patch.object(monitor, "MAX_SAMPLES", 1), patch.dict(STATUS, DETAILS):
                 self.sample()
             self.assertEqual(len(self.m.queue), 1)
             other, _ = client.identity(self.base)
@@ -151,6 +217,11 @@ class Reports(unittest.TestCase):
             with self.assertRaises(ValueError):
                 client.pull(self.pc, ctx, {**config, "proof": "0" * 64})
             self.assertEqual(len(self.m.queue), 1)
+            # An unacknowledged .10 reader gets only the projection. Its
+            # request must not mutate or dequeue the richer .11 report.
+            basic = client.exchange(ctx, address, "pull")
+            self.assertEqual(basic["items"], [legacy_report(self.m.queue[0][1])])
+            self.assertEqual(self.m.queue[0][1]["schema"], 2)
             self.assertEqual(client.pull(self.pc, ctx, config), 1)
             for _ in range(100):
                 if self.m.sent:
@@ -160,6 +231,7 @@ class Reports(unittest.TestCase):
             self.assertEqual(self.m.queue, [])
             self.assertEqual(client.summarize(self.pc)["samples"], 1)
             contents = next((self.pc / "relatorios").glob("*.json")).read_text()
+            self.assertEqual(json.loads(contents)["schema"], 2)
             for private in (GAME, "NOT FOR TRANSFER", "PRIVATE", "/home/steam", "private options", self.m.proof):
                 self.assertNotIn(private, contents)
             self.m.close(True)

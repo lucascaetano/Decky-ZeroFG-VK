@@ -1,0 +1,114 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU checks for the prediction geometry. Run with python -B layer/tests/test_motion_regions.py.
+
+These isolate the composition rules with exact integer motion. Optical flow
+estimation, filtering and the compiled shader are exercised separately by run.py.
+"""
+
+import re
+import unittest
+from pathlib import Path
+
+
+SHADER = (Path(__file__).parents[1] / "shaders/deck_predict.comp").read_text(encoding="utf-8")
+REACH = int(re.search(r"const int reach = (\d+);", SHADER)[1])
+WIDTH, HEIGHT = 80, 28
+BODY, HAIR, TEXT, BACKGROUND, CUT = 130, 95, 255, 24, 65
+
+
+def draw(left):
+    """Thin hair, solid silhouette and fixed one- and two-pixel text strokes."""
+    def pixel(x, y):
+        if y in (4, 6, 7, 8, 9) and x in (33, 38, 39):
+            return TEXT
+        if left is None:
+            return CUT
+        if left <= x < left + 24 and 2 <= y < 25:
+            return BODY
+        if left + 24 <= x < left + 32 and y in (12, 14, 16):
+            return HAIR
+        return BACKGROUND
+
+    return [[pixel(x, y) for x in range(WIDTH)] for y in range(HEIGHT)]
+
+
+def compose(a, b):
+    """1-D transport model at 30→60 FPS, with a segmented horizontal translation."""
+    if b[0][0] != a[0][0]:  # simulated cut flag
+        return b
+    delta = b[20].index(BODY) - a[20].index(BODY)
+    assert abs(delta) == 8
+
+    def predict(x, y):
+        now = b[y][x]
+        source = x - delta // 2
+        if not 0 <= source < WIDTH:
+            return now
+        warped = b[y][source]
+
+        # Fixed, high-contrast stroke at either end of the warp.
+        def fixed(i):
+            return a[y][i] == b[y][i] and any(
+                0 <= j < WIDTH and min(abs(row[j] - b[y][i]) for row in (a[y], b[y])) > 107
+                for j in (i - 1, i + 1))
+
+        if fixed(x) or fixed(source):
+            return now
+        if now not in (BODY, HAIR):
+            if warped not in (BODY, HAIR) or not any(
+                    0 <= i < WIDTH and b[y][i] in (BODY, HAIR) for i in (x - REACH, x + REACH)):
+                return now
+        # Either a verified source or an outgoing silhouette that exposes background.
+        if ((0 <= source - delta < WIDTH and a[y][source - delta] == warped)
+                or (0 <= x - delta < WIDTH and a[y][x - delta] == now)):
+            return warped
+        return now
+
+    return [[predict(x, y) for x in range(WIDTH)] for y in range(HEIGHT)]
+
+
+class MotionRegions(unittest.TestCase):
+    def test_flow_footprint(self):
+        # Check each axis independently. Their Cartesian product contains
+        # every bilinear tap, including clamped probes on partial tiles.
+        for size in (359, 640, 719, 720, 800, 1152, 1280):
+            for scale in (2, 4, 8):
+                last = (size - 1) // scale
+                for origin in range(0, size, 8):
+                    lo = max(origin - REACH, 0) // scale
+                    hi = min((origin + 7 + REACH + scale - 1) // scale, last)
+                    for x in range(origin, min(size, origin + 8)):
+                        for offset in (-REACH, 0, REACH):
+                            q = min(last, max(0, (x + offset) / scale))
+                            self.assertTrue(lo <= q <= hi)
+
+    def test_future_regions(self):
+        for delta in (8, -8):
+            left = 24
+            a, b = draw(left - delta), draw(left)
+            predicted = compose(a, b)
+            # Render the 16.67 ms reference only after producing the prediction.
+            future = draw(left + delta // 2)
+            regions = {
+                "text": [(x, y) for y in range(4, 10) for x in range(32, 43)],
+                "hair": [(x, y) for y in range(11, 18) for x in range(44, 61)],
+                "outline": [(x, 20) for edge in (left, left + 24) for x in range(edge - 5, edge + 5)],
+                "revealed": [(x, 20) for x in range(WIDTH) if b[20][x] == BODY and future[20][x] == BACKGROUND],
+            }
+            for name, points in regions.items():
+                with self.subTest(delta=delta, region=name):
+                    self.assertTrue(points)
+                    errors = sum(predicted[y][x] != future[y][x] for x, y in points)
+                    repeated = sum(b[y][x] != future[y][x] for x, y in points)
+                    if name == "text":
+                        self.assertEqual(errors, 0)
+                    else:
+                        self.assertLess(errors, repeated)
+
+    def test_cut(self):
+        predicted = compose(draw(24), draw(None))
+        self.assertEqual(predicted, draw(None))
+
+
+if __name__ == "__main__":
+    unittest.main()

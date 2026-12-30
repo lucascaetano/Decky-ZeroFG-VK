@@ -29,6 +29,23 @@ _SERIES = {**dict.fromkeys(_TIMES, _TIME), "refresh_hz": 500, "watts": 200,
 _BY_FPS = {"real_fps": _FPS, "shown_fps": _FPS, "display_p95_ms": _TIME,
            "generation_p95_ms": _TIME, "layer_p95_ms": _TIME}
 
+# Schema 2 adds a self-contained extension. The other fields retain their
+# schema 1 meaning so a paired .10 collector can still read the base report.
+_OBSERVATIONS = {
+    "acquire_poll_p95_ms": "poll_samples", "acquire_finite_p95_ms": "finite_samples",
+    "acquire_infinite_p95_ms": "infinite_samples", "queue_lock_p95_ms": "queue_samples",
+    "synthetic_driver_p95_ms": "synthetic_samples", "synthetic_late_p95_ms": "synthetic_samples",
+    "pyramid_p95_ms": "stage_samples", "search_p95_ms": "stage_samples",
+    "compose_p95_ms": "stage_samples", "display_p95_ms": "feedback_samples",
+    "return_p95_ms": "real_samples", "submit_p95_ms": "real_samples", "hold_p95_ms": "real_samples",
+}
+_DETAIL_TIMES = dict.fromkeys(_OBSERVATIONS, _TIME)
+_DETAIL_COUNTS = ("poll_samples", "finite_samples", "infinite_samples", "queue_samples",
+                  "synthetic_samples", "stage_samples", "feedback_samples", "recovery_probes",
+                  "recovery_hits", "budget_samples", "budget_risks", "budget_late", "budget_hits")
+_COVERAGE = ("windows", "feedback_windows", "phase_windows")
+_MAX_COUNT = 10_000_000  # application polls may be much more frequent than presents
+
 
 def _number(value, limit):
     # Strict types exclude booleans. The bounded comparison also excludes NaN and infinities.
@@ -47,6 +64,36 @@ def _stats(values):
             "p95": round(ordered[(95 * len(values) - 1) // 100], 3)}
 
 
+def _coherent(counts):
+    # A recovery and its probe can be in different windows. In contrast,
+    # budget predictions and observed misses are accounted for together.
+    return (counts["synthetic_samples"] <= counts["queue_samples"]
+            and counts["budget_hits"] <= min(counts["budget_risks"], counts["budget_late"])
+            and counts["budget_risks"] + counts["budget_late"] - counts["budget_hits"] <= counts["budget_samples"])
+
+
+class _Details:
+    def __init__(self):
+        self.counts = Counter()
+        self.values = {key: [] for key in _OBSERVATIONS}
+
+    def add(self, status):
+        self.counts.update({key: status[key] for key in _DETAIL_COUNTS})
+        self.counts["windows"] += 1
+        self.counts["feedback_windows"] += status["feedback_samples"] > 0
+        self.counts["phase_windows"] += status["phase_locked"]
+        for key, source in _OBSERVATIONS.items():
+            n = status["queue_samples"] - status["synthetic_samples"] if source == "real_samples" else status[source]
+            value = status.get(key)
+            # A measured delay can round to zero. A zero sample count is missing.
+            if n and _number(value, _TIME):
+                self.values[key].append(value)
+
+    def summary(self):
+        return {"counts": dict(self.counts),
+                "stats": {key: _stats(values) for key, values in self.values.items()}}
+
+
 class Window:
     """Aggregate up to five minutes of two-second samples for one consenting game."""
 
@@ -57,6 +104,7 @@ class Window:
         self._totals = Counter()
         self._series = {key: [] for key in _SERIES}
         self._bands = {}
+        self._details = {}
 
     def add(self, status, prefs, upscale, hz, watts):
         if (self.count >= MAX_SAMPLES or type(status) is not dict or type(prefs) is not dict
@@ -71,6 +119,12 @@ class Window:
         if band not in self._bands:
             self._bands[band] = {key: [] for key in _BY_FPS}
         series = self._bands[band]
+        if (type(status.get("phase_locked")) is bool
+                and all(_count(status.get(key), _MAX_COUNT) for key in _DETAIL_COUNTS) and _coherent(status)):
+            for group in ("all", band):
+                if group not in self._details:
+                    self._details[group] = _Details()
+                self._details[group].add(status)
         size = status.get("width"), status.get("height")
         resolution = _SIZES.get(size, "other") if all(type(x) is int for x in size) else "other"
         pressure = status.get("deck_pressure", "")
@@ -101,7 +155,7 @@ class Window:
         return True
 
     def summary(self):
-        return {
+        result = {
             "samples": self.count,
             **{key: {name: counts[name] for name in _GROUPS[key]} for key, counts in self._groups.items()},
             "on": {key: self._flags[key] for key in _FLAGS + _OBSERVED},
@@ -110,6 +164,9 @@ class Window:
             "by_fps": {band: {key: _stats(values) for key, values in fields.items()}
                        for band, fields in self._bands.items()},
         }
+        if self._details:
+            result["diagnostics"] = {key: details.summary() for key, details in self._details.items()}
+        return result
 
 
 def _keys(obj, expected):
@@ -135,9 +192,37 @@ def _valid_stats(obj, keys, samples):
     return True
 
 
+def _valid_details(details, bands, samples):
+    if type(details) is not dict or "all" not in details or not details.keys() <= {"all", *bands}:
+        return False
+    for name, row in details.items():
+        limit = samples if name == "all" else bands[name]["real_fps"]["n"]
+        if not _keys(row, ("counts", "stats")):
+            return False
+        counts = row["counts"]
+        if not _counts(counts, _DETAIL_COUNTS + _COVERAGE, _MAX_COUNT * limit):
+            return False
+        n = counts["windows"]
+        if (not 1 <= n <= limit or not _coherent(counts) or counts["phase_windows"] > n
+                or counts["feedback_windows"] > min(n, counts["feedback_samples"])
+                or any(counts[key] > _MAX_COUNT * n for key in _DETAIL_COUNTS)
+                or not _valid_stats(row["stats"], _DETAIL_TIMES, n)):
+            return False
+        for key, source in _OBSERVATIONS.items():
+            observed = counts["queue_samples"] - counts["synthetic_samples"] if source == "real_samples" else counts[source]
+            if row["stats"][key]["n"] > observed:
+                return False
+    total = details["all"]
+    parts = [row for name, row in details.items() if name != "all"]
+    return (all(value == sum(row["counts"][key] for row in parts) for key, value in total["counts"].items())
+            and all(stats["n"] == sum(row["stats"][key]["n"] for row in parts)
+                    for key, stats in total["stats"].items()))
+
+
 def valid_summary(data):
     """Revalidate an untrusted JSON object before upload, including every nested key."""
-    if not _keys(data, ("samples", *_GROUPS, "on", "totals", "stats", "by_fps")):
+    keys = ("samples", *_GROUPS, "on", "totals", "stats", "by_fps")
+    if not (_keys(data, keys) or _keys(data, (*keys, "diagnostics"))):
         return False
     n = data["samples"]
     if not _count(n, MAX_SAMPLES) or not n:
@@ -160,5 +245,6 @@ def valid_summary(data):
         count = series["real_fps"]["n"]
         if not count or series["shown_fps"]["n"] != count or any(s["n"] > count for s in series.values()):
             return False
-    return all(sum(series[key]["n"] for series in bands.values()) == data["stats"][key]["n"]
-               for key in _BY_FPS)
+    return (all(sum(series[key]["n"] for series in bands.values()) == data["stats"][key]["n"]
+                for key in _BY_FPS)
+            and ("diagnostics" not in data or _valid_details(data["diagnostics"], bands, n)))

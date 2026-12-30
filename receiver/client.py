@@ -23,7 +23,7 @@ else:
         sys.path.append(str(ROOT.parent / "py_modules"))
     from analysis import analyze
 from zerofg_vk.transfer import (BATCH, PORT, display_code, fingerprint, key_ok, lan,
-                                persist, read, receive, report_ok, send)
+                                legacy_report, persist, read, receive, report_ok, send)
 
 INTERVAL = 45
 MAX_FILES = 1000
@@ -82,7 +82,12 @@ def accept(home, proof, message):
     for item in items:
         dest = home / "relatorios" / (item["id"] + ".json")
         if dest.exists():
-            if read(dest) != item:
+            saved = read(dest)
+            # Lost acknowledgement during the receiver upgrade. Only enrich
+            # an existing .10 projection when every shared field agrees.
+            if item["schema"] == 2 and report_ok(saved) and saved == legacy_report(item):
+                persist(dest, item)
+            elif saved != item:
                 raise ValueError("Relatório em conflito")
         else:
             persist(dest, item)
@@ -138,7 +143,15 @@ def pull(home, context, config):
     proof = config.get("proof")
     if not key_ok(proof) or not lan(config.get("ip")):
         raise ValueError("Pareamento ausente")
-    return exchange(context, config["ip"], "pull", lambda msg: accept(home, proof, msg))
+    def save(msg):
+        return accept(home, proof, msg)
+
+    try:
+        return exchange(context, config["ip"], "pull2", save)
+    except EOFError:
+        # A .10 Deck closes on an unknown operation. Keep the same TLS
+        # identity, address, proof and strict validation for the retry.
+        return exchange(context, config["ip"], "pull", save)
 
 
 def watch(home):
@@ -169,8 +182,8 @@ def watch(home):
                     n = pull(home, context, config)
                     if n:
                         summarize(home)
-                        if n == BATCH:
-                            delay = 3
+                        # A size-limited batch may contain fewer than BATCH reports.
+                        delay = 3
             except (OSError, ValueError, RecursionError, EOFError, subprocess.SubprocessError):
                 # A sleeping or disconnected Deck is normal. Keep no log of device activity.
                 pass

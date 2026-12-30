@@ -13,6 +13,18 @@ Em outro computador, extraia o ZIP do receptor para uma pasta pessoal fora da nu
 
 O PC consulta o endereço informado a cada 45 segundos. Com vários relatórios pendentes, busca até quatro de cada vez. Para evitar mudanças de IP, prefira uma reserva DHCP no roteador. Se o endereço mudar, aguarde o fim dos envios antes de mudar de rede, desfaça o pareamento e repita as etapas. Separação entre clientes Wi-Fi, outra sub-rede ou bloqueio de conexões no Deck podem impedir o pareamento.
 
+## Atualizar o receptor da .10
+
+Pare o receptor conforme as instruções abaixo. Extraia os arquivos do ZIP do receptor .11 na mesma pasta, mantendo `dados` e os atalhos. Remova o arquivo de parada que criou e reinicie o receptor. A atualização pelo Decky é independente. O receptor .11 continua aceitando dados da .10 e o receptor .10 ainda pode retirar o resumo básico. Um relatório já retirado pelo receptor antigo não volta à fila para ganhar os campos adicionais.
+
+## Diagnóstico da .11
+
+No arquivo `dados/resumo.json`, selecione a versão e veja `by_fps → 28to33 → diagnostics` para a faixa próxima de 30 FPS. O resumo geral pode misturar momentos em que a GPU ficou livre e momentos de sobrecarga.
+
+- Os tempos de aquisição distinguem consulta imediata, prazo finito e espera ilimitada. `queue_lock` mede o acesso conjunto à fila e à cadeia de imagens na apresentação. `synthetic_driver` e `synthetic_late` separam o tempo da chamada ao driver do atraso para iniciá-la.
+- `feedback_window_pct` e `phase_locked_window_pct` indicam a proporção de janelas com confirmação do driver e com fase estável. O sinal pode estar ausente. As etapas de GPU agrupam preparação da pirâmide, busca e composição com a cópia final. São amostras, uma a cada oito previsões quando há suporte.
+- `recovery_probes` conta as sondagens e `recovery_hits` as recuperações observadas. Uma troca de cena também pode acelerar o jogo. Em `budget`, `false_alarms` são alertas de atraso em previsões que terminaram a tempo e `late_missed` são atrasos sem alerta. O cálculo é observacional.
+
 ## Dados e remoção
 
 O resumo usa apenas contagens e estatísticas de desempenho. `near_30` separa as amostras com 28 a menos de 33 FPS reais. `median_of_medians` dá peso igual a cada relatório. `max_report_p95` indica o maior p95 entre relatórios. Tempos de exibição ausentes não entram no cálculo. As medidas não vão do botão até a tela.

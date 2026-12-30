@@ -12,6 +12,35 @@ layout(binding = 20, rgb10_a2) uniform writeonly image2D picture;
 layout(std430, binding = 25) readonly buffer Cut { layout(offset = 56) int cut; };
 layout(push_constant) uniform Push { ivec4 a; ivec4 b; ivec4 c; vec4 p; } pc;
 
+const int reach = 5;
+shared uint tileMotion;
+
+// Classify all flow texels that can contribute to this tile's centre and
+// arrival probes. Bilinear filtering cannot exceed the largest vector norm.
+// Keep a little margin below the pixel tests (0.45 and 2 px respectively).
+// All 64 lanes participate, including padding at the right and bottom.
+void classifyTile() {
+  uint lane = gl_LocalInvocationIndex;
+  if (lane == 0u) tileMotion = 0u;
+  barrier();
+  if (cut == 0) {
+    ivec2 origin = ivec2(gl_WorkGroupID.xy) * 8;
+    int scale = pc.a.w;
+    ivec2 lo = max(origin - reach, ivec2(0)) / scale;
+    ivec2 hi = min((origin + 7 + reach + scale - 1) / scale, pc.b.xy - 1);
+    ivec2 span = hi - lo + 1;
+    uint level = 0u;
+    for (int i = int(lane); i < span.x * span.y; i += 64) {
+      ivec2 texel = lo + ivec2(i % span.x, i / span.x);
+      vec2 d = texelFetch(backwardFlow, texel, 0).xy * float(scale);
+      float speed2 = dot(d, d);
+      level = max(level, speed2 <= 0.16 ? 0u : (speed2 <= 3.8 ? 1u : 2u));
+    }
+    if (level != 0u) atomicMax(tileMotion, level);
+  }
+  barrier();
+}
+
 vec2 uv(vec2 point) {
   return (point + 0.5) / vec2(pc.a.xy);
 }
@@ -46,25 +75,36 @@ float screenDetail(vec2 point, vec3 color, vec2 direction) {
 // (faster) object when the background and the foreground both cover a pixel.
 void incoming(vec2 point, vec2 offset, inout vec2 v) {
   vec2 candidate = flow(backwardFlow, point + offset);
-  if (dot(candidate, candidate) <= dot(v, v) + 4.0) return;
+  float speed2 = dot(candidate, candidate);
+  if (speed2 <= dot(v, v) + 4.0 || speed2 >= 48.0 * 48.0) return;
   vec2 source = point + pc.p.w * candidate;
+  if (!inside(source)) return;
   vec2 error = flow(backwardFlow, source) - candidate;
-  if (dot(error, error) < 3.0 && inside(source)) v = candidate;
+  if (dot(error, error) >= 3.0) return;
+  // Crossing objects and camera reversals can present two plausible
+  // directions. Verify the competing track before replacing this one.
+  if (dot(v, candidate) < -2.0) {
+    vec2 previous = source + candidate;
+    if (!inside(previous)) return;
+    vec2 residual = flow(forwardFlow, previous) + candidate;
+    if (dot(residual, residual) > 2.25 + 0.02 * speed2) return;
+  }
+  v = candidate;
 }
 
 vec3 predict(ivec2 pixel) {
   vec3 now = texelFetch(realB, pixel, 0).rgb;
-  if (cut != 0) return now;
+  if (tileMotion == 0u) return now;
   vec2 point = vec2(pixel);
   vec2 v = flow(backwardFlow, point);
   float h = pc.p.w;
   // A background texel beside the object often has a partial vector after
   // filtering. Also consider the dominant neighbour in that transition band.
-  if (dot(v, v) < 49.0) {
-    incoming(point, vec2(-5, 0), v);
-    incoming(point, vec2(5, 0), v);
-    incoming(point, vec2(0, -5), v);
-    incoming(point, vec2(0, 5), v);
+  if (tileMotion == 2u && dot(v, v) < 49.0) {
+    incoming(point, vec2(-reach, 0), v);
+    incoming(point, vec2(reach, 0), v);
+    incoming(point, vec2(0, -reach), v);
+    incoming(point, vec2(0, reach), v);
   }
   float speed = length(v);
   if (!(speed > 0.45 && speed < 48.0)) return now;
@@ -80,7 +120,8 @@ vec3 predict(ivec2 pixel) {
   float cycle = length(flow(forwardFlow, a) + back);
   vec3 old = textureLod(realA, uv(a), 0.0).rgb;
   float difference = distanceRGB(old, warped);
-  if (distanceRGB(warped, now) > 0.16 &&
+  float change = distanceRGB(warped, now);
+  if (change > 0.16 &&
       (cycle > tolerance || difference > 0.10 || length(back - v) > max(2.2, 0.32 * speed))) {
     // Uncovered background has no reliable match of its own. Verify the
     // outgoing edge in both directions before letting it vacate this pixel.
@@ -97,7 +138,13 @@ vec3 predict(ivec2 pixel) {
   float trust = 1.0 - smoothstep(tolerance, 2.5 * tolerance, cycle);
   trust *= 1.0 - smoothstep(0.10, 0.31, difference);
   // Hold static high-contrast details (reticles, captions, HUD) in place.
-  if (distanceRGB(now, warped) > 0.05) {
+  if (change > 0.05) {
+    // A valid outgoing edge does not establish the colour of a different
+    // object moving the other way. Ease back to B on opposing motion.
+    // A newly exposed stationary background has zero opposition.
+    float opposing = -dot(v, back) / speed;
+    trust *= 1.0 - smoothstep(1.5, 3.5, opposing);
+    if (trust <= 0.0) return now;
     vec2 direction = v / max(abs(v.x), abs(v.y));
     if (distanceRGB(now, texelFetch(realA, pixel, 0).rgb) < 0.012)
       trust *= 1.0 - screenDetail(point, now, direction);
@@ -108,6 +155,7 @@ vec3 predict(ivec2 pixel) {
 }
 
 void main() {
+  classifyTile();
   ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
   if (any(greaterThanEqual(pixel, pc.a.xy))) return;
   imageStore(picture, pixel, vec4(predict(pixel), 1.0));

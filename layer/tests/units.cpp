@@ -1059,7 +1059,54 @@ static void TestAlternatingQueue() {
   EXPECT(std::abs(fills - 4800) < 16, "40 fps steady output lost cadence: %d fills", fills);
 }
 
+static void TestDeckBudget() {
+  using Risk = DeckBudget::Risk;
+  DeckBudget budget;
+  uint64_t now = 1000000000;
+  auto step = [&](uint64_t wait, uint64_t dt = 33333333) {
+    budget.Wait(wait);
+    return budget.Observe(now += dt, true);
+  };
+  for (int i = 0; i < 900; ++i) {
+    step(i % 6 ? 8000000 : 500000);
+    EXPECT(!budget.Probe(), "isolated waits must not disturb capped 30");
+  }
+  step(0);
+  for (int i = 0; i < 6; ++i) step(8000000);
+  EXPECT(budget.Probe() && !budget.Probe(), "expected a single recovery probe");
+  EXPECT(!step(0, 21000000) && !step(0) && !step(0), "transitional interval counted");
+  for (int i = 0; i < 90; ++i) {
+    step(9000000);
+    EXPECT(!budget.Probe(), "early retry against a fixed 30 fps cap");
+  }
+  for (int i = 0; i < 6; ++i) step(9000000);
+  EXPECT(budget.Probe(), "persistent acquisition pressure no longer probed");
+  EXPECT(!step(0) && !step(0, 26000000) && step(0, 24000000), "recovery not observed");
+  for (int i = 0; i < 210; ++i) {
+    step(12000000, 25000000);
+    EXPECT(!budget.Probe(), "fractional cadence hit near-30 probe");
+  }
+
+  auto sample = [&](uint64_t cost) {
+    budget.Completed(now, now + cost);
+    now += 33333333;
+  };
+  for (int i = 0; i < 3; ++i) sample(8000000);
+  EXPECT(budget.Forecast(now, now + 16666667) == Risk::kUnknown, "cold budget");
+  sample(8000000);
+  EXPECT(budget.Forecast(now, now + 16666667) == Risk::kSafe, "affordable prediction");
+  EXPECT(budget.Forecast(now, now + 7000000) == Risk::kLate, "real driver ate the budget");
+  sample(20000000);
+  EXPECT(budget.Forecast(now, now + 14500000) == Risk::kLate, "jitter margin missing");
+  for (int i = 0; i < 10; ++i) sample(12000000);
+  EXPECT(budget.Forecast(now, now + 14500000) == Risk::kSafe, "stale cost retained");
+  EXPECT(budget.Forecast(now + 2000000000, now + 2016000000) == Risk::kUnknown, "expired history");
+  budget.Observe(now, false);
+  EXPECT(budget.Forecast(now, now + 16666667) == Risk::kUnknown, "mode reset");
+}
+
 int main() {
+  TestDeckBudget();
   TestContinuousSearch();
   TestDisplayLead();
   TestAlternatingQueue();

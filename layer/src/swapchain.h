@@ -111,6 +111,9 @@ class Swapchain {
     bool fills = false, reduced_flow = false, short_search = false;
     float ahead = 0;
     uint64_t issue_ns = 0, done_ns = 0;  // game present, observed fence (0 when handed directly to WSI)
+    uint64_t prediction_start_ns = 0;
+    bool profile_stages = false;
+    DeckBudget::Risk risk = DeckBudget::Risk::kUnknown;
     uint64_t period_ns = 0;
     bool deck_60 = false;
     uint64_t probe_delay_ns = 0;  // measuring the refresh: the wait before the frame is presented
@@ -151,6 +154,8 @@ class Swapchain {
   void RecordCopy(Slot& slot, VkImage game_image, bool overlay);
   void RecordOutputs(Slot& slot, Job& job, const std::array<float, kMaxGenerated>& phases, bool overlay);
   VkResult TryAcquire(VkSemaphore semaphore, uint32_t* index, bool wait);
+  template <typename Acquire>
+  VkResult AcquireTimed(uint64_t start, uint64_t timeout_ns, Acquire& acquire, uint64_t& overlap);
   void ApplyFpsCap(double cap);
   // The refresh to pace for: the user's, the measured one, or what the system says. Starts the measuring when it is due.
   float Refresh(const Settings& settings, uint64_t now);
@@ -229,6 +234,18 @@ class Swapchain {
 
   std::mutex pace_mutex_;
   DeckPacer deck_;
+  DeckBudget budget_;
+  unsigned stage_counter_ = 0;  // game thread
+  struct Samples {
+    FrameDelays acquire_poll, acquire_finite, acquire_infinite;
+    FrameDelays queue_lock, synthetic_driver, synthetic_late;
+    FrameDelays pyramid, search, compose;
+    uint32_t poll_samples = 0, finite_samples = 0, infinite_samples = 0;
+    uint32_t queue_samples = 0, synthetic_samples = 0, stage_samples = 0;
+    uint32_t feedback_samples = 0, recovery_probes = 0, recovery_hits = 0;
+    uint32_t budget_samples = 0, budget_risks = 0, budget_late = 0;
+    uint32_t budget_hits = 0;
+  } samples_;  // pace_mutex_
   FrameDelays submit_delays_, return_delays_, hold_delays_, display_delays_;
   uint32_t direct_reals_ = 0, predicted_frames_ = 0;
   FrameDelays generation_delays_, completion_delays_;
@@ -294,10 +311,37 @@ class Swapchain {
 template <typename Acquire>
 VkResult Swapchain::AcquireForGame(uint64_t timeout_ns, Acquire&& acquire) {
   const uint64_t start = NowNs();
+  uint64_t overlap = 0;
+  const VkResult result = AcquireTimed(start, timeout_ns, acquire, overlap);
+  const uint64_t elapsed = NowNs() - start;
+  // Never extend a finite timeout or poll waiting for instrumentation.
+  std::unique_lock<std::mutex> lock(pace_mutex_, std::try_to_lock);
+  if (lock.owns_lock()) {
+    if (!timeout_ns) {
+      samples_.acquire_poll.Add(elapsed);
+      ++samples_.poll_samples;
+    } else if (timeout_ns == UINT64_MAX) {
+      samples_.acquire_infinite.Add(elapsed);
+      ++samples_.infinite_samples;
+    } else {
+      samples_.acquire_finite.Add(elapsed);
+      ++samples_.finite_samples;
+    }
+    if (timeout_ns && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR))
+      budget_.Wait(std::min(elapsed, overlap));
+  }
+  return result;
+}
+
+template <typename Acquire>
+VkResult Swapchain::AcquireTimed(uint64_t start, uint64_t timeout_ns, Acquire& acquire, uint64_t& overlap) {
   std::unique_lock<std::mutex> jobs(job_mutex_);
+  // Do not count a subsequent blocking driver call after all jobs retired.
+  if (pending_fills_) overlap = UINT64_MAX;
   for (;;) {
     const uint32_t pending = pending_;
     jobs.unlock();
+    if (!pending && overlap) overlap = NowNs() - start;
     // An asynchronous present can invalidate the swapchain after the game has
     // returned from present. Let it recreate before a potentially infinite acquire.
     const VkResult prior = VkResult(last_result_.load());
