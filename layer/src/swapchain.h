@@ -101,7 +101,7 @@ class Swapchain {
     Queue* queue = nullptr;
     VkFence fence = VK_NULL_HANDLE;
     VkQueryPool timestamps = VK_NULL_HANDLE;
-    bool fills = false, reduced_interpolation = false;
+    bool fills = false, reduced_flow = false;
     float ahead = 0;
     uint64_t issue_ns = 0, done_ns = 0;  // game present, observed fence (0 when handed directly to WSI)
     uint64_t period_ns = 0;
@@ -139,7 +139,8 @@ class Swapchain {
 
   VkResult Passthrough(Queue& queue, const VkPresentInfoKHR& info, bool overlay = false);
   VkResult Generate(Queue& queue, const VkPresentInfoKHR& info, const Settings& settings, uint64_t now, bool overlay);
-  zerofg::InlinePacer::Plan PlanPair(const Settings& settings, uint64_t now, uint64_t period, float& ahead);
+  zerofg::InlinePacer::Plan PlanPair(const Settings& settings, uint64_t now, uint64_t period, float& ahead,
+                                    bool& direct);
   void RecordCopy(Slot& slot, VkImage game_image, bool overlay);
   void RecordOutputs(Slot& slot, Job& job, const std::array<float, kMaxGenerated>& phases, bool overlay);
   VkResult TryAcquire(VkSemaphore semaphore, uint32_t* index, bool wait);
@@ -150,6 +151,7 @@ class Swapchain {
   void ObserveTrim(uint64_t actual_ns);
   void ForgetPair();
   void ReportStatus(const Settings& settings, uint64_t now, const char* state);
+  void ClearDeckSamples();  // pace_mutex_ held
 
   void StartThreads();
   void StopThreads();
@@ -221,6 +223,7 @@ class Swapchain {
   std::mutex pace_mutex_;
   DeckPacer deck_;
   FrameDelays submit_delays_, return_delays_, hold_delays_, display_delays_;
+  uint32_t direct_reals_ = 0, predicted_frames_ = 0;
   FrameDelays generation_delays_, completion_delays_;
   zerofg::InlinePacer pacer_;
   zerofg::InlineReadiness readiness_;
@@ -272,6 +275,7 @@ class Swapchain {
   void DumpPresented(Queue& queue, VkImage image);
   void WriteImage(const std::string& path, uint32_t slot);
   void DestroyDumps();
+  uint64_t trace_issue_ns_ = 0;
   void WriteTrace(const Job& job, const Output& output, uint64_t started, uint64_t ended, VkResult result);
   void TraceCancelledPrediction(uint64_t issue, bool late);
 #endif

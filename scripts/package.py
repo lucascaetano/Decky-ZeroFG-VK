@@ -81,12 +81,14 @@ def main(scene=None):
         sys.exit("Steam Deck requires a Linux x86-64 Vulkan shared library")
     if b"ZEROFG_TEST_TIME_SCALE" in library or b"ZEROFG_DUMP" in library:
         sys.exit("test layer cannot be packaged as a release")
-    # Do not ship a new UI with the old overload detector, or vice versa.
+    # Require both the dynamic real-first layer and its matching panel.
     if not all(key in library for key in (b"predict_30", b"deck_pressure", b"reduced_flow",
-                                          b"generation_p95_ms", b"completion_p95_ms")):
+                                          b"generation_p95_ms", b"completion_p95_ms",
+                                          b"direct_reals", b"predicted_frames")):
         sys.exit("outdated layer: rebuild with scripts/build-layer.sh")
     panel = (ROOT / "dist/index.js").read_bytes()
-    if not all(key in panel for key in (b"predict_30", b"deck_pressure", b"reduced_flow", b"vkd3d_low_latency")):
+    if not all(key in panel for key in (b"predict_30", b"deck_pressure", b"reduced_flow",
+                                       b"vkd3d_low_latency", b"30 to 59 fps")):
         sys.exit("outdated panel: rebuild with npm run build")
     version = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
     target = ROOT / "out" / f"{NAME}-v{version}.zip"

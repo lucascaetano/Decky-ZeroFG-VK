@@ -16,10 +16,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 LAYER = "VK_LAYER_ZEROFG_frame_generation_decktest"
-VARIABLE_RATES = (37, 44, 52, 34, 30, 47, 60, 39, 30, 41)
+VARIABLE_RATES = (37, 44, 52, 34, 30, 47, 55, 59, 60, 39, 30, 41)
 
 
-def summarize(samples):
+def summarize(samples, fps=30):
     """Each sample is a roughly one-second window. Never claim a global frame p95."""
     if not samples:
         raise ValueError("A camada não enviou amostras válidas. Confira a sessão gráfica e o driver Vulkan.")
@@ -27,7 +27,10 @@ def summarize(samples):
     steady = samples[2:] if len(samples) >= 4 else samples
 
     def values(key):
-        return [item[key] for item in steady if key in item and (key.endswith("_fps") or item[key] > 0)]
+        # A direct handoff really does have zero post-fence hold.
+        return [item[key] for item in steady if key in item and (
+            key.endswith("_fps") or item[key] > 0 or (key == "hold_p95_ms" and item.get("submit_p95_ms", 0) > 0)
+        )]
 
     def median(key):
         data = values(key)
@@ -35,16 +38,20 @@ def summarize(samples):
 
     modes = [item["deck_mode"] for item in steady]
     pauses = [item.get("deck_pressure") or "unknown" for item in steady if item["deck_mode"] == "busy"]
+    def matched(rate):
+        return sum(abs(item["real_fps"] - rate) <= 1.5 and abs(item["shown_fps"] - 60) <= 2
+                   and item.get("submit_p95_ms", 0) > 0 for item in samples[2:])
+
     return {
         "janelas": len(steady),
         "modos": {name: modes.count(name) for name in sorted(set(modes))},
         "janelas_em_pausa": {reason: pauses.count(reason) for reason in sorted(set(pauses))},
         "janelas_fluxo_reduzido": sum(1 for item in steady if item.get("reduced_flow") and item["deck_mode"] in ("fill", "predict")),
         # A median of 60 could hide a stall in the middle of a run.
-        "janelas_30_para_60": sum(
-            abs(item["real_fps"] - 30) <= 1.5 and abs(item["shown_fps"] - 60) <= 2
-            and item.get("submit_p95_ms", 0) > 0 for item in samples[2:]
-        ),
+        "janelas_30_para_60": matched(30),
+        "janelas_na_meta": matched(fps) if isinstance(fps, int) else None,
+        "reais_diretos": sum(item.get("direct_reals", 0) for item in steady),
+        "previsoes_enviadas": sum(item.get("predicted_frames", 0) for item in steady),
         "janelas_com_apresentacao": len(values("display_p95_ms")),
         "janelas_com_retorno": len(values("return_p95_ms")),
         "reais_fps": median("real_fps"),
@@ -60,16 +67,19 @@ def summarize(samples):
     }
 
 
-def compare_30(runs):
-    """Compare matched 30/60 windows only, with the order reversed on the second pair."""
+def compare_runs(runs, fps):
+    """Compare matched windows only, with the order reversed on the second pair."""
+    if not isinstance(fps, int) or not 30 <= fps <= 59:
+        return None
     if len(runs) != 4 or [r["previsao"] for r in runs] != [False, True, True, False]:
         return None
     for run in runs:
         data = run["resumo"]
         mode = "predict" if run["previsao"] else "fill"
-        if (run["entrada_fps"] != 30 or data["janelas"] < 2 or data["modos"] != {mode: data["janelas"]}
-                or data["janelas_30_para_60"] != data["janelas"]
-                or abs(data["reais_fps"] - 30) > 1.5 or abs(data["enviados_fps"] - 60) > 2
+        if (run["entrada_fps"] != fps or data["janelas"] < 2 or data["modos"] != {mode: data["janelas"]}
+                or data["janelas_na_meta"] != data["janelas"]
+                or bool(data["reais_diretos"]) != run["previsao"] or bool(data["previsoes_enviadas"]) != run["previsao"]
+                or abs(data["reais_fps"] - fps) > 1.5 or abs(data["enviados_fps"] - 60) > 2
                 or data["envio_mediana_p95_ms"] is None):
             return None
 
@@ -84,6 +94,10 @@ def compare_30(runs):
     return {"reducao_envio_ms": difference("envio_mediana_p95_ms"),
             "reducao_retorno_ms": difference("retorno_mediana_p95_ms") if returned else None,
             "reducao_apresentacao_ms": difference("apresentacao_mediana_p95_ms") if display else None}
+
+
+def compare_30(runs):
+    return compare_runs(runs, 30)
 
 
 def scene_args(fps, seconds):
@@ -147,7 +161,7 @@ def measure(scene, work, fps, hz, size, seconds, predict):
             log.seek(0)
             detail = log.read().decode("utf-8", "replace").strip()[-600:]
             raise RuntimeError(f"A cena não concluiu a medição (código {process.returncode}).\n{detail}")
-    return {"entrada_fps": fps, "previsao": predict, "resumo": summarize(samples), "amostras": samples}
+    return {"entrada_fps": fps, "previsao": predict, "resumo": summarize(samples, fps), "amostras": samples}
 
 
 def main():
@@ -156,9 +170,11 @@ def main():
                         help="frequência já configurada na tela (padrão 60)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--fps", type=int, choices=range(15, 91), nargs="+", metavar="FPS",
-                      default=[30, 40, 44, 45, 50, 60], help="taxas da cena, de 15 a 90 FPS")
-    mode.add_argument("--comparar-30", action="store_true",
-                      help="compara quatro rodadas a 30 FPS com e sem resposta rápida")
+                      default=[30, 35, 40, 44, 45, 50, 55, 59, 60], help="taxas da cena, de 15 a 90 FPS")
+    mode.add_argument("--comparar", type=int, choices=range(30, 60), metavar="FPS",
+                      help="compara quatro rodadas com e sem Real primeiro, de 30 a 59 FPS")
+    mode.add_argument("--comparar-30", dest="comparar", action="store_const", const=30,
+                      help="atalho para --comparar 30")
     mode.add_argument("--variar", action="store_true",
                       help="alterna entre 30 e 60 FPS na mesma cena, mostrando as mudanças de modo")
     parser.add_argument("--segundos", type=int, choices=range(6, 61), metavar="N",
@@ -166,8 +182,8 @@ def main():
     parser.add_argument("--size", choices=["1280x800", "1280x720", "960x600", "480x270"], default="1280x800")
     args = parser.parse_args()
     seconds = args.segundos or (36 if args.variar else 9)
-    if args.comparar_30 and args.hz < 60:
-        parser.error("A comparação de 30 para 60 FPS precisa de uma tela a pelo menos 60 Hz.")
+    if args.comparar and args.hz < 60:
+        parser.error("A comparação com a meta de 60 FPS precisa de uma tela a pelo menos 60 Hz.")
     if sys.platform != "linux" or platform.machine() != "x86_64" or not os.environ.get("DISPLAY"):
         parser.error("Execute no modo Desktop do Steam Deck, em um terminal com X11 ou XWayland.")
     print("Cena sintética. Os tempos de envio não medem o atraso entre o botão e a tela.")
@@ -182,14 +198,14 @@ def main():
             scene.chmod(0o700)
         if args.variar:
             cases = [(VARIABLE_RATES, True)]
-        elif args.comparar_30:
-            cases = [(30, enabled) for enabled in (False, True, True, False)]
+        elif args.comparar:
+            cases = [(args.comparar, enabled) for enabled in (False, True, True, False)]
         else:
             cases = [(fps, True) for fps in args.fps]
         for i, (fps, predict) in enumerate(cases):
-            state = "ligada" if predict else "desligada"
+            state = "ligado" if predict else "desligado"
             rates = " → ".join(map(str, fps)) if args.variar else str(fps)
-            print(f"[{i + 1}/{len(cases)}] Cena a {rates} FPS, resposta rápida {state}", flush=True)
+            print(f"[{i + 1}/{len(cases)}] Cena a {rates} FPS, Real primeiro {state}", flush=True)
             work = path / str(i)
             work.mkdir()
             result = measure(scene, work, fps, args.hz, args.size, seconds, predict)
@@ -199,6 +215,7 @@ def main():
             delay = f"{send:.2f} ms" if send is not None else "sem amostras"
             modes = ", ".join(f"{count} {mode}" for mode, count in data["modos"].items())
             print(f"  Medianas de {data['reais_fps']} → {data['enviados_fps']} FPS | envio p95 típico {delay} | {modes}")
+            print(f"  {data['reais_diretos']} reais enviados direto e {data['previsoes_enviadas']} previsões enviadas")
             if data["retorno_mediana_p95_ms"] is not None:
                 print(f"  Retorno do driver p95 típico {data['retorno_mediana_p95_ms']:.2f} ms")
             if data["geracao_gpu_mediana_p95_ms"] is not None:
@@ -214,12 +231,13 @@ def main():
     report = ROOT / f"resultado-deck-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.json"
     duration = "segundos_da_sequencia" if args.variar else "segundos_por_taxa"
     payload = {"resolucao": args.size, "hz_informados": args.hz, duration: seconds, "testes": runs}
-    if args.comparar_30:
-        delta = payload["comparacao"] = compare_30(runs)
+    if args.comparar:
+        delta = payload["comparacao"] = compare_runs(runs, args.comparar)
         if delta is None:
-            print("Comparação inconclusiva. Confira se os dois modos mantiveram 30 → 60 FPS sem pausas.")
+            print(f"Comparação inconclusiva. Confira se houve previsão e interpolação a {args.comparar} → 60 FPS "
+                  "sem pausas. Perto de 60 FPS, o modo sem previsão pode operar em nativo.")
         else:
-            print(f"Redução média no envio p95 com resposta rápida de {delta['reducao_envio_ms']:+.2f} ms.")
+            print(f"Redução média no envio p95 com Real primeiro de {delta['reducao_envio_ms']:+.2f} ms.")
             if delta["reducao_retorno_ms"] is not None:
                 print(f"Redução média até o retorno do driver p95 de {delta['reducao_retorno_ms']:+.2f} ms.")
             if delta["reducao_apresentacao_ms"] is not None:

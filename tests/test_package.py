@@ -31,18 +31,20 @@ class DeckPackageTest(unittest.TestCase):
         self.header = bytearray(64)
         self.header[:7] = b"\x7fELF\x02\x01\x01"
         self.header[16:20] = b"\x03\x00\x3e\x00"
-        self.lib.write_bytes(self.header + b"predict_30 deck_pressure reduced_flow generation_p95_ms completion_p95_ms")
-        (self.root / "dist/index.js").write_bytes(b"predict_30 deck_pressure reduced_flow vkd3d_low_latency")
+        self.lib.write_bytes(self.header + b"predict_30 deck_pressure reduced_flow generation_p95_ms completion_p95_ms "
+                             b"direct_reals predicted_frames")
+        (self.root / "dist/index.js").write_bytes(b"predict_30 deck_pressure reduced_flow vkd3d_low_latency 30 to 59 fps")
 
     def test_rejects_stale_panel_or_layer(self):
         panel = self.root / "dist/index.js"
         latest = panel.read_bytes()
-        for old in (b"deck_60", b"predict_30", b"predict_30 deck_pressure"):
+        for old in (b"deck_60", b"predict_30", b"predict_30 deck_pressure", latest.split(b"30 to 59 fps")[0]):
             panel.write_bytes(old)
             with self.assertRaisesRegex(SystemExit, "outdated panel"):
                 package.main()
         panel.write_bytes(latest)
-        for old in (b"deck_60", b"predict_30", b"predict_30 deck_pressure"):
+        for old in (b"deck_60", b"predict_30", b"predict_30 deck_pressure",
+                    b"predict_30 deck_pressure reduced_flow generation_p95_ms completion_p95_ms"):
             self.lib.write_bytes(self.header + old)
             with self.assertRaisesRegex(SystemExit, "outdated layer"):
                 package.main()
@@ -124,6 +126,7 @@ class DeckReportTest(unittest.TestCase):
     def test_variable_benchmark_keeps_the_same_swapchain(self):
         rates = medir.VARIABLE_RATES
         self.assertEqual((min(rates), max(rates)), (30, 60))
+        self.assertIn(59, rates)
         self.assertEqual(rates.count(30), 2)
         for seconds in (6, 36, 60):
             args = medir.scene_args(rates, seconds)
@@ -138,6 +141,7 @@ class DeckReportTest(unittest.TestCase):
         runs = []
         for prediction, submit in [(False, 19), (True, 3), (True, 2), (False, 20)]:
             sample = dict(real_fps=30, shown_fps=60, deck_mode="predict" if prediction else "fill",
+                          direct_reals=30 if prediction else 0, predicted_frames=30 if prediction else 0,
                           submit_p95_ms=submit, return_p95_ms=submit + (5 if prediction else 1), skipped=0)
             runs.append(dict(entrada_fps=30, previsao=prediction, resumo=medir.summarize([sample] * 5)))
         self.assertEqual(medir.compare_30(runs), {"reducao_envio_ms": 17, "reducao_retorno_ms": 13,
@@ -160,6 +164,7 @@ class DeckReportTest(unittest.TestCase):
             runs = []
             for i, enabled in enumerate((False, True, True, False)):
                 good = dict(real_fps=30, shown_fps=60, deck_mode="predict" if enabled else "fill",
+                            direct_reals=30 if enabled else 0, predicted_frames=30 if enabled else 0,
                             submit_p95_ms=1 if enabled else 20, skipped=0)
                 samples = [good] * length
                 if i == 2 and length == 6:
@@ -168,6 +173,29 @@ class DeckReportTest(unittest.TestCase):
                 self.assertEqual(result["enviados_fps"], 60)
                 runs.append(dict(entrada_fps=30, previsao=enabled, resumo=result))
             self.assertIsNone(medir.compare_30(runs))
+
+    def test_fractional_comparison_checks_real_submissions_and_predictions(self):
+        for fps in range(30, 60):
+            runs = []
+            for enabled in (False, True, True, False):
+                sample = dict(real_fps=fps, shown_fps=60, deck_mode="predict" if enabled else "fill",
+                              direct_reals=fps if enabled else 0, predicted_frames=60 - fps if enabled else 0,
+                              submit_p95_ms=0.1 if enabled else 17, hold_p95_ms=0 if enabled else 12, skipped=0)
+                # At 59 fps a window with no predictions can alternate with one with two.
+                samples = [sample] * 6
+                if enabled and fps == 59:
+                    samples[3] = dict(sample, shown_fps=59, predicted_frames=0)
+                    samples[4] = dict(sample, shown_fps=61, predicted_frames=2)
+                data = medir.summarize(samples, fps)
+                self.assertEqual(data["apos_fence_mediana_p95_ms"], 0 if enabled else 12)
+                runs.append(dict(entrada_fps=fps, previsao=enabled, resumo=data))
+            self.assertEqual(medir.compare_runs(runs, fps)["reducao_envio_ms"], 16.9)
+            self.assertIsNone(medir.compare_runs(runs, fps + 1))
+            for key, value in [("previsoes_enviadas", 0), ("reais_diretos", 0), ("janelas_na_meta", 3)]:
+                with mock.patch.dict(runs[1]["resumo"], {key: value}):
+                    self.assertIsNone(medir.compare_runs(runs, fps))
+            with mock.patch.dict(runs[0]["resumo"], {"modos": {"native": 4}}):
+                self.assertIsNone(medir.compare_runs(runs, fps))
 
     def test_distinguishes_gpu_work_from_slow_completion_and_pause_reasons(self):
         sample = dict(real_fps=44, shown_fps=60, deck_mode="fill", generation_p95_ms=3,

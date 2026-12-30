@@ -490,27 +490,32 @@ static void TestOverlay() {
   EXPECT(DrawText("", 2).width == 0 && DrawText("\t", 2).width == 0, "a box for nothing");
 }
 
-// The 30 fps fast path shows the current image before predicting half a step
-// forward. A change to interpolation must never replay the same motion backwards.
+// The real must lead on *every* pair, including fractional real-only slots.
+// A change to interpolation must never replay the same motion backwards.
 static void TestRealFirst() {
   using Mode = DeckPacer::Mode;
   EXPECT(DeckPacer::PredictionDeadline(100, 102, 116) == 118, "ignored submission time");
   EXPECT(DeckPacer::PredictionDeadline(100, 123, 116) == 120, "uncapped prediction delay");
   EXPECT(DeckPacer::PredictionDeadline(100, 99, 116) == 116, "non-monotonic clock moved a prediction");
   for (double hz : {0., 59.94, 60., 90.}) {
-    for (double fps : {29.97, 30., 31., 32., 35., 40., 45., 50.}) {
+    for (int input = 29; input <= 59; ++input) {
+      const double fps = input == 29 ? 29.97 : double(input);
       DeckPacer clock;
       uint64_t now = 1000000000000, sent = 0, start = 0;
-      unsigned fills = 0, predictions = 0;
+      unsigned fills = 0, predictions = 0, direct = 0;
       for (int frame = 0; frame < 1860; ++frame) {
         if (frame == 60) start = now;
         now += uint64_t(std::llround(1e9 / fps));
-        if (clock.Observe(now, hz) != Mode::kFill) continue;
+        if (clock.Observe(now, hz, true) != Mode::kFill) continue;
         const auto p = clock.Schedule(now, sent != 0, sent > now, true);
+        clock.Submitted(now + 300000);
+        if (p.generated_ns) clock.Submitted(p.generated_ns + 300000);
+        if (frame >= 60 && p.real_ns == now && (p.ahead || p.direct)) ++direct;
         if (p.ahead > 0) {
-          EXPECT(p.real_ns == now && p.generated_ns == now + clock.period_ns(), "held the real frame");
+          const uint64_t middle = std::min(clock.period_ns(), uint64_t(std::llround(1e9 / fps)) / 2);
+          EXPECT(p.real_ns == now && p.generated_ns == now + middle, "wrong order or deadline");
           EXPECT(p.ahead >= 0.4f && p.ahead <= 0.55f, "unbounded prediction");
-          EXPECT(std::abs(p.ahead - fps / DeckPacer::Target(hz)) < 0.002, "incorrect horizon");
+          EXPECT(std::abs(p.ahead - 0.5f) < 0.002, "incorrect horizon");
           if (frame >= 60) ++predictions;
         }
         if (p.generated_ns) {
@@ -523,14 +528,15 @@ static void TestRealFirst() {
       const double rate = (1800 + fills) * 1e9 / double(now - start);
       EXPECT(std::abs(rate - target) < .15, "%.2f -> %.2f (expected %.2f)", fps, rate, target);
       if (fps <= 31) EXPECT(predictions > 1600, "not predicting at %.2f fps", fps);
-      if (fps >= 35) EXPECT(!predictions, "predicted at %.2f fps", fps);
+      EXPECT(predictions == fills && predictions > 0 && direct == 1800,
+             "at %.2f fps: %u predictions, %u fills, %u real-first", fps, predictions, fills, direct);
     }
   }
   DeckPacer clock;
   uint64_t now = 1000000000000;
   const auto step = [&](int ms, bool enabled = true, bool backlog = false, double hz = 60) {
     now += uint64_t(ms) * 1000000;
-    if (clock.Observe(now, hz) != Mode::kFill) return DeckPacer::Plan{};
+    if (clock.Observe(now, hz, enabled) != Mode::kFill) return DeckPacer::Plan{};
     return clock.Schedule(now, true, backlog, enabled);
   };
   for (int i = 0; i < 15; ++i) step(33);
@@ -553,6 +559,16 @@ static void TestRealFirst() {
   EXPECT(backed.skipped && !backed.generated_ns && !backed.real_ns, "queued a prediction behind a real");
   for (int i = 0; i < 40; ++i) EXPECT(!step(33, true, false, 40).ahead, "prediction at 40 Hz");
   for (int i = 0; i < 80; ++i) EXPECT(!step(i % 2 ? 23 : 44).ahead, "predicted unstable motion");
+  for (int i = 0; i < 64; ++i) EXPECT(!step(42).ahead, "predicted below 24 fps");
+  for (int i = 0; i < 40; ++i) step(20);
+  for (int i = 0; i < 60; ++i) {
+    const auto blocked = step(20, true, true);
+    EXPECT(!blocked.direct && !blocked.ahead, "fast real overtook an older present");
+  }
+  for (int i = 0; i < 600; ++i) {
+    const auto mode = clock.Observe(now += 16666667, 60, true);
+    if (i >= 12) EXPECT(mode == Mode::kNative, "manufactured extras at 60 fps");
+  }
 }
 
 // No fixed-rate segments. The game continually moves between 30 and 60 fps
@@ -571,7 +587,7 @@ static void TestContinuousRate() {
       const double noise = (int(rng() % 1001) - 500) / 500.0;
       const double fps = 45.0 + 14.5 * std::sin(frame * 0.0071) + 0.5 * noise;
       now += uint64_t(1e9 / fps);
-      const Mode mode = clock.Observe(now, hz);
+      const Mode mode = clock.Observe(now, hz, true);
       if (mode != Mode::kFill) {
         native += mode == Mode::kNative;
         busy += mode == Mode::kBusy;
@@ -579,6 +595,8 @@ static void TestContinuousRate() {
         continue;
       }
       const auto plan = clock.Schedule(now, ready != 0, ready > now, true, !prior_fill);
+      clock.Submitted(now + 300000);
+      if (plan.generated_ns) clock.Submitted(plan.generated_ns + 300000);
       prior_fill = plan.generated_ns != 0;
       ready = std::max(now + 1000000, plan.real_ns);
       late += plan.skipped;
@@ -593,7 +611,7 @@ static void TestContinuousRate() {
       }
     }
     const double rate = (frames + fills) * 1e9 / double(now - start);
-    EXPECT(native > 100 && predictions > 100 && fills > predictions && !busy,
+    EXPECT(native > 100 && predictions > 0.98 * fills && !busy,
            "unexpected modes at %.0f Hz: %d native, %d predicted, %d fills, %d paused",
            hz, native, predictions, fills, busy);
     EXPECT(rate >= 58.0 && rate <= 60.25, "continuous input at %.0f Hz: %.2f fps", hz, rate);
@@ -602,31 +620,144 @@ static void TestContinuousRate() {
   }
 }
 
+// A one-frame phase shift must not discard the fraction accumulated at 59.
+static void TestNativeBoundary() {
+  using Mode = DeckPacer::Mode;
+  for (double panel : {59.94, 60., 90.}) {
+    for (int fps : {55, 57, 58, 59, 60}) {
+      DeckPacer clock;
+      const uint64_t start = 10000000000;
+      std::mt19937 rng(934);
+      int predictions = 0, real_only = 0, paused = 0, native = 0;
+      bool previous = false;
+      for (int i = 0; i < fps * 61; ++i) {
+        const uint64_t now = start + uint64_t(i) * 1000000000 / fps + rng() % 2400001;
+        const Mode mode = clock.Observe(now, panel, true);
+        if (i >= fps) {
+          native += mode == Mode::kNative;
+          paused += mode == Mode::kBusy;
+        }
+        if (mode != Mode::kFill) {
+          previous = false;
+          continue;
+        }
+        const auto plan = clock.Schedule(now, previous, false, true);
+        previous = true;
+        clock.Submitted(now + 300000);
+        if (plan.generated_ns) clock.Submitted(plan.generated_ns + 300000);
+        if (plan.generated_ns) clock.Complete(now, now + 5000000, 4000000);
+        if (i >= fps) {
+          predictions += plan.ahead > 0;
+          real_only += plan.direct;
+        }
+      }
+      const double expected = std::max(0., DeckPacer::Target(panel) - fps) * 60;
+      EXPECT(std::abs(predictions - expected) < 8 && !paused,
+             "%d fps at %.2f Hz: %d predictions in 60s, expected %.1f", fps, panel, predictions, expected);
+      if (fps < 60) EXPECT(predictions + real_only > fps * 59, "%d fps spent %d frames native", fps, native);
+      else EXPECT(native > fps * 59 && !predictions, "oscillated at 60 fps: %d native", native);
+    }
+  }
+  // A short catch-up frame after a delayed wake-up is bad input for
+  // prediction. It must not delay the next real by an interpolation tick.
+  for (int fps : {44, 50, 55, 58, 59}) {
+    DeckPacer clock;
+    bool previous = false;
+    int direct = 0, extras = 0, held = 0;
+    uint64_t last = 0;
+    for (int i = 0; i < 30 * fps; ++i) {
+      const uint64_t jitter = i % 31 == 7 || i % 31 == 10 ? 6500000 : 0;
+      const uint64_t now = 10000000000 + uint64_t(i) * 1000000000 / fps + jitter;
+      if (clock.Observe(now, 60, true) != Mode::kFill) {
+        previous = false;
+        continue;
+      }
+      const auto p = clock.Schedule(now, previous, false, true);
+      direct += p.direct || p.ahead > 0;
+      held += p.real_ns > now;
+      clock.Submitted(now + 300000);
+      if (p.generated_ns) {
+        ++extras;
+        EXPECT(p.ahead > 0 && previous && now - last >= 13500000, "predicted across a short catch-up frame");
+        clock.Complete(now, now + 4000000, 3000000);
+        clock.Submitted(p.generated_ns + 300000);
+      }
+      previous = true;
+      last = now;
+    }
+    EXPECT(!held && direct >= fps * 27 && extras > 0,
+           "jitter at %d fps: %d held, %d direct, %d extras", fps, held, direct, extras);
+  }
+}
+
+// A late presenter can release multiple queued frames in a burst. Without
+// present_wait, a blind 60 fps clock could leave them in the FIFO forever.
+static void TestFifoBurst() {
+  for (double hz : {60., 90.}) {
+    for (int fps : {30, 35, 40, 44, 50, 55, 59}) {
+      DeckPacer clock;
+      uint64_t now = 1000000000000, free_at = 0;
+      const uint64_t panel = uint64_t(std::llround(1e9 / hz));
+      const auto send = [&](uint64_t at) {
+        clock.Submitted(at);
+        free_at = std::max(free_at, at) + panel;
+      };
+      int drained = 0, extras = 0;
+      for (int i = 0; i < fps * 15; ++i) {
+        now += uint64_t(std::llround(1e9 / fps));
+        if (clock.Observe(now, hz, true) != DeckPacer::Mode::kFill) continue;
+        if (i == fps * 2) {
+          // Three handoffs just before the next real. No display callback.
+          for (int n = 3; n; --n) send(now - n * 200000);
+        }
+        auto p = clock.Schedule(now, i > 0, false, true);
+        EXPECT(!p.real_ns || p.real_ns == now, "held the real after a burst");
+        if (p.skipped && i >= fps * 2) ++drained;
+        if (i >= fps * 6) {
+          EXPECT(free_at < now + panel + 2500000, "FIFO still behind at %d fps on %.0f Hz", fps, hz);
+          extras += p.generated_ns != 0;
+        }
+        send(now + 300000);
+        if (p.generated_ns) {
+          clock.Complete(now, now + 4300000, 4000000);
+          send(p.generated_ns + 300000);
+        }
+      }
+      // The 90 Hz panel may clear the burst before the next extra is due.
+      EXPECT((hz > 60 || drained) && drained <= 4, "%d drains after a burst at %d fps on %.0f Hz", drained, fps, hz);
+      EXPECT(std::abs(extras - 9 * (60 - fps)) <= 1, "failed to refill at %d fps on %.0f Hz", fps, hz);
+    }
+  }
+}
+
 static void TestChangingCost() {
   using Mode = DeckPacer::Mode;
   using Pressure = DeckPacer::Pressure;
   // Cost after reducing the motion grid. The full grid would already have
   // hit the three-strike pause. Vary the real intervals around each rate.
-  for (int fps = 32; fps <= 46; ++fps) {
+  for (bool predict : {false, true}) for (int fps = 32; fps <= 46; ++fps) {
     DeckPacer clock;
     uint64_t now = 1000000000000ull;
     int filled = 0, recovered = 0, skipped = 0, paused = 0;
     for (int i = 0; i < 22 * fps; ++i) {
       const bool heavy = i < 16 * fps;
       now += 1000000000ull / fps + (i % 5 == 0 ? 400000 : 0) - (i % 5 == 2 ? 400000 : 0);
-      if (clock.Observe(now, 60) != Mode::kFill) {
+      if (clock.Observe(now, 60, predict) != Mode::kFill) {
         if (i >= fps) ++paused;
         continue;
       }
-      const auto plan = clock.Schedule(now, true, false, true);
+      const auto plan = clock.Schedule(now, true, false, predict);
       if (plan.skipped) {
         ++skipped;
-        EXPECT(heavy && !plan.real_ns && !plan.generated_ns, "held a real while shedding load at %d fps", fps);
+        EXPECT(heavy && plan.real_ns == (predict ? now : 0) && plan.direct == predict &&
+                   clock.predicting() == predict && !plan.generated_ns,
+               "held a real while shedding load at %d fps", fps);
       }
       if (!plan.generated_ns) continue;
       if (i >= fps && heavy) ++filled;
       if (i >= 17 * fps) ++recovered;
-      clock.Complete(now, now + (heavy ? 19500000 : 5500000), heavy ? 18000000 : 4000000, !plan.ahead);
+      EXPECT(bool(plan.ahead) == predict, "wrong order after reducing flow at %d fps", fps);
+      clock.Complete(now, now + (heavy ? 19500000 : 5500000), heavy ? 18000000 : 4000000, true);
     }
     const double output = fps + filled / 15.0;
     EXPECT(!paused && output >= (fps < 35 ? 55.9 : 59.8) && output <= 60.2,
@@ -780,6 +911,8 @@ int main() {
   TestDeckPressure();
   TestChangingCost();
   TestContinuousRate();
+  TestNativeBoundary();
+  TestFifoBurst();
   TestRealFirst();
   CompareSubmission();
   CompareRealFirst();

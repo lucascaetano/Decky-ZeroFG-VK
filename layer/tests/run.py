@@ -57,18 +57,37 @@ CASES = [
     ("auto-native", ["--fps", "60"], {"auto": 1}, {"state": "native", "frames": 700}),
     # Dynamic 60: the panel clock, the real frame rate and the target are three distinct values.
     ("deck-44-lcd", ["--fps", "44", "--present-id"], {"deck_60": 1, "predict_30": 1},
-     {"ratio": 60 / 44, "target": 60, "fps": 44, "frames": 264, "display": True, "tail_ms": 19}),
+     {"ratio": 60 / 44, "target": 60, "fps": 44, "frames": 264, "display": True, "tail_ms": 19, "mode": "predict"}),
     ("deck-44-oled", ["--fps", "44", "--present-id2"], {"deck_60": 1, "predict_30": 1, "refresh_hz": 0},
-     {"ratio": 60 / 44, "target": 60, "fps": 44, "frames": 264, "display_hz": 90, "system_hz": 90, "tail_ms": 19}),
+     {"ratio": 60 / 44, "target": 60, "fps": 44, "frames": 264, "display_hz": 90, "system_hz": 90, "tail_ms": 19,
+      "mode": "predict"}),
     ("deck-44-switch", ["--fps", "44,40,48,42,46,44"], {"deck_60": 1, "predict_30": 1},
-     {"ratio": 60 / 44, "target": 60, "fps": 44, "frames": 780, "segments": [44, 40, 48, 42, 46, 44]}),
-    ("deck-varying", VARIABLE_OPTIONS, {"deck_60": 1, "predict_30": 1}, VARIABLE_CHECKS),
-    ("deck-varying-recover", VARIABLE_OPTIONS, {"deck_60": 1, "predict_30": 1}, {**VARIABLE_CHECKS, "spike": True}),
+     {"ratio": 60 / 44, "target": 60, "fps": 44, "frames": 780, "segments": [44, 40, 48, 42, 46, 44],
+      "mode": "predict"}),
+    ("deck-varying", VARIABLE_OPTIONS, {"deck_60": 1, "predict_30": 1}, {**VARIABLE_CHECKS, "mode": "predict"}),
+    ("deck-varying-recover", VARIABLE_OPTIONS, {"deck_60": 1, "predict_30": 1},
+     {**VARIABLE_CHECKS, "spike": True, "mode": "predict"}),
     ("deck-varying-cost", ["--fps", "37,34,39,36,41", "--vary", "--present-id2"], {"deck_60": 1, "predict_30": 1},
      {"ratio": 60 / 41, "target": 60, "fps": 41, "frames": 800, "segments": [37, 34, 39, 36, 41],
-      "display": True, "spike": True, "margin": True}),
+      "display": True, "spike": True, "margin": True, "mode": "predict"}),
     ("deck-recover-44", ["--fps", "44", "--srgb", "--present-id"], {"deck_60": 1, "predict_30": 1},
-     {"ratio": 60 / 44, "target": 60, "fps": 44, "frames": 308, "display": True, "spike": True, "motion": True}),
+     {"ratio": 60 / 44, "target": 60, "fps": 44, "frames": 308, "display": True, "spike": True, "mode": "predict",
+      "ahead": True}),
+    ("deck-predict-35", ["--fps", "35", "--motion-test", "--present-id"], {"deck_60": 1, "predict_30": 1},
+     {"ratio": 60 / 35, "target": 60, "fps": 35, "frames": 245, "mode": "predict", "display": True, "reversal": True}),
+    ("deck-predict-50", ["--fps", "50", "--worker", "--srgb", "--present-id2"],
+     {"deck_60": 1, "predict_30": 1, "compat": 1},
+     {"ratio": 1.2, "target": 60, "fps": 50, "frames": 350, "mode": "predict", "display": True, "ahead": True}),
+    ("deck-predict-55-oled", ["--fps", "55", "--present-id2"], {"deck_60": 1, "predict_30": 1, "refresh_hz": 90},
+     {"ratio": 60 / 55, "target": 60, "fps": 55, "frames": 440, "mode": "predict", "display_hz": 90, "ahead": True}),
+    ("deck-predict-59", ["--fps", "59", "--present-id"], {"deck_60": 1, "predict_30": 1},
+     {"ratio": 60 / 59, "target": 60, "fps": 59, "frames": 708, "mode": "predict", "display": True}),
+    ("deck-predict-native", ["--fps", "60"], {"deck_60": 1, "predict_30": 1},
+     {"state": "native", "mode": "native", "target": 60, "fps": 60, "frames": 240}),
+    ("deck-no-pipeline-59", ["--fps", "59"], {"deck_60": 1, "predict_30": 1},
+     {"state": "native", "mode": "native", "target": 60, "fps": 59, "frames": 354, "no_prediction": True}),
+    ("deck-no-pipeline-44", ["--fps", "44"], {"deck_60": 1, "predict_30": 1},
+     {"mode": "fill", "ratio": 60 / 44, "target": 60, "fps": 44, "frames": 308, "motion": True, "no_prediction": True}),
     ("deck-recover-30", ["--fps", "30", "--present-id2"], {"deck_60": 1, "predict_30": 1},
      {"ratio": 2, "target": 60, "fps": 30, "frames": 210, "display": True, "mode": "predict", "spike": True, "ahead": True}),
     ("deck-recover-hud", ["--fps", "30", "--motion-test"], {"deck_60": 1, "predict_30": 1},
@@ -132,6 +151,15 @@ CASES = [
     ("x2-no-refresh", ["--fps", "30"], {"multiplier": 2, "refresh_hz": 0}, {"ratio": 2}),
     ("too-small", ["--fps", "60", "--size", "320x200"], {"multiplier": 2}, {"state": None}),
 ]
+
+# The same fractional workloads must still work when the user turns
+# real-first off, including delayed fences and reduced-flow recovery.
+for name, options, settings, checks in list(CASES):
+    if name.startswith(("deck-44-", "deck-varying")) or name == "deck-recover-44":
+        expected = {**checks, "mode": "fill"}
+        if expected.pop("ahead", False):
+            expected["motion"] = True
+        CASES.append((name + "-interp", options, {**settings, "predict_30": 0}, expected))
 
 
 def box_edges(path):
@@ -273,13 +301,17 @@ def check_pacing(folder, target=None):
     if len(rows) < 10:
         return "no presents"
     # Deck traces contain submission deadlines. The other profiles plan scanouts.
+    if target:
+        rows = [row for row in rows if row[1]]
+        if len(rows) < 10:
+            return "not enough scheduled Deck presents"
     period = 0 if target else 1000 / REFRESH
     gaps = [b[1] - a[1] for a, b in zip(rows, rows[1:])]
     late = [b[0] - max(b[1] - period * 7 / 8, a[3]) for a, b in zip(rows, rows[1:])]
     return {"gap": statistics.median(gaps), "least": min(gaps), "late": sorted(late)[int(len(late) * 0.95)]}
 
 
-def check_deck_trace(folder, target, segments, output, lost, block=False, hitches=0):
+def check_deck_trace(folder, target, segments, output, lost, block=False, hitches=0, predict=False, fps=None):
     """Independently check the contract at the actual vkQueuePresentKHR call boundary."""
     with open(folder / "presents.csv", newline="") as file:
         rows = [list(map(int, row)) for row in csv.reader(file)]
@@ -310,7 +342,17 @@ def check_deck_trace(folder, target, segments, output, lost, block=False, hitche
                 return "did not recover real-first order on the next stable pair"
     period = round(1e9 / target)
     ages = []
+    last_real = 0
     for i, (sent, due, real, returned, issued, finished, predicted, result) in enumerate(rows):
+        if predicted and not predict:
+            return "predicted with real-first disabled"
+        if real:
+            if issued <= last_real:
+                return "real frames were reordered"
+            span = issued - last_real
+            last_real = issued
+            if not finished and due and (due != issued or not predict):
+                return "direct handoff without a matching real-first slot"
         if result < 0 and (not lost or result != -1000001004):  # VK_ERROR_OUT_OF_DATE_KHR
             return f"unexpected present result {result}"
         if sent < issued or returned < sent:
@@ -334,7 +376,10 @@ def check_deck_trace(folder, target, segments, output, lost, block=False, hitche
                 return "the real frame lost its predicted partner"
             if rows[i + 1][5] < returned:
                 return "prediction finished before the real present returned"
-            deadline = issued + period + min(sent - issued, period // 4)
+            if not 13_500_000 <= span <= 40_000_000:
+                return "predicted from an unsafe input interval"
+            delay = min(period, span // 2)
+            deadline = issued + delay + min(sent - issued, delay // 4)
             if rows[i + 1][4] != issued or rows[i + 1][1] != deadline:
                 return "wrong prediction deadline"
         elif predicted:
@@ -353,6 +398,14 @@ def check_deck_trace(folder, target, segments, output, lost, block=False, hitche
         return "unmatched prediction cancellation"
     if not ages:
         return "no real frames"
+    if predict and fps and 30 < fps < 60 and not segments:
+        tail = rows[len(rows) // 2:]
+        reals = [row for row in tail if row[2]]
+        predictions = [row for row in tail if row[6] and not row[2]]
+        if not predictions or sum(not r[5] and r[1] == r[4] for r in reals) < 0.90 * len(reals):
+            return f"real-first did not cover the fractional cadence at {fps} fps"
+        if not any(not r[6] and not r[5] and r[1] == r[4] for r in reals):
+            return f"no fast real-only slots at {fps} fps"
     transitions = []
     if segments:
         starts = [(int(line.split()[1]), int(line.split()[2])) for line in output.splitlines() if line.startswith("segment ")]
@@ -362,8 +415,8 @@ def check_deck_trace(folder, target, segments, output, lost, block=False, hitche
             # Exclude the mode-change window, shader warm-up and the last boundary frame.
             low, high = start + (end - start) // 3, end - 20_000_000
             pairs = [row for row in rows if low <= row[4] < high]
-            if fps != 30 and any(row[6] for row in pairs):
-                return f"predicted outside the 30 fps band at {fps} fps"
+            if not 30 <= fps < 60 and any(row[6] for row in pairs):
+                return f"predicted outside the real-first band at {fps} fps"
             if fps in (60, 20):
                 if any(not row[2] for row in pairs):
                     return f"generated during native segment at {fps} fps"
@@ -372,8 +425,8 @@ def check_deck_trace(folder, target, segments, output, lost, block=False, hitche
                 rate = len(pairs) * 1e9 / (high - low)
                 if abs(real - fps) > 3 or abs(rate - target) > 5:
                     return f"bad transition at {fps} fps: {real:.1f} -> {rate:.1f}"
-                if segments == VARIABLE_RATES and fps == 30 and not any(row[6] for row in pairs):
-                    return "real-first presentation did not resume in a stable 30 fps interval"
+                if predict and not any(row[6] and not row[2] for row in pairs):
+                    return f"did not predict inside the {fps} fps segment"
                 transitions.append(f"{real:.1f}->{rate:.1f}")
     return {"p50": statistics.median(ages), "p95": sorted(ages)[(95 * len(ages) - 1) // 100], "rates": transitions}
 
@@ -468,6 +521,11 @@ def run(case, args, game):
         }
         if expect.get("overlay"):
             env["ZEROFG_DUMP_PRESENTED"] = "1"
+        if expect.get("no_prediction"):
+            env["ZEROFG_TEST_NO_PREDICTION"] = "1"
+        else:
+            env.pop("ZEROFG_TEST_NO_PREDICTION", None)
+        can_predict = values.get("predict_30") and not expect.get("no_prediction")
         if expect.get("ahead") or expect.get("reversal"):
             env["ZEROFG_DUMP_PAIR"] = "1"
         layers, paths = [], [str(game.parent / "explicit")]
@@ -505,6 +563,8 @@ def run(case, args, game):
         if done.returncode == 77:
             return "skipped", output.strip().splitlines()[-1]
         problems = []
+        if expect.get("no_prediction") and "ready:" not in output:
+            problems.append("did not attempt to start the engine")
         if expect.get("lost") and "remade=1\n" not in output:
             problems.append("the game was not told that the swapchain was lost")
         if done.returncode != 0:
@@ -550,7 +610,8 @@ def run(case, args, game):
                         problems.append(f"the pacing is off: {note} {pacing}")
             if "target" in expect:
                 timing = check_deck_trace(folder, expect["target"], expect.get("segments"), output,
-                                          expect.get("lost"), expect.get("block"), expect.get("hitches", 0))
+                                          expect.get("lost"), expect.get("block"), expect.get("hitches", 0),
+                                          can_predict, expect.get("fps"))
                 work, elapsed = status.get("generation_p95_ms", 0), status.get("completion_p95_ms", 0)
                 note += f", generation p95 {work:.1f} ms, completion p95 {elapsed:.1f} ms"
                 if status.get("deck_pressure") != "":
@@ -583,6 +644,12 @@ def run(case, args, game):
                     problems.append(f"invalid driver return time: {status}")
                 if not 0 <= status.get("hold_p95_ms", -1) <= status.get("submit_p95_ms", 0):
                     problems.append(f"invalid post-fence hold: {status}")
+                direct, predictions = status.get("direct_reals", -1), status.get("predicted_frames", -1)
+                if direct < 0 or predictions < 0 or (not can_predict and (direct or predictions)):
+                    problems.append(f"invalid real-first counts: {status}")
+                # At 59 fps an entire report may fall between predictions.
+                if expect.get("mode") == "predict" and (not direct or (expect.get("fps", 60) <= 50 and not predictions)):
+                    problems.append(f"no real-first activity: {status}")
                 if paced and abs(status["shown_fps"] - expect["target"]) > 4:
                     problems.append(f"missed output target: {status}")
                 if (expect.get("display") or "display_hz" in expect) and status.get("display_p95_ms", 0) <= 0:

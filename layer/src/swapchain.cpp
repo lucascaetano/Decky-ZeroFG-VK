@@ -214,6 +214,9 @@ Swapchain::EngineBuild Swapchain::CreateEngine(bool compat, uint32_t contexts, b
   info.vulkan.get_instance_proc_addr = NextGetInstanceProcAddr;
   info.mode = zerofg::Mode::kReallyZero;
   info.enable_prediction = deck;
+#ifdef ZFGL_DUMP
+  if (std::getenv("ZEROFG_TEST_NO_PREDICTION")) info.enable_prediction = false;
+#endif
   info.reduce_flow = reduced_flow;
   info.capabilities = device_.caps;
   info.frame_context_count = contexts;
@@ -377,6 +380,9 @@ void Swapchain::ApplyFpsCap(double cap) {
 
 VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
   const uint64_t arrived = NowNs();
+#ifdef ZFGL_DUMP
+  trace_issue_ns_ = arrived;
+#endif
   Settings settings = config_.Poll(arrived);
   const bool wanted = !retired_ && !yielded_ && settings.enabled && last_result_.load() >= 0;
   const bool deck = wanted && settings.deck_60;
@@ -391,8 +397,7 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
     tuner_ = {};
     std::lock_guard<std::mutex> lock(pace_mutex_);
     deck_ = {};
-    submit_delays_ = return_delays_ = hold_delays_ = display_delays_ = {};
-    generation_delays_ = completion_delays_ = {};
+    ClearDeckSamples();
     probe_.Stop();
     probed_for_ = -1;
     measured_hz_ = 0;
@@ -403,12 +408,15 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
     // Follow Gamescope, without injecting random probe delays into the game. Start
     // natively and defer engine allocation until the game actually needs a fill.
     std::lock_guard<std::mutex> lock(pace_mutex_);
-    const auto mode = deck_.Observe(arrived, settings.refresh_hz);
+    // Try the extended range during warm-up. If the optional prediction
+    // pipeline failed to build, preserve the original native cutoff.
+    const bool matching = engine_ && queue_ == &queue && slot_count_ == kDeckSlots && settings.compat == engine_compat_;
+    const bool real_first = settings.predict_30 && (!matching || engine_->CanPredict());
+    const auto mode = deck_.Observe(arrived, settings.refresh_hz, real_first);
     // ReallyZero already uses its coarsest grid above 1600 px. Never
     // trade detail for a late fence, unavailable image or compositor stall.
     reduce_flow = deck_.pressure() == DeckPacer::Pressure::kGpu && !tried_reduced_flow_ &&
-                  extent_.width <= 1600 && engine_ && !builder_.joinable() && queue_ == &queue &&
-                  slot_count_ == kDeckSlots && settings.compat == engine_compat_;
+                  extent_.width <= 1600 && matching && !builder_.joinable();
     settings.automatic = true;
     settings.multiplier = mode == DeckPacer::Mode::kFill ? 2 : 1;
     settings.fps_cap = DeckPacer::Target(settings.refresh_hz);
@@ -561,10 +569,23 @@ VkResult Swapchain::Passthrough(Queue& queue, const VkPresentInfoKHR& info, bool
 #endif
   }
   VkResult result;
+#ifdef ZFGL_DUMP
+  uint64_t sent = 0;
+#endif
   {
     std::scoped_lock lock(swapchain_mutex_, queue.mutex);
+#ifdef ZFGL_DUMP
+    sent = NowNs();
+#endif
     result = device_.QueuePresentKHR(queue.handle, &present);
   }
+#ifdef ZFGL_DUMP
+  if (deck_enabled_) {
+    Job direct;
+    direct.issue_ns = trace_issue_ns_;
+    WriteTrace(direct, {info.pImageIndices[0], 0, true}, sent, NowNs(), result);
+  }
+#endif
   if (mode) mode->pPresentModes = wanted;
   const VkResult prior = VkResult(last_result_.load());
   if (result >= 0 && prior < 0) {
@@ -589,7 +610,8 @@ VkResult Swapchain::TryAcquire(VkSemaphore semaphore, uint32_t* index, bool wait
   }
 }
 
-zerofg::InlinePacer::Plan Swapchain::PlanPair(const Settings& settings, uint64_t now, uint64_t period, float& ahead) {
+zerofg::InlinePacer::Plan Swapchain::PlanPair(const Settings& settings, uint64_t now, uint64_t period, float& ahead,
+                                           bool& direct) {
   if (settings.deck_60) {
     bool backlog, single_real;
     {
@@ -600,6 +622,7 @@ zerofg::InlinePacer::Plan Swapchain::PlanPair(const Settings& settings, uint64_t
     std::lock_guard<std::mutex> lock(pace_mutex_);
     const auto times = deck_.Schedule(now, have_previous_, backlog, settings.predict_30 && engine_->CanPredict(), single_real);
     ahead = times.ahead;
+    direct = times.direct;
     zerofg::InlinePacer::Plan plan;
     if (times.generated_ns) plan.outputs[plan.count++] = {times.generated_ns, 0.5f, false};
     plan.outputs[plan.count++] = {times.real_ns, 1.0f, true};
@@ -640,7 +663,8 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
 
   const uint64_t period = settings.refresh_hz > 0 && !probing_ ? uint64_t(1e9 / double(settings.refresh_hz)) : 0;
   float ahead = 0;
-  auto plan = PlanPair(settings, now, period, ahead);
+  bool direct = false;
+  auto plan = PlanPair(settings, now, period, ahead, direct);
   latency_ns_ = plan.latency_ns;
   if (have_previous_ && !probing_) {
     skipped_count_ += plan.skipped;
@@ -701,7 +725,7 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
 
   slot.submitted = false;
   RecordCopy(slot, targets_[real.image].image, overlay);
-  if (predict) {
+  if (predict || direct) {
     // No acquisition, descriptor updates or motion estimation on the real
     // frame's critical path. The GPU semaphore still protects the history copy.
     device_.EndCommandBuffer(slot.cmd);
@@ -713,7 +737,9 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
     copy.commandBufferCount = copy.signalSemaphoreCount = 1;
     copy.pCommandBuffers = &slot.cmd;
     copy.pSignalSemaphores = &targets_[real.image].present_ready;
-    const VkResult copied = enqueue(copy, VK_NULL_HANDLE);
+    // A direct real-only handoff has no second submit. Fence the copy
+    // itself so the slot cannot be reset while the GPU still uses it.
+    const VkResult copied = enqueue(copy, direct ? slot.fence : VK_NULL_HANDLE);
     if (copied != VK_SUCCESS) return failed(copied);
 #ifdef ZFGL_DUMP
     if (overlay) DumpPresented(queue, targets_[real.image].image);
@@ -723,6 +749,13 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
     job.count = 1;
     const uint64_t sent = PresentJob(job);
     const VkResult shown = VkResult(last_result_.load());
+    if (direct) {
+      slot.submitted = true;
+      next_slot_ = (next_slot_ + 1) % slots;
+      have_previous_ = true;
+      if (info.pResults) info.pResults[0] = shown;
+      return shown;
+    }
     if (shown < 0) {
       // Destruction drains the copy. Do not acquire on a retired swapchain.
       if (info.pResults) info.pResults[0] = shown;
@@ -762,7 +795,7 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
   job.outputs[job.count++] = real;
   if (settings.deck_60 && plan.count > 1 && !generated) job.outputs[job.count - 1].show_ns = 0;
   job.fills = generated != 0;
-  job.reduced_interpolation = reduced_flow_ && !predict;
+  job.reduced_flow = reduced_flow_;
   if (job.fills) job.timestamps = slot.timestamps;
 
   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -1016,6 +1049,12 @@ void Swapchain::LogPlay(const Settings& settings, const StatusInfo& status, doub
   p = {};
 }
 
+void Swapchain::ClearDeckSamples() {
+  direct_reals_ = predicted_frames_ = 0;
+  submit_delays_ = return_delays_ = hold_delays_ = display_delays_ = {};
+  generation_delays_ = completion_delays_ = {};
+}
+
 void Swapchain::ReportStatus(const Settings& settings, uint64_t now, const char* state) {
   const bool active = !strcmp(state, "active");
   const uint32_t shown = shown_count_.exchange(0);
@@ -1025,6 +1064,10 @@ void Swapchain::ReportStatus(const Settings& settings, uint64_t now, const char*
   stats_since_ns_ = now;
   if (!since || now - since > 10 * kStatusNs || yielded_) {
     play_ = {};
+    if (deck_enabled_) {
+      std::lock_guard<std::mutex> lock(pace_mutex_);
+      ClearDeckSamples();
+    }
     return;
   }
   const float seconds = float(double(now - since) * 1e-9);
@@ -1059,6 +1102,8 @@ void Swapchain::ReportStatus(const Settings& settings, uint64_t now, const char*
         case DeckPacer::Mode::kBusy: status.deck_mode = "busy"; break;
       }
       status.submit_p95_ms = submit_delays_.TakeP95Ms();
+      status.direct_reals = std::exchange(direct_reals_, 0);
+      status.predicted_frames = std::exchange(predicted_frames_, 0);
       status.return_p95_ms = return_delays_.TakeP95Ms();
       status.hold_p95_ms = hold_delays_.TakeP95Ms();
       status.display_p95_ms = display_delays_.TakeP95Ms();
@@ -1179,7 +1224,7 @@ void Swapchain::FenceLoop() {
       if (job.deck_60 && job.fills) {
         if (gpu_ns) generation_delays_.Add(gpu_ns);
         completion_delays_.Add(job.done_ns - job.issue_ns);
-        deck_.Complete(job.issue_ns, job.done_ns, gpu_ns, job.reduced_interpolation);
+        deck_.Complete(job.issue_ns, job.done_ns, gpu_ns, job.reduced_flow);
       }
     }
     release(job);
@@ -1262,12 +1307,20 @@ uint64_t Swapchain::PresentJob(const Job& job) {
     if (result < 0) continue;
     ++shown_count_;
     ++presented_;
-    if (job.deck_60 && output.real) {
+    if (job.deck_60) {
       std::lock_guard<std::mutex> lock(pace_mutex_);
-      submit_delays_.Add(started - job.issue_ns);
-      return_delays_.Add(ended - job.issue_ns);
-      if (job.done_ns) hold_delays_.Add(started - job.done_ns);
-      deck_.Returned(job.issue_ns, ended);
+      deck_.Submitted(started);
+      if (output.real) {
+        if (!job.done_ns) ++direct_reals_;
+        submit_delays_.Add(started - job.issue_ns);
+        return_delays_.Add(ended - job.issue_ns);
+        // Include the zero holds too. Comparing p95s from different
+        // populations overstates holding on fractional real-first runs.
+        hold_delays_.Add(job.done_ns ? started - job.done_ns : 0);
+        deck_.Returned(job.issue_ns, ended);
+      } else if (job.ahead > 0) {
+        ++predicted_frames_;
+      }
     }
     if (feedback_ == Feedback::kGame2) id = output.real && job.has_id2 ? job.id2 : 0;
     if (feedback_ != Feedback::kNone && output.real && id && (output.show_ns || job.probe_delay_ns || job.deck_60)) {

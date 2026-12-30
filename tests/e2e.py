@@ -7,7 +7,7 @@ the system's Vulkan loader finding the layer by itself, and the settings changin
 
 --overload tests a driver taking between 16.7 and 25 ms to interpolate. The 60 Hz
 profile must back off, then recover in the same process when switched to 40 Hz.
---toggle-prediction changes the 30 fps setting twice while a game is running.
+--toggle-prediction changes the real-first setting twice while a game is running.
 --dynamic-44 verifies sustained fractional generation in the installed release.
 """
 
@@ -31,8 +31,8 @@ def main():
     overload = "--overload" in options
     toggle = "--toggle-prediction" in options
     fractional = "--dynamic-44" in options
-    if sum((toggle, overload, fractional)) > 1:
-        sys.exit("test prediction, overload and dynamic 44 fps in separate runs")
+    if overload and (toggle or fractional):
+        sys.exit("test overload in a separate run")
     if fractional:
         options.remove("--dynamic-44")
     fps = 44 if fractional else 30
@@ -74,18 +74,20 @@ def main():
         def generating(mode, seconds=6):
             return expect(mode, lambda s: s["state"] == "active" and s.get("target_fps") == target
                    and s.get("deck_mode") == mode and s.get("submit_p95_ms", 0) > 0
+                   and (mode != "predict" or (s.get("direct_reals", 0) > 0 and s.get("predicted_frames", 0) > 0))
                    and s.get("return_p95_ms", 0) >= s["submit_p95_ms"]
                    and abs(s["real_fps"] - fps) < 2 and abs(s["shown_fps"] - target) < 4, seconds)
 
         # A fresh Mesa cache can spend multiple seconds compiling on first use.
-        first = generating("fill" if overload or fractional else "predict", seconds=10)
+        first = generating("fill" if overload else "predict", seconds=10)
         if fractional:
             # Re-reading the same status does not count as sustained generation.
             last = first["time"]
             for _ in range(2):
                 sample = expect("next status", lambda s: s["time"] > last, seconds=3)
-                if not (sample["state"] == "active" and sample["deck_mode"] == "fill"
+                if not (sample["state"] == "active" and sample["deck_mode"] == "predict"
                         and sample["target_fps"] == 60 and sample["deck_pressure"] == ""
+                        and sample["direct_reals"] > 0 and sample["predicted_frames"] > 0
                         and sample["completion_p95_ms"] > 0 and sample["generation_p95_ms"] >= 0
                         and abs(sample["real_fps"] - 44) < 2 and abs(sample["shown_fps"] - 60) < 4):
                     sys.exit(f"lost fractional pacing: {sample}\n{files.read_log()}")

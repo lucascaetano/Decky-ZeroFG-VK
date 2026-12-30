@@ -101,6 +101,8 @@ void Swapchain::TraceCancelledPrediction(uint64_t issue, bool late) {
 
 // One line per present, in ns: driver call, planned vsync (Deck: planned driver call), 1 for a real frame,
 // when the present returned, when the game issued the pair, observed fence (0 for a direct real), prediction flag.
+// A Deck real with no fence and no planned time is passthrough, including
+// native mode and shader warm-up. Count it when replaying the display queue.
 // The last column is the signed driver result. A rejected direct real must cancel its prediction.
 void Swapchain::WriteTrace(const Job& job, const Output& output, uint64_t started, uint64_t ended, VkResult result) {
   static FILE* const file = [] {
