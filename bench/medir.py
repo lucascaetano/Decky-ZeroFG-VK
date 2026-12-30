@@ -60,6 +60,8 @@ def summarize(samples, fps=30):
         "envio_mediana_p95_ms": median("submit_p95_ms"),
         "envio_maior_p95_ms": max(values("submit_p95_ms"), default=None),
         "retorno_mediana_p95_ms": median("return_p95_ms"),
+        "camada_mediana_p95_ms": median("layer_p95_ms"),
+        "reais_sem_copia_por_fila": sum(item.get("busy_slots", 0) for item in steady),
         "apos_fence_mediana_p95_ms": median("hold_p95_ms"),
         "geracao_gpu_mediana_p95_ms": median("generation_p95_ms"),
         "conclusao_mediana_p95_ms": median("completion_p95_ms"),

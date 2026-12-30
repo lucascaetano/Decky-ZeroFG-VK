@@ -64,6 +64,8 @@ struct StatusInfo {
   float generation_p95_ms = 0, completion_p95_ms = 0;
   uint32_t direct_reals = 0, predicted_frames = 0;  // successful real-first handoffs in this reporting interval
   bool phase_locked = false;  // stable display feedback on the 60 Hz grid
+  float layer_p95_ms = 0;    // present entry through pacing, before status reporting
+  uint32_t busy_slots = 0;
   const char* deck_mode = "";
   const char* deck_pressure = "";
   bool reduced_flow = false;

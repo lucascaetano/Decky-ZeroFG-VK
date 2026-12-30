@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <deque>
 #include <random>
+#include <string_view>
 #include <vector>
 
 using zfgl::DeckPacer;
@@ -20,13 +21,18 @@ static void Replay(int fps, int hz, bool feedback, int latch_ms, int jitter_us) 
     const uint64_t offset = (2 * phase + 1) * panel / 32;
     DeckPacer clock;
     std::deque<Event> events;
-    std::mt19937 rng(494);
+    std::mt19937 rng(494), arrivals(882 + phase);
     uint64_t time = start, last_tick = 0, last_send = 0, begin = 0;
     bool prev = false;
     for (int i = 0; i < 1800; ++i) {
       const int step = i % 60;
-      const int rate = fps ? fps : (step < 30 ? 30 + step : 89 - step);
-      const uint64_t now = time + (jitter_us ? (uint64_t(i) * 7 % 17) * jitter_us * 1000 / 16 : 0);
+      constexpr int scene[] = {30, 42, 55, 36, 47, 59, 40, 33};
+      const int rate = fps == -2 ? scene[(i / 85) % 8] :
+                       fps == -1 ? int(std::lround(44.5 + 10 * std::sin(i * .059) + 4.5 * std::sin(i * .157))) :
+                       fps ? fps : (step < 30 ? 30 + step : 89 - step);
+      const uint64_t jitter = fps < 0 ? arrivals() % (jitter_us * 1000 + 1) :
+                                        (uint64_t(i) * 7 % 17) * jitter_us * 1000 / 16;
+      const uint64_t now = time + jitter;
       time += 1000000000 / rate;
       while (!events.empty() && events.front().shown <= now) {
         if (feedback) clock.Presented(events.front().sent, events.front().shown);
@@ -85,11 +91,18 @@ static void Replay(int fps, int hz, bool feedback, int latch_ms, int jitter_us) 
               p95(gaps), std::sqrt(squared / count), empty, held);
 }
 
-int main() {
+int main(int argc, char** argv) {
+  const bool all = argc == 2 && std::string_view(argv[1]) == "--all";
+  if (argc != 1 && !all) {
+    std::fprintf(stderr, "usage: replay [--all]\n");
+    return 2;
+  }
   std::puts("hz,feedback,latch_ms,jitter_us,input,sent,mean_ms,p95_ms,late_pct,gap_p95_ms,gap_rms_ms,empty_60hz,held");
-  for (int hz : {60, 90})
+  for (int hz : {60, 90}) {
+    if (hz != 60 && !all) continue;
     for (bool feedback : {false, true})
       for (int latch : {1, 3, 6})
         for (int jitter : {0, 1600})
-          for (int fps : {0, 30, 35, 40, 44, 50, 55, 59}) Replay(fps, hz, feedback, latch, jitter);
+          for (int fps : {-2, -1, 0, 30, 35, 40, 44, 50, 55, 59}) Replay(fps, hz, feedback, latch, jitter);
+  }
 }

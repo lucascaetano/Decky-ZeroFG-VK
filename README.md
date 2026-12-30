@@ -1,14 +1,14 @@
 # ZeroFG para Steam Deck · 60 FPS dinâmicos
 
-**[Baixar o plugin para o Decky · v0.6.0-deck.5](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.5/Decky-ZeroFG-VK-v0.6.0-deck.5.zip)** · [Instalação](#como-instalar-no-steam-deck) · [Resultados dos testes](https://github.com/lucascaetano/Decky-ZeroFG-VK/blob/v0.6.0-deck.5/VALIDACAO.md) · [Notas e arquivos](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/tag/v0.6.0-deck.5)
+**[Baixar o plugin para o Decky · v0.6.0-deck.6](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.6/Decky-ZeroFG-VK-v0.6.0-deck.6.zip)** · [Instalação](#como-instalar-no-steam-deck) · [Resultados dos testes](https://github.com/lucascaetano/Decky-ZeroFG-VK/blob/v0.6.0-deck.6/VALIDACAO.md) · [Notas e arquivos](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/tag/v0.6.0-deck.6)
 
 Plugin experimental para Steam Deck LCD e OLED com SteamOS. Funciona com Vulkan de 64 bits, incluindo jogos que usam DXVK ou VKD3D-Proton. Baseado no [Decky-ZeroFG-VK de sherkovpt](https://github.com/sherkovpt/Decky-ZeroFG-VK/tree/869cdd18333cf9c3f59c25482f323eb2adcb665b) e no [ZeroFG 1.3.0](https://github.com/ZeroFGLabs/ZeroFG/tree/1e4b887c535d68d94051a9603026d04f60994e0b).
 
 **Real primeiro** acompanha o jogo entre **30 e 59 FPS reais**. Aceita mudanças de taxa durante a partida. Envia o quadro atual ao driver e só depois tenta prever o movimento, quando falta um quadro para a meta de 60 FPS. A 40 FPS, por exemplo, são cerca de 20 previsões por segundo. A 50, são 10. A 59, em média uma. Ao atingir 60 reais, o jogo segue em modo nativo.
 
-**O que muda na versão .5**
+**Novidades da .6 para o Steam Deck a 60 Hz**
 
-Quando o jogo acelera, o ZeroFG antecipa a redução de quadros gerados para deixar espaço para o próximo quadro real. A 60 Hz, se o driver confirmar as apresentações num ritmo regular, o plugin usa esse ritmo para escolher em quais intervalos vale a pena gerar um quadro. O ajuste é automático. Também funciona sem confirmações e em painéis a 90 Hz, usando o ritmo do jogo.
+O ZeroFG estima como o ritmo do jogo está mudando para escolher melhor os intervalos em que gera um quadro. Em **Real primeiro**, o limitador interno deixa de segurar o retorno ao jogo durante a geração. Se uma cópia antiga ainda ocupar o recurso necessário, o plugin pode enviar a imagem original diretamente e retomar a previsão com um novo par. Nessa situação, a sobreposição do ZeroFG pode sumir por um quadro. O limite continua ativo no modo nativo.
 
 **O jogo continua lendo os controles no ritmo dele.** A meta é reduzir o atraso entre botão e tela para menos de 80 ms nos jogos em que houver margem. Só uma medição física pode confirmar esse resultado. No limite de 59 FPS, um quadro extra pode aumentar o tempo na fila em relação ao jogo nativo. Se a prioridade for resposta, compare a mesma cena com a geração desligada.
 
@@ -21,27 +21,27 @@ Feche os jogos. Se já usa o Decky-ZeroFG-VK original, anote ou salve seus ajust
 ### 1. Baixe o plugin
 
 1. No Deck, abra **Steam → Energia → Mudar para o modo Desktop**.
-2. No navegador, [baixe Decky-ZeroFG-VK-v0.6.0-deck.5.zip](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.5/Decky-ZeroFG-VK-v0.6.0-deck.5.zip). Deixe o ZIP em **Downloads**, sem extrair. Os arquivos `Source code` e `DeckFG-Teste` não servem para instalar o plugin.
+2. No navegador, [baixe Decky-ZeroFG-VK-v0.6.0-deck.6.zip](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.6/Decky-ZeroFG-VK-v0.6.0-deck.6.zip). Deixe o ZIP em **Downloads**, sem extrair. Os arquivos `Source code` e `DeckFG-Teste` não servem para instalar o plugin.
 3. Se o Decky já estiver instalado, siga para a etapa 2. Caso contrário, baixe o [instalador oficial do Decky Loader](https://github.com/SteamDeckHomebrew/decky-installer/releases/latest/download/decky_installer.desktop). Se o navegador acrescentar `.download`, remova esse sufixo. Mova `decky_installer.desktop` para a área de trabalho, abra-o e escolha a versão estável (**Latest Release**). [Instruções do Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader#-installation).
 
-Para conferir o download, salve também [SHA256SUMS.txt](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.5/SHA256SUMS.txt) na mesma pasta. Abra o terminal nessa pasta e execute `LC_ALL=C sha256sum --ignore-missing -c SHA256SUMS.txt`. Confira se o nome do ZIP do plugin aparece com `OK`. Caso a soma seja diferente, descarte o arquivo e baixe-o novamente. Essa verificação é opcional.
+Para conferir o download, salve também [SHA256SUMS.txt](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.6/SHA256SUMS.txt) na mesma pasta. Abra o terminal nessa pasta e execute `LC_ALL=C sha256sum --ignore-missing -c SHA256SUMS.txt`. Confira se o nome do ZIP do plugin aparece com `OK`. Caso a soma seja diferente, descarte o arquivo e baixe-o novamente. Essa verificação é opcional.
 
 ### 2. Instale pelo Decky
 
 1. Volte ao **Modo Jogo**. Aperte o botão **…** à direita da tela, abra o ícone de tomada do **Decky** e selecione a engrenagem.
 2. Em **Geral**, ative **Modo desenvolvedor** (*Developer mode*) nas configurações do próprio Decky.
-3. Abra **Desenvolvedor → Instalar Plugin a partir de um arquivo ZIP** (*Developer → Install Plugin from ZIP File*). Selecione `/home/deck/Downloads/Decky-ZeroFG-VK-v0.6.0-deck.5.zip` e confirme.
+3. Abra **Desenvolvedor → Instalar Plugin a partir de um arquivo ZIP** (*Developer → Install Plugin from ZIP File*). Selecione `/home/deck/Downloads/Decky-ZeroFG-VK-v0.6.0-deck.6.zip` e confirme.
 4. Quando **ZeroFG · Deck** aparecer na lista, você já pode desligar o modo desenvolvedor.
 
 Se preferir instalar pela opção **Instalar Plugin a partir da URL**, cole o endereço direto abaixo.
 
 ```text
-https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.5/Decky-ZeroFG-VK-v0.6.0-deck.5.zip
+https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.6/Decky-ZeroFG-VK-v0.6.0-deck.6.zip
 ```
 
 ### 3. Ative para um jogo
 
-1. No painel de desempenho do Steam Deck, desative o **limitador de FPS do Steam** e, se possível, use **60 Hz**. Se o OLED voltar a 90 Hz ao desligar o limitador, pode deixá-lo em 90 Hz. O plugin continuará mirando 60 FPS. Desative os outros geradores de quadros e use SDR.
+1. No painel de desempenho do Steam Deck, desative o **limitador de FPS do Steam** e configure a tela para **60 Hz**. Confira a frequência efetiva depois de mudar o limitador. Desative os outros geradores de quadros e use SDR.
 2. Abra **… → Decky → ZeroFG · Deck**. Ligue **Gerar quadros** (*Generate frames*), **60 FPS dinâmicos** (*Dynamic 60 fps*) e **Real primeiro**.
 3. Em **Escolher jogos**, marque um jogo local de 64 bits **sem anti-cheat**. O plugin adiciona um inicializador às opções desse jogo. Feche a lista e abra o jogo. Se já estava aberto, reinicie-o.
 4. Ative **Mostrar FPS no jogo → Detalhes**. Aguarde alguns segundos em uma cena estável. Um valor como **30 → 60** indica 30 quadros do jogo e cerca de 60 enviados ao driver por segundo. Durante a previsão, o painel mostra **Real primeiro**.
@@ -50,13 +50,13 @@ A geração começa desligada em uma instalação nova. Perfis manuais antigos e
 
 ### Trails in the Sky 2nd Chapter (remake) com FPS variáveis
 
-1. Feche o jogo e instale o ZIP **v0.6.0-deck.5** pelo menu do Decky. Os atalhos com final `deckfg60`, `deckfg3` e `deckfg4` baixam versões anteriores. O controle **Real primeiro** aproveita a preferência já salva em **Resposta rápida a 30 FPS**.
+1. Feche o jogo e instale o ZIP **v0.6.0-deck.6** pelo menu do Decky. Os atalhos com final `deckfg60`, `deckfg3`, `deckfg4` e `deckfg5` baixam versões anteriores. O controle **Real primeiro** aproveita a preferência já salva em **Resposta rápida a 30 FPS**.
 2. Deixe o FPS do jogo livre e desligue o limitador do Steam. Ligue **Gerar quadros**, **60 FPS dinâmicos** e **Real primeiro**. Confira o **Perfil para este jogo**. Não precisa travar em 30 ou 44 FPS.
 3. Abra **Mostrar FPS no jogo → Detalhes** e caminhe entre duas áreas de pesos diferentes. O primeiro número acompanha o jogo. A 37 FPS, o ZeroFG tenta acrescentar 23 quadros por segundo. A 48, tenta acrescentar 12. O painel pode continuar em **Real primeiro** mesmo quando quase todos os quadros vêm do jogo. Ao chegar a 60 FPS reais, confira se aparece **Nativo**.
 4. Se aparecer **Movimento simplificado**, o ZeroFG reduziu a resolução da estimativa de movimento para aliviar a GPU. Os quadros do jogo continuam na resolução escolhida. Pode haver mais rastros em detalhes pequenos. Se o custo ainda estiver um pouco alto, o plugin pode pular um quadro gerado para preservar o próximo quadro real.
 5. Se a pausa voltar, leia o motivo no painel. Para demora na exibição, confira o limitador do Steam e outros limitadores externos. Para demora da GPU, experimente ligar o upscaling no jogo com escala de **70%**, como ponto de partida sugerido pelo [Steam Deck HQ](https://steamdeckhq.com/game-reviews/steam-deck/trails-in-the-sky-2nd-chapter/). Se o próprio jogo chegar a 60, é normal o ZeroFG deixar de gerar quadros.
 6. A [página do jogo no Steam](https://store.steampowered.com/app/4225980/Trails_in_the_Sky_2nd_Chapter/) indica DirectX 11. Se quiser testar uma fila menor no Proton, comece por **Fila curta no DXVK** e reinicie o jogo. Deixe essa opção desligada durante o primeiro teste da correção.
-7. Se o problema persistir, exporte o diagnóstico enquanto o aviso estiver visível. Ao pedir ajuda, basta incluir `real_fps`, `shown_fps`, `deck_mode`, `direct_reals`, `predicted_frames`, `deck_pressure`, `reduced_flow`, `generation_p95_ms`, `completion_p95_ms` e `return_p95_ms`. Você também pode enviar uma foto do painel.
+7. Se o problema persistir, exporte o diagnóstico enquanto o aviso estiver visível. Ao pedir ajuda, basta incluir `real_fps`, `shown_fps`, `deck_mode`, `direct_reals`, `predicted_frames`, `deck_pressure`, `reduced_flow`, `generation_p95_ms`, `completion_p95_ms`, `return_p95_ms`, `layer_p95_ms` e `busy_slots`. Você também pode enviar uma foto do painel.
 
 Os testes usam cenas sintéticas com taxas fixas e variáveis. A confirmação no remake em um Steam Deck físico ainda está pendente.
 
@@ -68,11 +68,11 @@ Os testes usam cenas sintéticas com taxas fixas e variáveis. A confirmação n
 
 ### Teste opcional antes de instalar
 
-[Baixe o teste portátil](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.5/DeckFG-Teste-v0.6.0-deck.5.zip) e extraia esse ZIP separado no modo Desktop. Abra um terminal dentro de `DeckFG-Teste` e execute `python3 medir.py --variar` para simular mudanças entre 30 e 60 FPS na mesma partida. Para comparar quatro rodadas com e sem **Real primeiro**, use `python3 medir.py --comparar 44` ou substitua 44 por uma taxa de 30 a 59. Use a tela em 60 Hz. A [cena sintética](bench/LEIA-ME.md) usa a mesma biblioteca do plugin e grava o resultado localmente.
+[Baixe o teste portátil](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.6/DeckFG-Teste-v0.6.0-deck.6.zip) e extraia esse ZIP separado no modo Desktop. Abra um terminal dentro de `DeckFG-Teste` e execute `python3 medir.py --variar` para simular mudanças entre 30 e 60 FPS na mesma partida. Para comparar quatro rodadas com e sem **Real primeiro**, use `python3 medir.py --comparar 44` ou substitua 44 por uma taxa de 30 a 59. Use a tela em 60 Hz. A [cena sintética](bench/LEIA-ME.md) usa a mesma biblioteca do plugin e grava o resultado localmente.
 
 ## Ajuste recomendado
 
-- **Tela em 60 Hz** nos dois modelos para a cadência mais uniforme. No OLED a 90 Hz a meta continua em 60, com intervalos desiguais de uma e duas atualizações. Abaixo de 60 Hz a meta acompanha a tela. Deixe a frequência em automático no plugin. A opção avançada só informa a frequência à camada.
+- **Tela em 60 Hz** para usar os ajustes desta versão. Deixe a frequência em automático no plugin. A opção avançada só informa a frequência à camada.
 - Desative o limitador de FPS do Steam e outras formas de geração de quadros, inclusive as internas do jogo. Comece com o limite do jogo desligado. Se ele oscilar muito, compare com um limite estável dentro do próprio jogo.
 - Use SDR e deixe algum tempo livre na GPU. Se o jogo não sustenta 30 FPS reais, reduza a resolução ou o nível de detalhe. Evite 3× e 4× se a prioridade for resposta rápida.
 - Em **Perfil para este jogo**, cada título pode ter configurações próprias. Desative **60 FPS dinâmicos** para voltar aos modos automático, economia ou manual do projeto original. A troca de perfil é possível durante a partida. Reinicie para redimensionar a cadeia de imagens ao mudar para multiplicadores maiores.
@@ -119,6 +119,7 @@ Não há garantia de 60 FPS nem de uma latência específica.
 - **Nativo** indica que só quadros reais estão sendo enviados. O painel distingue a taxa normal, a preparação dos shaders, a taxa de entrada muito baixa e a causa da pausa. A retomada é automática.
 - Em **Avançado → Exportar diagnóstico**, o arquivo `~/zerofg-diagnostics.txt` traz `real_fps`, `shown_fps`, `target_fps`, `deck_mode` e `submit_p95_ms`. O campo `return_p95_ms` mede até o retorno da chamada ao driver, incluindo eventuais bloqueios. O campo `hold_p95_ms` isola a espera desde que a camada observou a conclusão da GPU. Os envios diretos usam semáforo e contam como zero de espera após a cópia. Quando disponível, `display_p95_ms` mede da entrada na camada até a confirmação de apresentação com `VK_KHR_present_wait` ou `present_wait2`.
 - `generation_p95_ms` mede o trecho de geração com os relógios da GPU, quando disponíveis. `completion_p95_ms` inclui também a espera pelo jogo, pela fila e pela confirmação de conclusão na CPU. Não some os dois valores. `deck_pressure` indica o motivo da pausa, quando houver. Os valores possíveis são `gpu` (geração cara), `queue` (acúmulo ou espera de conclusão), `display` (demora na apresentação) e `image` (falta de imagem extra).
+- `layer_p95_ms` mede o tempo na chamada de apresentação da camada até o fim do controle de ritmo, antes de gravar o diagnóstico. Inclui a espera do limitador quando ele está ativo. Pode haver trabalho assíncrono depois disso. `busy_slots` conta quadros enviados sem cópia porque um recurso ainda estava ocupado. Esses campos não medem o tempo do botão à tela.
 - Zero nos tempos pode significar ausência de amostras. Os percentis são calculados por janela de cerca de um segundo. As linhas `deck` do registro consolidam dez janelas e mostram os maiores p95 de envio, retorno, espera após a conclusão, confirmação de apresentação, geração e conclusão. O campo legado `latency_ms` é uma previsão do agendador. O diagnóstico contém nomes de jogos, perfis e informações do aparelho. Revise-o antes de compartilhar.
 
 Esses tempos não incluem a leitura do controle nem medem a luz do painel. Para medir o atraso de ponta a ponta, filme o botão e a tela juntos em alta velocidade.
@@ -158,7 +159,7 @@ A troca ocorre no máximo uma vez por instância do motor, em imagens de até 16
 Com a grade reduzida, o controlador também verifica a folga quando a entrada oscila abaixo de 40 FPS. Se duas gerações seguidas custarem um pouco mais que um período e terminarem com mais de 2 ms de folga, ele pode omitir o preenchimento adjacente. O quadro real segue sem espera programada. A próxima geração ainda precisa terminar no orçamento ou atender à regra de preenchimento isolado. Nessa condição, duas confirmações de exibição demoradas já permitem pular um preenchimento para reduzir a fila. A previsão perto de 30 FPS continua com o limite de um período.
 
 As novas tentativas aguardam 1, 2, 4 e até 8 segundos. Em caso de pequeno excesso medido na GPU sem travamento ou indícios de fila, o intervalo fica limitado a 2 segundos. Atingir a meta com quadros reais encerra a pausa da GPU. Uma falha na apresentação ou na fila mantém a proteção. Quando há confirmação de apresentação, três sinais de fila longa permitem descartar um preenchimento para reduzi-la.
-Em **Real primeiro**, a tendência dos três últimos intervalos antecipa mudanças em relação à média de oito. Quando o painel e a meta têm o mesmo período, quatro intervalos consecutivos de confirmação compatíveis com a frequência do painel ativam `phase_locked`. O ajuste desloca a decisão de preencher uma lacuna em até 0,4 ms por quadro real. Não acrescenta espera para enviar o quadro real. Uma quebra de ritmo ou a falta de confirmações por mais de quatro períodos desativa a referência. A 90 Hz, `phase_locked` fica desligado mesmo com a geração ativa.
+Em **Real primeiro** a 60 Hz, o agendador estima a tendência dos últimos oito intervalos válidos. Quando a diferença entre intervalos consecutivos passa de 4 ms, usa os dados após a mudança se houver confirmações estáveis. Sem essa referência, usa uma estimativa conservadora. Quando o painel e a meta têm o mesmo período, quatro intervalos consecutivos de confirmação compatíveis com a frequência do painel ativam `phase_locked`. O ajuste desloca a decisão de preencher uma lacuna em até 0,4 ms por quadro real. Não acrescenta espera para enviar o quadro real. Uma quebra de ritmo ou a falta de confirmações por mais de quatro períodos desativa a referência. Com confirmações estáveis e uma proporção fracionária, três atrasos nas últimas seis observações permitem aliviar a fila, mesmo quando só os quadros alternados atrasam.
 
 Mesmo sem confirmação da tela, o controlador estima a ocupação mínima de uma fila FIFO pelos instantes de envio e a frequência do painel. Se uma rajada de quadros indicar atraso, pode omitir uma previsão sem tentar recuperá-la depois. Essa estimativa não mede a imagem exibida.
 O limite de FPS atua depois do envio do quadro do jogo. O aplicativo, o driver e o compositor ainda podem ter suas próprias filas.
@@ -183,6 +184,7 @@ python3 -m unittest discover tests
 bash scripts/build-layer.sh --test
 python3 layer/tests/run.py build/test --only deck --keep build/deck-traces
 python3 layer/tests/run.py build/test --only deck-varying
+python3 layer/tests/run.py build/test --only deck-60-slot
 python3 layer/tests/run.py build/test --only deck-varying-recover
 python3 layer/tests/run.py build/test --only deck-varying-cost
 python3 layer/tests/run.py build/test --validation /usr/share/vulkan/explicit_layer.d

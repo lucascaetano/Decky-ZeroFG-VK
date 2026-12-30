@@ -199,6 +199,7 @@ void WriteStatus(const StatusInfo& info) {
           "\"target_fps\":%.2f,\"deck_mode\":\"%s\",\"submit_p95_ms\":%.3f,\"return_p95_ms\":%.3f,"
           "\"hold_p95_ms\":%.3f,\"display_p95_ms\":%.3f,"
           "\"direct_reals\":%u,\"predicted_frames\":%u,\"phase_locked\":%s,"
+          "\"layer_p95_ms\":%.3f,\"busy_slots\":%u,"
           "\"deck_pressure\":\"%s\",\"reduced_flow\":%s,\"generation_p95_ms\":%.3f,\"completion_p95_ms\":%.3f,"
           "\"backend\":\"%s\",\"pid\":%d,\"time\":%lld}\n",
           info.state, JsonEscape(info.reason).c_str(), info.width, info.height, info.multiplier, double(info.real_fps),
@@ -207,6 +208,7 @@ void WriteStatus(const StatusInfo& info) {
           double(info.target_fps), info.deck_mode, double(info.submit_p95_ms), double(info.return_p95_ms),
           double(info.hold_p95_ms), double(info.display_p95_ms),
           info.direct_reals, info.predicted_frames, info.phase_locked ? "true" : "false",
+          double(info.layer_p95_ms), info.busy_slots,
           info.deck_pressure, info.reduced_flow ? "true" : "false",
           double(info.generation_p95_ms), double(info.completion_p95_ms),
           info.backend, int(getpid()), static_cast<long long>(time(nullptr)));

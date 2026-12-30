@@ -403,7 +403,7 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
     measured_hz_ = 0;
   }
   probing_ = false;
-  bool reduce_flow = false;
+  bool reduce_flow = false, pace_fills = false;
   if (deck) {
     // Follow Gamescope, without injecting random probe delays into the game. Start
     // natively and defer engine allocation until the game actually needs a fill.
@@ -413,6 +413,8 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
     const bool matching = engine_ && queue_ == &queue && slot_count_ == kDeckSlots && settings.compat == engine_compat_;
     const bool real_first = settings.predict_30 && (!matching || engine_->CanPredict());
     const auto mode = deck_.Observe(arrived, settings.refresh_hz, real_first);
+    pace_fills = real_first && settings.refresh_hz >= 59 && settings.refresh_hz <= 60 &&
+                 mode == DeckPacer::Mode::kFill;
     // ReallyZero already uses its coarsest grid above 1600 px. Never
     // trade detail for a late fence, unavailable image or compositor stall.
     reduce_flow = deck_.pressure() == DeckPacer::Pressure::kGpu && !tried_reduced_flow_ &&
@@ -445,7 +447,12 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
   }
   // Limit a fast game *after* handing its current frame to the driver. The next
   // simulation step can sample newer input. Slow games keep their full real rate.
-  if (deck && result >= 0 && (native || generate)) ApplyFpsCap(settings.fps_cap);
+  if (deck && result >= 0 && (native || generate)) {
+    // The 60 Hz fill clock already accounts for the game's shorter intervals.
+    // Waiting again here delays the next input sample on a catch-up frame.
+    ApplyFpsCap(generate && pace_fills ? 0 : settings.fps_cap);
+    layer_delays_.Add(NowNs() - arrived);
+  }
   if (automatic && !probing_ && (generate || native) &&
       tuner_.Observe(now, double(settings.refresh_hz), std::exchange(pair_skipped_, 0), settings.saver)) {
     const AutoTuner::Mode& mode = tuner_.mode();
@@ -679,10 +686,31 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
   // Dynamic 60 has two slots. At most the previous job can be in flight at submit.
   WaitPending(slots - 1);
   Slot& slot = slots_[next_slot_];
-  if (slot.submitted && device_.WaitForFences(dev, 1, &slot.fence, VK_TRUE, kFenceNs) != VK_SUCCESS) {
-    Fail("the GPU did not finish in time");
-    retired_ = true;
-    return Passthrough(queue, info);
+  if (slot.submitted) {
+    // These real-first plans are issued only when no queued job can be
+    // overtaken. A previous direct copy may still own this slot on the GPU.
+    const bool poll = settings.deck_60 && (direct || ahead > 0) &&
+                      settings.refresh_hz >= 59 && settings.refresh_hz <= 60;
+    const auto ready = device_.WaitForFences(dev, 1, &slot.fence, VK_TRUE, poll ? 0 : kFenceNs);
+    if (poll && ready == VK_TIMEOUT) {
+      // Preserve the fence, index and all GPU resources. Forward the game
+      // image with its original waits and rebuild history on the next pair.
+      {
+        std::lock_guard<std::mutex> lock(pace_mutex_);
+        deck_.Miss(now, DeckPacer::Pressure::kQueue);
+      }
+      if (ahead > 0) ++skipped_count_;
+      ++busy_slots_;
+#ifdef ZFGL_DUMP
+      Log("deck: bypassed busy slot %llu", static_cast<unsigned long long>(now));
+#endif
+      return Passthrough(queue, info);
+    }
+    if (ready != VK_SUCCESS) {
+      Fail("the GPU did not finish in time");
+      retired_ = true;
+      return Passthrough(queue, info);
+    }
   }
 
   Job job;
@@ -1052,7 +1080,8 @@ void Swapchain::LogPlay(const Settings& settings, const StatusInfo& status, doub
 void Swapchain::ClearDeckSamples() {
   direct_reals_ = predicted_frames_ = 0;
   submit_delays_ = return_delays_ = hold_delays_ = display_delays_ = {};
-  generation_delays_ = completion_delays_ = {};
+  generation_delays_ = completion_delays_ = layer_delays_ = {};
+  busy_slots_ = 0;
 }
 
 void Swapchain::ReportStatus(const Settings& settings, uint64_t now, const char* state) {
@@ -1105,6 +1134,8 @@ void Swapchain::ReportStatus(const Settings& settings, uint64_t now, const char*
       status.direct_reals = std::exchange(direct_reals_, 0);
       status.predicted_frames = std::exchange(predicted_frames_, 0);
       status.phase_locked = deck_.phase_locked();
+      status.layer_p95_ms = layer_delays_.TakeP95Ms();
+      status.busy_slots = std::exchange(busy_slots_, 0);
       status.return_p95_ms = return_delays_.TakeP95Ms();
       status.hold_p95_ms = hold_delays_.TakeP95Ms();
       status.display_p95_ms = display_delays_.TakeP95Ms();

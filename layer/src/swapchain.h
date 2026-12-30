@@ -225,6 +225,9 @@ class Swapchain {
   FrameDelays submit_delays_, return_delays_, hold_delays_, display_delays_;
   uint32_t direct_reals_ = 0, predicted_frames_ = 0;
   FrameDelays generation_delays_, completion_delays_;
+  // Written and consumed by the game present thread only.
+  FrameDelays layer_delays_;
+  uint32_t busy_slots_ = 0;
   zerofg::InlinePacer pacer_;
   zerofg::InlineReadiness readiness_;
   uint64_t vsync_ns_ = 0;  // an instant on the panel's vsync grid

@@ -172,6 +172,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device, const VkSwapc
 // the actual GPU commands. Do not sleep in vkQueueSubmit or under a lock.
 static std::map<VkFence, uint64_t> g_notify;
 static const bool kBlock = getenv("ZEROFG_FAKE_BLOCK") != nullptr;
+static const bool kBusySlot = getenv("ZEROFG_FAKE_BUSY_SLOT") != nullptr;
 static bool g_refuse_extra = false;
 // Report three expensive passes, then return the actual timestamps again
 // or emulate a reduced grid that still takes 18 ms per interpolation.
@@ -211,6 +212,16 @@ VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit(VkQueue queue, uint32_t count, const 
 VKAPI_ATTR VkResult VKAPI_CALL WaitForFences(VkDevice device, uint32_t count, const VkFence* fences,
                                              VkBool32 all, uint64_t timeout) {
   const VkResult result = PFN_vkWaitForFences(g_gdpa(device, "vkWaitForFences"))(device, count, fences, all, timeout);
+  if (kBusySlot && timeout == 0 && count == 1 && result == VK_SUCCESS) {
+    // Only simulate a busy submitted slot after warm-up. Never mask driver
+    // errors or disturb the game's and worker's blocking waits.
+    std::lock_guard<std::mutex> lock(g_mutex);
+    static unsigned polls = 0;
+    if (g_notify.count(*fences) && ++polls == 36) {
+      fprintf(stderr, "TEST: injected busy slot\n");
+      return VK_TIMEOUT;
+    }
+  }
   if (result != VK_SUCCESS || count != 1 || timeout < 1000000000ull) return result;
   uint64_t deadline = 0;
   {
@@ -311,8 +322,8 @@ VKAPI_ATTR VkResult VKAPI_CALL WaitForPresent2KHR(VkDevice device, VkSwapchainKH
 PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, const char* name) {
   if (kGpuSpike && !strcmp(name, "vkGetQueryPoolResults")) return PFN_vkVoidFunction(GetQueryPoolResults);
   if (kBlock && !strcmp(name, "vkAcquireNextImageKHR")) return PFN_vkVoidFunction(AcquireNextImageKHR);
-  if (kTail && !strcmp(name, "vkQueueSubmit")) return PFN_vkVoidFunction(QueueSubmit);
-  if (kTail && !strcmp(name, "vkWaitForFences")) return PFN_vkVoidFunction(WaitForFences);
+  if ((kTail || kBusySlot) && !strcmp(name, "vkQueueSubmit")) return PFN_vkVoidFunction(QueueSubmit);
+  if ((kTail || kBusySlot) && !strcmp(name, "vkWaitForFences")) return PFN_vkVoidFunction(WaitForFences);
   if (!strcmp(name, "vkGetDeviceProcAddr")) return PFN_vkVoidFunction(GetDeviceProcAddr);
   if (!strcmp(name, "vkQueuePresentKHR")) return PFN_vkVoidFunction(QueuePresentKHR);
   if (!strcmp(name, "vkWaitForPresentKHR")) return PFN_vkVoidFunction(WaitForPresentKHR);
@@ -324,8 +335,8 @@ PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, const char* nam
 PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance instance, const char* name) {
   if (kGpuSpike && !strcmp(name, "vkGetQueryPoolResults")) return PFN_vkVoidFunction(GetQueryPoolResults);
   if (kBlock && !strcmp(name, "vkAcquireNextImageKHR")) return PFN_vkVoidFunction(AcquireNextImageKHR);
-  if (kTail && !strcmp(name, "vkQueueSubmit")) return PFN_vkVoidFunction(QueueSubmit);
-  if (kTail && !strcmp(name, "vkWaitForFences")) return PFN_vkVoidFunction(WaitForFences);
+  if ((kTail || kBusySlot) && !strcmp(name, "vkQueueSubmit")) return PFN_vkVoidFunction(QueueSubmit);
+  if ((kTail || kBusySlot) && !strcmp(name, "vkWaitForFences")) return PFN_vkVoidFunction(WaitForFences);
   if (!strcmp(name, "vkGetInstanceProcAddr")) return PFN_vkVoidFunction(GetInstanceProcAddr);
   if (!strcmp(name, "vkCreateInstance")) return PFN_vkVoidFunction(CreateInstance);
   if (!strcmp(name, "vkCreateDevice")) return PFN_vkVoidFunction(CreateDevice);

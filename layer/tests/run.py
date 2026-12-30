@@ -12,6 +12,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -58,6 +59,8 @@ CASES = [
     # Dynamic 60: the panel clock, the real frame rate and the target are three distinct values.
     ("deck-44-lcd", ["--fps", "44", "--present-id"], {"deck_60": 1, "predict_30": 1},
      {"ratio": 60 / 44, "target": 60, "fps": 44, "frames": 264, "display": True, "tail_ms": 19, "mode": "predict"}),
+    ("deck-60-slot", ["--fps", "44", "--present-id"], {"deck_60": 1, "predict_30": 1},
+     {"ratio": 60 / 44, "target": 60, "fps": 44, "frames": 264, "display": True, "slot": True, "mode": "predict"}),
     ("deck-44-oled", ["--fps", "44", "--present-id2"], {"deck_60": 1, "predict_30": 1, "refresh_hz": 0},
      {"ratio": 60 / 44, "target": 60, "fps": 44, "frames": 264, "display_hz": 90, "system_hz": 90, "tail_ms": 19,
       "mode": "predict"}),
@@ -311,7 +314,7 @@ def check_pacing(folder, target=None):
     return {"gap": statistics.median(gaps), "least": min(gaps), "late": sorted(late)[int(len(late) * 0.95)]}
 
 
-def check_deck_trace(folder, target, segments, output, lost, block=False, hitches=0, predict=False, fps=None):
+def check_deck_trace(folder, target, segments, output, lost, block=False, hitches=0, predict=False, fps=None, slot=False):
     """Independently check the contract at the actual vkQueuePresentKHR call boundary."""
     with open(folder / "presents.csv", newline="") as file:
         rows = [list(map(int, row)) for row in csv.reader(file)]
@@ -330,6 +333,21 @@ def check_deck_trace(folder, target, segments, output, lost, block=False, hitche
         return "a missing spare image did not cancel both predictions"
     if len({row[4] for row in rows if row[2]}) != sum(row[2] for row in rows):
         return "a real frame was submitted twice"
+    if slot:
+        bypass = re.findall(r"deck: bypassed busy slot (\d+)", output)
+        if output.count("TEST: injected busy slot") != 1 or len(bypass) != 1:
+            return "expected one injected slot timeout and one bypass"
+        matches = [i for i, row in enumerate(rows) if row[4] == int(bypass[0])]
+        if len(matches) != 1 or matches[0] + 1 >= len(rows):
+            return "busy slot lost its real frame or generated a partner"
+        i = matches[0]
+        current, fresh = rows[i:i + 2]
+        if not current[2] or current[1] or current[5] or current[6]:
+            return "busy slot did not pass the real frame through"
+        if not fresh[2] or fresh[1] != fresh[4] or fresh[5] or fresh[6]:
+            return "did not rebuild history with a direct real-only frame"
+        if not all(any(row[6] and not row[2] for row in phase) for phase in (rows[:i], rows[i + 2:])):
+            return "expected predictions before and after slot recovery"
     if hitches:
         reals = [row for row in rows if row[2]]
         gaps = [i for i in range(1, len(reals) - 1) if 55_000_000 < reals[i][4] - reals[i - 1][4] < 75_000_000]
@@ -546,6 +564,8 @@ def run(case, args, game):
             env["ZEROFG_FAKE_FENCE_MS"] = str(expect["tail_ms"])
         if expect.get("block"):
             env["ZEROFG_FAKE_BLOCK"] = "1"
+        if expect.get("slot"):
+            env["ZEROFG_FAKE_BUSY_SLOT"] = "1"
         if expect.get("spike"):
             env["ZEROFG_FAKE_GPU_SPIKE"] = "1"
         if expect.get("margin"):
@@ -613,7 +633,7 @@ def run(case, args, game):
             if "target" in expect:
                 timing = check_deck_trace(folder, expect["target"], expect.get("segments"), output,
                                           expect.get("lost"), expect.get("block"), expect.get("hitches", 0),
-                                          can_predict, expect.get("fps"))
+                                          can_predict, expect.get("fps"), expect.get("slot"))
                 work, elapsed = status.get("generation_p95_ms", 0), status.get("completion_p95_ms", 0)
                 note += f", generation p95 {work:.1f} ms, completion p95 {elapsed:.1f} ms"
                 if status.get("deck_pressure") != "":

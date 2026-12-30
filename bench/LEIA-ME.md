@@ -52,3 +52,5 @@ O teste não simula a carga de um jogo comercial nem mede a latência entre o bo
 Para comparar a resposta de um título real, consulte a seção de métricas do README do plugin.
 
 Na versão .5, `janelas_com_fase_estavel` conta quantas janelas após o aquecimento terminaram com **Real primeiro** e confirmações de apresentação estáveis a 60 Hz. Zero é esperado em 90 Hz ou sem confirmações regulares. Esse contador não mede o atraso do controle.
+
+Para a versão .6, use tela a 60 Hz e rode `python3 medir.py --variar`. Em `camada_mediana_p95_ms`, cada amostra mede o tempo que o jogo passa na camada até terminar o controle de ritmo. O resumo é a mediana dos p95 das janelas. `reais_sem_copia_por_fila` soma as vezes em que o jogo enviou um quadro original diretamente porque a cópia anterior ainda usava o recurso. Se o painel de FPS do ZeroFG sumir por um único quadro, pode ter sido esse desvio. Nenhuma dessas medidas inclui a resposta física da tela.

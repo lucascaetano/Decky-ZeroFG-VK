@@ -2,6 +2,7 @@
 // The parts of the layer that need no Vulkan, against a simulated display and a simulated game.
 #include <algorithm>
 #include <cstdio>
+#include <deque>
 #include <functional>
 #include <map>
 #include <random>
@@ -963,7 +964,51 @@ static void TestDeckPhase() {
   EXPECT(samples >= 275, "lost predictions with alternating wake times");
 }
 
+// On a 60 Hz display a fixed 40 fps game alternates between two phases.
+// A consistently obstructed real can hide behind an on-time one forever.
+static void TestAlternatingQueue() {
+  constexpr uint64_t tick = 16666667, latch = 6000000;
+  int late = 0, fills = 0;
+  for (uint64_t phase = 0; phase < 16; ++phase) {
+    const uint64_t offset = (2 * phase + 1) * tick / 32;
+    DeckPacer clock;
+    uint64_t last = 0;
+    std::deque<std::pair<uint64_t, uint64_t>> confirmations;
+    bool prev = false;
+    for (int i = 0; i < 900; ++i) {
+      const uint64_t now = 1000000000000ull + uint64_t(i) * 25000000;
+      while (!confirmations.empty() && confirmations.front().second <= now) {
+        clock.Presented(confirmations.front().first, confirmations.front().second);
+        confirmations.pop_front();
+      }
+      if (clock.Observe(now, 60, true) != DeckPacer::Mode::kFill) continue;
+      const auto plan = clock.Schedule(now, prev, false, true);
+      prev = true;
+      EXPECT(plan.real_ns == now, "held real at 40 fps");
+      const auto submit = [&](uint64_t at) {
+        clock.Submitted(at);
+        last = std::max(last + 1, (at + latch - offset) / tick + 1);
+        return last * tick + offset;
+      };
+      const uint64_t sent = now + 300000;
+      const uint64_t shown = submit(sent);
+      confirmations.emplace_back(sent, shown);
+      if (i >= 300) {
+        late += shown - sent > tick + latch;
+        fills += plan.ahead > 0;
+      }
+      if (plan.ahead > 0) {
+        clock.Complete(now, sent + 5000000, 5000000);
+        submit(DeckPacer::PredictionDeadline(now, sent, plan.generated_ns));
+      }
+    }
+  }
+  EXPECT(late < 96, "40 fps queue obstructed %d of 9600 real frames", late);
+  EXPECT(std::abs(fills - 4800) < 16, "40 fps steady output lost cadence: %d fills", fills);
+}
+
 int main() {
+  TestAlternatingQueue();
   TestDeck();
   TestDeckPhase();
   TestDeckPressure();

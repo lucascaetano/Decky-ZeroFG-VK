@@ -1,82 +1,84 @@
-# Testes do ZeroFG para Steam Deck · v0.6.0-deck.5
+# ZeroFG para Steam Deck a 60 Hz · v0.6.0-deck.6
 
-O **Real primeiro** manteve a prioridade dos quadros do jogo. Na simulação a 60 Hz com FPS variável e confirmações regulares, o tempo médio entre a entrada do quadro real no ZeroFG e sua apresentação simulada caiu de **17,82 para 14,67 ms**. O p95 caiu de **28,99 para 22,65 ms**. Houve 97 atualizações sem imagem nova, contra 359 na .4, uma redução de 73%.
+A .6 mantém **Real primeiro** entre 30 e 59 FPS, com meta dinâmica de 60 FPS. No cenário simulado com FPS variando quadro a quadro e confirmações de tela, o p95 da chegada do quadro real à camada até a apresentação caiu de **22,65 para 21,51 ms**. Houve **18 atualizações sem imagem nova**, contra 97 na .5. A 30 FPS fixos, o p95 permaneceu igual.
 
-**Ainda falta medir o botão até a tela em um Steam Deck com Trails in the Sky 2nd Chapter.** A simulação começa quando o jogo já chamou `vkQueuePresentKHR`. Ela não observa a leitura do controle, a simulação do jogo, a fila antes da chamada, a varredura da tela ou a resposta dos pixels. Os resultados não garantem menos de 80 ms. Um p95 de 22,65 ms significa que 95% dos quadros reais da amostra levaram até esse tempo no trecho simulado.
+**Ainda falta medir do botão à tela no Steam Deck com Trails in the Sky 2nd Chapter.** O teste começa na chamada `vkQueuePresentKHR`. A leitura do controle, a simulação do jogo, o trabalho antes da chamada, a varredura da tela e a resposta dos pixels ficam fora da medição. Não há garantia de ficar abaixo de 80 ms.
 
-## Alterações
+## O que mudou
 
-- Quando o jogo acelera, o agendador compara os três intervalos mais recentes com a média de oito para reduzir previsões que poderiam ocupar o lugar do próximo quadro real.
-- A 60 Hz, quatro intervalos de confirmação regulares permitem alinhar gradualmente a decisão de gerar ao ritmo observado. O ajuste é de até 0,4 ms por quadro. A apresentação do real não espera por essas confirmações. Ao perder a referência, o agendador volta a estimar o ritmo. A 90 Hz ele mantém a meta de 60 FPS sem tentar alinhar dois relógios diferentes.
-- Para filtrar pequenas oscilações, o prazo da previsão considera os dois últimos intervalos válidos quando diferem em até 2,5 ms. Se a fila já está atrasada, o agendador pode descartar uma previsão sem tentar compensá-la logo depois.
+- **Previsão do próximo intervalo.** A 60 Hz, o agendador estima a tendência dos oito últimos intervalos válidos por regressão linear. Ignora pequenas oscilações e limita a correção da tendência a 4 ms. Uma mudança entre intervalos superior a 4 ms interrompe o cálculo da tendência. Com confirmações estáveis, o agendador considera os intervalos após a mudança. Sem elas, usa a estimativa curta e conservadora.
+- **Fila de apresentação.** Com a referência de 60 Hz estável e taxa fracionária, três atrasos nas seis últimas confirmações já permitem descartar uma previsão para aliviar a fila. Isso cobre o caso de 40 FPS em que só os quadros alternados se atrasavam.
+- **Retorno ao jogo.** Durante a geração com Real primeiro a 60 Hz, o limitador interno deixa de esperar depois do envio do quadro real. O limitador continua operando no modo nativo.
+- **Recurso ocupado.** No caminho direto, quando a cópia anterior ainda está usando o recurso da GPU, o plugin envia o quadro original com os semáforos do jogo. Preserva a área em uso e recomeça o histórico sem interpolar sobre o quadro omitido. Nesse caso a sobreposição do ZeroFG pode desaparecer por um quadro.
 
-## Comparação reproduzível do agendador
+## Comparação reproduzível a 60 Hz
 
-[Código da simulação](bench/replay.cpp) · [Todas as combinações das duas versões](validacao/replay-v5.csv) · [Testes anteriores da versão .4](https://github.com/lucascaetano/Decky-ZeroFG-VK/blob/v0.6.0-deck.4/VALIDACAO.md)
+[Simulador em C++](bench/replay.cpp) · [240 linhas de resultados](validacao/replay-60-v6.csv) · [Relatório da .5](https://github.com/lucascaetano/Decky-ZeroFG-VK/blob/v0.6.0-deck.5/VALIDACAO.md)
 
-A tabela usa uma antecedência de 3 ms exigida pelo compositor simulado e uma oscilação de até 1,6 ms nos instantes de chegada. Cada par mostra **.4 → .5**. Os quadros por segundo são envios ao driver simulado. O tempo é o p95 dos quadros reais até a atualização simulada.
+Cada par segue a ordem **.5 → .6**. O p95 indica o tempo máximo observado para os 95% mais rápidos dos quadros reais no trecho simulado. A tabela usa antecedência de 3 ms exigida pelo compositor e oscilação de chegada de até 1,6 ms, exceto a última linha, que reproduz o cenário problemático da .5.
 
-| Painel | FPS do jogo | Confirmações | Envios por segundo | p95 em ms | Atualizações sem imagem nova a 60 Hz |
+| Entrada | Confirmações | Envios/s | Média em ms | p95 em ms | Atualizações sem imagem nova |
 |---|---|---|---|---|---|
-| 60 Hz | 30–59 | Sim | 59,37 → 59,83 | 28,99 → 22,65 | 359 → 97 |
-| 60 Hz | 30–59 | Não | 59,50 → 59,67 | 32,09 → 30,98 | 282 → 197 |
-| 60 Hz | 30 | Sim | 60,00 → 60,00 | 20,23 → 20,23 | 0 → 0 |
-| 60 Hz | 40 | Sim | 60,02 → 60,00 | 27,53 → 21,18 | 0 → 0 |
-| 60 Hz | 44 | Sim | 59,98 → 60,01 | 26,68 → 21,20 | 8 → 0 |
-| 60 Hz | 59 | Sim | 59,95 → 60,00 | 31,26 → 21,12 | 16 → 0 |
-| 90 Hz | 30–59 | Sim | 59,96 → 59,98 | 14,04 → 14,03 | Não se aplica |
+| 30–59, rampa | Sim | 59,83 → 59,97 | 14,67 → 13,74 | 22,65 → 21,51 | 97 → 18 |
+| 30–59, rampa | Não | 59,67 → 59,84 | 19,34 → 19,07 | 30,98 → 30,59 | 197 → 90 |
+| 30 | Sim | 60,00 → 60,00 | 12,76 → 12,76 | 20,23 → 20,23 | 0 → 0 |
+| 40 | Sim | 60,00 → 60,01 | 13,55 → 13,03 | 21,18 → 20,92 | 0 → 0 |
+| 44 | Sim | 60,01 → 60,01 | 13,56 → 13,11 | 21,20 → 20,80 | 0 → 0 |
+| 59 | Sim | 60,00 → 60,01 | 13,59 → 13,10 | 21,12 → 20,63 | 0 → 0 |
+| 40, antecedência de 6 ms e sem oscilação | Sim | 60,00 → 60,00 | 15,65 → 14,60 | 30,75 → 22,42 | 0 → 0 |
 
-**Fluidez e limites.** A 30 FPS constantes com oscilação, a raiz do erro quadrático médio (RMS) dos intervalos de envio em relação a 16,67 ms caiu de 0,773 para 0,606 ms. No cenário variável com confirmação a 60 Hz, o p95 dos intervalos entre envios continuou em 26,03 ms. Sem confirmação, o erro RMS subiu de 4,806 para 4,899 ms, mesmo com menos atualizações vazias. A 90 Hz com oscilação, o p95 dos intervalos de envio passou de 25,70 para 26,03 ms. Esses intervalos não medem a qualidade visual das previsões.
+### Limites e regressões
 
-Nas 192 combinações, o p95 de apresentação simulado diminuiu em 57, ficou igual em 125 e aumentou em 10, à precisão de 0,001 ms. A maior piora ocorreu a 40 FPS fixos, 60 Hz, com confirmações, sem oscilação e com 6 ms de antecedência exigida. O p95 subiu de 27,63 para 30,75 ms. Nos outros nove casos a piora foi inferior a 0,06 ms. A grade explora casos específicos e não representa uma distribuição de jogos.
+- Nas 120 combinações, o p95 de apresentação caiu em 62, permaneceu igual em 51 e aumentou em 7, com precisão de 0,001 ms. A maior piora foi **0,56 ms** a 59 FPS fixos, com confirmações, antecedência de 6 ms e oscilação de 1,6 ms.
+- O ritmo de envio e as atualizações da tela são medidas diferentes. Na primeira linha, o p95 entre envios continuou em 26,03 ms. A raiz do erro quadrático médio dos intervalos em relação a 16,67 ms subiu de 4,841 para 4,871 ms. A redução das atualizações vazias não garante a ausência de artefatos ou engasgos.
+- Nos testes adicionais com oscilação de 1,6 ms e antecedência de 3 ms, a curva suave com confirmações passou de 39 para 19 atualizações vazias e a troca brusca de patamares passou de 82 para 72. Na troca brusca **sem** confirmações, houve uma piora de 64 para 81, mesmo com p95 de apresentação menor, de 31,21 para 31,05 ms.
 
-### Método e reprodução
+### Método
 
-Cada combinação usa 16 posições iniciais do relógio do painel e 1.800 quadros de entrada por posição. Descartam-se os primeiros 300, restando 24.000 quadros reais por linha do CSV. A entrada `0` percorre 30, 31, …, 59, 59, …, 30 FPS e repete. As demais entradas são constantes. Em cada versão o teste combina painéis de 60 e 90 Hz, confirmações ligadas ou desligadas, antecedência de 1, 3 ou 6 ms e oscilação de 0 ou 1.600 µs.
+Cada combinação simula 16 fases iniciais do painel e 1.800 entradas por fase, descartando as primeiras 300. São 24.000 quadros reais por linha. O modelo usa fila FIFO, envio do real após 0,3 ms, trabalho sintético de 2 a 7 ms e atraso de confirmação de até 0,2 ms. Compara três prazos de composição (1, 3 e 6 ms), dois níveis de oscilação (0 e 1.600 µs) e confirmação ligada ou desligada. A mesma sequência pseudoaleatória é aplicada a ambas as versões.
 
-O modelo usa uma fila FIFO ideal, 0,3 ms até enviar o quadro real, 2 a 7 ms de trabalho para a previsão e até 0,2 ms para receber a confirmação. A sequência pseudoaleatória é a mesma para ambas as versões. O modelo não simula bloqueios do driver nem uma GPU saturada. `held` conta esperas planejadas para o real e foi zero em todas as linhas. `late_pct` indica a porcentagem de reais que perderam a primeira atualização elegível por causa da fila. `empty_60hz` só é calculado a 60 Hz. Os valores zero nessa coluna a 90 Hz são marcadores.
+Na coluna `input`, os valores positivos são FPS constantes. O valor `0` indica a sequência repetida de 30 a 59 e de volta a 30, mudando a cada quadro. O valor `-1` combina duas ondas senoidais. O valor `-2` alterna patamares de 85 quadros a 30, 42, 55, 36, 47, 59, 40 e 33 FPS. Os dois últimos perfis usam oscilação pseudoaleatória. Nenhum é uma captura do Trails.
 
-Na raiz de um checkout da .5 com a tag da .4 disponível, use um compilador C++20. O teste lê apenas o cabeçalho da versão escolhida.
+`late_pct` mede a parcela de quadros reais que perderam a primeira atualização elegível por causa da fila. `held` conta esperas planejadas para enviar o real, zero em todas as linhas. O simulador não reproduz bloqueios no driver, saturação de GPU ou o tempo que a camada leva para devolver o controle ao jogo.
+
+Em um checkout da .6 com a tag da .5 disponível, compile a mesma carga contra cada cabeçalho.
 
 ```sh
 work=$(mktemp -d)
-git show v0.6.0-deck.4:layer/src/deck_pacer.h > "$work/deck_pacer.h"
-c++ -std=c++20 -O2 -I"$work" bench/replay.cpp -o "$work/replay4"
-c++ -std=c++20 -O2 -Ilayer/src bench/replay.cpp -o "$work/replay5"
-"$work/replay4" > "$work/v4.csv"
+git show v0.6.0-deck.5:layer/src/deck_pacer.h > "$work/deck_pacer.h"
+c++ -std=c++20 -O2 -I"$work" bench/replay.cpp -o "$work/replay5"
+c++ -std=c++20 -O2 -Ilayer/src bench/replay.cpp -o "$work/replay6"
 "$work/replay5" > "$work/v5.csv"
+"$work/replay6" > "$work/v6.csv"
 printf '%s\n' "$work"
 ```
 
-Os dois CSVs foram gerados duas vezes e coincidiram byte a byte. O arquivo consolidado acrescenta a coluna `version`.
+O CSV consolidado acrescenta a coluna `version`. O simulador usa 60 Hz por padrão. Os dois arquivos de resultados foram reproduzidos byte a byte.
 
-## Cena Vulkan a 1280 × 800
+## Cena Vulkan na GPU do computador
 
-Em uma **Radeon RX 7800 XT**, driver 32.0.32031.5009, executei oito rodadas de uma adaptação temporária do teste para Windows. A adaptação usa uma janela Win32 oculta, temporização local e registro dos instantes de apresentação, sem salvar imagens. O código do agendador é o de cada versão. A GPU executou o trabalho gráfico. O teste não usou SteamOS nem mediu a luz da tela.
+A cena em 1280 × 800 rodou numa Radeon RX 7800 XT em uma adaptação temporária do teste para Windows. A GPU executou as cópias e a geração de quadros. A janela Win32 ficou oculta. A instrumentação registrou os instantes da entrada na camada, da apresentação e do fim do controle de ritmo. Houve 12 rodadas com 720 quadros reais cada, na ordem .5, .6, .6, .5 por grupo. Foram analisados os 540 centrais de cada rodada. Todas passaram pelo verificador de ordem e prazos de sua versão, sem erros de apresentação.
 
-A cena variou de 30 a 59 FPS e voltou, mudando a taxa a cada quadro, com `--vary --no-catch-up`. Foram 900 quadros reais por rodada. Descartei os primeiros 180 e os últimos 120 na análise. A ordem foi .4, .5, .5, .4 com a camada de tela simulada e depois sem ela. A coluna `trial` identifica o par de rodadas. [Resultados das oito rodadas](validacao/radeon-v5-1280x800.csv).
+[Dados das 12 rodadas](validacao/radeon-60-v6.csv)
 
-| Tela simulada de 60 Hz | Envios/s, .4 → .5 | p95 até a apresentação simulada | Atualizações sem imagem nova |
-|---|---|---|---|
-| Primeiro par | 59,43 → 59,94 | 27,34 → 23,14 ms | 8 → 1 |
-| Segundo par | 59,29 → 59,86 | 30,29 → 22,25 ms | 10 → 2 |
+- **59 FPS com oscilação, sem confirmação de tela.** O p95 do tempo entre a entrada na camada e o fim do controle de ritmo passou de 0,377 para 0,183 ms e de 0,421 para 0,165 ms nos dois pares. É um ganho pequeno no tempo de CPU. A taxa de envio da .6 ficou entre 59,875 e 59,986 FPS.
+- **FPS variável, tela simulada a 60 Hz.** Na primeira bateria, a carga da CPU variou e os resultados foram mistos. Em um par a .5 teve 26 atualizações vazias e a .6 teve 4. No outro, a .5 teve zero e a .6 teve 6. Os dois pares foram repetidos após o pico de carga, mantendo os resultados originais no CSV.
+- **Repetição com FPS variável.** O p95 até a apresentação simulada passou de 22,355 para 21,919 ms e de 23,169 para 22,350 ms. Os intervalos p95 entre envios aumentaram de 25,845 para 26,036 ms e de 25,927 para 26,384 ms. A taxa de envio da .6 ficou entre 59,869 e 59,946 FPS.
 
-Sem a camada de tela simulada, as taxas de envio passaram de 59,36 para 59,54 e de 59,50 para 59,72 FPS. O p95 do intervalo de envio nesse segundo par aumentou de 25,68 para 26,53 ms. Não há medição de apresentação nessas quatro rodadas. O p95 até a chamada ao driver ficou entre 0,059 e 0,067 ms na .5. Esse valor só mede o trecho na CPU antes de chamar o driver.
+No CSV, `variable_and_fake=1` identifica a rampa repetida e o relógio de exibição simulado. O valor 0 identifica os testes a 59 FPS com o driver local. `batch=2` é a repetição. São poucas rodadas em hardware diferente do Deck. Elas não medem o ganho físico no portátil.
 
-Cada rodada passou pelo verificador de ordem e prazos da respectiva versão em `layer/tests/run.py`. Não houve erro de apresentação. São poucas rodadas, sujeitas à carga do computador, e os resultados não são uma estimativa da velocidade da APU do Deck.
+## Linux e empacotamento
 
-## Testes no Linux e pacote
+- A compilação cruzada com Zig 0.16.0 para Linux x86-64 e glibc 2.31 reproduziu os hashes da biblioteca e da cena da .5. Na .6, os arquivos de produção, depuração e testes vieram da mesma revisão de 22 arquivos de entrada. Os dois ZIPs foram gerados duas vezes, com resultados idênticos.
+- Passaram a verificação de tipos, 14 testes do painel, 47 testes Python no Linux e os testes unitários C++. O novo teste de atraso alternado encontrou 600 reais obstruídos em 9.600 na .5. A .6 passou no mesmo teste. A simulação contínua de 60 Hz enviou 59,965 FPS sem pausas ou descartes.
+- Em Debian 13.8 com Mesa lavapipe, Xvfb e validação de sincronização Khronos 1.4.370, os dez casos selecionados passaram, dois na segunda tentativa. Sob carga alta de CPU, a primeira tentativa de `deck-44-lcd` excedeu o tempo de espera e `deck-60-slot` falhou no critério de cadência. Ambos passaram quando a carga caiu, na mesma escala de tempo. Nenhuma execução apresentou aviso do validador Vulkan. Veja as [12 execuções](validacao/linux-60-v6.csv), incluindo as falhas. O caso de 40 FPS usou uma variante de bancada do teste de 44 FPS, com 240 quadros.
+- O caso `deck-60-slot` simulou um recurso de cópia ocupado e verificou o envio único da imagem original, o reinício do histórico e a retomada das previsões. A coluna `busy_slots` descreve a janela final, depois da injeção. O caso de FPS variável preencheu 99,86% das atualizações após o primeiro terço na tela simulada. Os testes Vulkan selecionados usaram relógio dilatado 3×. Esse recurso existe apenas no binário de depuração.
+- O ZIP de produção foi instalado em conta sem privilégios com o Decky simulado. Passaram a verificação de perfis, opções de DXVK, troca de modo, desligamento e remoção. A cena de 30 FPS estabilizou em 30 → 60 após o aquecimento inicial.
+- O [teste portátil do ZIP](validacao/portatil-60-v6.csv) rodou por 36 s em 480 × 270, sem dilatação de tempo. Descartadas duas janelas de aquecimento, as 33 restantes apresentaram mediana de 39 FPS reais e 60 enviados, com saída de 58,7 a 60,7 FPS, sem pausas ou descartes. A mediana dos p95 de tempo na camada foi 0,39 ms. O Xvfb não forneceu confirmações de tela. É um teste funcional em baixa resolução.
 
-- A compilação cruzada usou Zig 0.16.0 para Linux x86-64 com alvo glibc 2.31. A bancada reproduziu a biblioteca da .4 antes de compilar a .5. A biblioteca de produção e a cena de teste são diferentes das compilações de depuração que permitem simular o tempo.
-- Passaram os testes unitários em C++, 47 testes Python em Debian 13.8, a verificação de tipos e 14 testes do painel. A comparação contínua do teste em C++ registrou 59,965 envios/s a 60 Hz e 59,967 a 90 Hz, sem pausas nem descartes nesse teste.
-- Com lavapipe e uma tela simulada, passaram quatro casos de cadência e sete casos selecionados com validação de sincronização Khronos 1.4.370, incluindo 30, 44 e 59 FPS, mudanças de taxa, troca de modo e recuperação de sobrecarga. O relógio de teste foi dilatado 2× e 3×, respectivamente. O [CSV do Linux](validacao/linux-v5.csv) mostra a janela final de cada caso. O validador 1.4.309 sinalizou `WRITE_AFTER_PRESENT` em dois testes de referência da .4. Ambos passaram ao repetir com 1.4.370. A [nota de compilação](README.md#compilar-e-testar) explica a escolha do validador.
-- Os dois ZIPs foram gerados duas vezes, com hashes idênticos em cada repetição. A instalação do plugin em conta sem privilégios, inclusive em caminho com acento, preservação de perfil, mudanças de configuração, opções de DXVK, reinstalação e remoção foram verificadas no Linux.
-- Com a biblioteca do ZIP instalado, o teste de 30 FPS alcançou 30 → 60 por sete janelas consecutivas depois de três janelas de aquecimento mais lentas. O teste a 44 FPS passou pela troca de previsão para interpolação e de volta, desligamento e recuperação. O início a frio ainda pode ter engasgos.
-- O [teste portátil extraído do ZIP](validacao/portatil-v5.csv) rodou por 36 s com `--variar --size 480x270` em Xvfb e Mesa 25.0.7, sem confirmações da tela. Descartadas as duas primeiras das 35 janelas, a mediana de entrada foi 39,2 FPS e a de saída foi 60,0 FPS, com saída de 59,0 a 60,9. Houve 1.298 reais diretos, 599 previsões, zero pausas e zero descartes nessas 33 janelas. Esse teste de funcionamento em baixa resolução não mede o desempenho a 1280 × 800 no Deck.
+## Como conferir no Steam Deck
 
-## Como verificar no seu Deck
-
-1. [Instale o ZIP](README.md#como-instalar-no-steam-deck), deixe o limitador do Steam desligado e use 60 Hz se disponível. Mantenha **Gerar quadros**, **60 FPS dinâmicos** e **Real primeiro** ligados. Reinicie o jogo.
-2. Repita o mesmo percurso no Trails entre uma área leve e outra pesada. Preserve resolução, potência, taxa da tela e ajustes gráficos. Compare a .4 e a .5 em ordem invertida na segunda rodada para reduzir o efeito do aquecimento.
-3. Para uma cena sintética opcional, extraia o [ZIP de teste](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.5/DeckFG-Teste-v0.6.0-deck.5.zip) e rode `python3 medir.py --variar` na pasta extraída. Veja [como ler os dados](bench/LEIA-ME.md). `janelas_com_fase_estavel` indica quando houve confirmações regulares. Zero é normal a 90 Hz ou sem essa informação.
-4. Para medir o atraso completo, filme botão e tela juntos a 240 quadros por segundo ou mais, repetindo a mesma ação em várias tentativas. A 240 quadros por segundo, cada quadro do vídeo representa cerca de 4,17 ms. Conte do acionamento visível até a primeira resposta na tela e compare a mediana e o p95. A identificação visual do acionamento é aproximada.
+1. Siga o [passo a passo de instalação](README.md#como-instalar-no-steam-deck). Use tela de 60 Hz, limitador do Steam desligado e FPS do jogo livres. Ative **Gerar quadros**, **60 FPS dinâmicos** e **Real primeiro**.
+2. No Trails, repita o mesmo percurso entre duas áreas com cargas diferentes. Compare .5 e .6 com os mesmos ajustes e inverta a ordem na segunda rodada. Em **Avançado → Exportar diagnóstico**, confira `layer_p95_ms`, `busy_slots`, `phase_locked` e `display_p95_ms`. Ausência de confirmações não significa atraso zero.
+3. Para o teste sintético opcional, extraia o [ZIP de teste](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.6/DeckFG-Teste-v0.6.0-deck.6.zip) e rode `python3 medir.py --variar`. Veja [como ler os resultados](bench/LEIA-ME.md).
+4. Para estimar o tempo completo, filme botão e tela juntos a 240 quadros por segundo ou mais. Repita a mesma ação em diferentes faixas de FPS e conte os quadros do vídeo do acionamento até a primeira resposta visual. A 240 quadros/s, cada quadro do vídeo representa cerca de 4,17 ms. A identificação do acionamento é aproximada.

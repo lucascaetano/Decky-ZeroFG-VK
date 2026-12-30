@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -265,7 +266,8 @@ class DeckPacer {
       // Consume this clock slot either way. Never repay a dropped prediction.
       const uint64_t after_real = std::max(now, fifo_free_) + panel_;
       const uint64_t next_input = now + std::clamp(forecast, period_, 2 * period_);
-      if (std::max(after_real, now + delay) > next_input + 2000000)
+      const uint64_t margin = panel_ == period_ && mean_ > period_ + 2000000 && !phase_locked() ? 1000000 : 2000000;
+      if (std::max(after_real, now + delay) > next_input + margin)
         return {0, now, true, 0, true};
       return {now + delay, now, false, float(delay) / float(span)};
     }
@@ -307,10 +309,16 @@ class DeckPacer {
     if (predicting_ && panel_ == period_ && shown - sent < 3 * period_) phase_.Sample(shown, period_);
     if (drain_ || shown < check_queue_) return;
     const uint64_t slack = phase_locked() ? phase_.lead + kTolerance : 4000000;
-    if (shown - sent <= period_ + slack) {
+    const bool late = shown - sent > period_ + slack;
+    // At 40 fps an extra frame can obstruct every other real. Count
+    // three overruns in six only with a stable fractional 60 Hz cadence.
+    const bool window = phase_locked() && mean_ + kTolerance < 2 * period_;
+    phase_.overruns = window ? ((phase_.overruns << 1) | unsigned(late)) & 63u : 0;
+    if (!late) {
       queued_ = 0;
       drain_backoff_ = kRetryNs / 2;
-    } else if (++queued_ >= 3) {
+    } else if (++queued_ >= 3 || std::popcount(phase_.overruns) >= 3) {
+      phase_.overruns = 0;
       // On persistent overruns allow for a longer compositor pipeline.
       if (phase_locked()) phase_.lead = std::min<uint64_t>(phase_.lead + 1000000, 9500000);
       queued_ = 0;
@@ -383,8 +391,9 @@ class DeckPacer {
   struct DisplayPhase {
     uint64_t since = 0;
     uint64_t anchor = 0;
-    uint64_t lead = 5000000;  // initial allowance for render, copy and compositor
+    uint64_t lead = 4500000;  // initial allowance for render, copy and compositor
     unsigned matches = 0;
+    unsigned overruns = 0;
 
     void Sample(uint64_t shown, uint64_t period) {
       if (shown <= anchor) return;
@@ -396,7 +405,7 @@ class DeckPacer {
         anchor = uint64_t(int64_t(shown) - 3 * error / 4);
       } else {
         anchor = shown;
-        matches = 0;
+        matches = overruns = 0;
       }
     }
 
@@ -410,13 +419,41 @@ class DeckPacer {
     }
   } phase_;
 
-  // Follow sustained changes faster than the mode detector. Without a
-  // matching display clock, anticipate acceleration to avoid queueing
-  // but wait for the full window before adding work when the game slows.
+  uint64_t Recent(size_t age) const {
+    return intervals_[(index_ + intervals_.size() - age) % intervals_.size()];
+  }
+
+  // Least-squares slope of the last eight usable intervals. Centred
+  // indices doubled are -7,-5,...,+7. Dividing by 84 recovers ns/frame.
+  // The next interval is 4.5 steps beyond their midpoint. This changes
+  // the fill decision only, never the handoff time of a real frame.
   uint64_t Forecast() const {
-    const auto recent = [&](size_t age) { return intervals_[(index_ + intervals_.size() - age) % intervals_.size()]; };
-    if (!Usable(recent(2)) || !Usable(recent(3))) return mean_;
-    const uint64_t fast = (recent(1) + recent(2) + recent(3)) / 3;
+    static_assert(std::tuple_size_v<decltype(intervals_)> == 8);
+    if (panel_ == period_ && std::all_of(intervals_.begin(), intervals_.end(), Usable)) {
+      // Fit only uninterrupted ramps. For a step with no feedback keep
+      // the conservative three-frame estimate until the old samples expire.
+      for (int i = 1; i < 8; ++i) {
+        if (std::abs(int64_t(Recent(i)) - int64_t(Recent(i + 1))) <= 4000000) continue;
+        if (!phase_locked()) return ShortForecast();
+        uint64_t sum = 0;
+        for (int k = 1; k <= i; ++k) sum += Recent(k);
+        return sum / i;
+      }
+      int64_t weighted = 0;
+      for (int i = 1; i <= 4; ++i)
+        weighted += (9 - 2 * i) * (int64_t(Recent(i)) - int64_t(Recent(9 - i)));
+      const int64_t slope = weighted / 84;
+      if (std::abs(slope) <= 150000) return mean_;
+      // Without display feedback add work conservatively on a slowdown.
+      const int64_t delta = slope * (slope > 0 && !phase_locked() ? 3 : 9) / 2;
+      return uint64_t(int64_t(mean_) + std::clamp<int64_t>(delta, -4000000, 4000000));
+    }
+    return ShortForecast();
+  }
+
+  uint64_t ShortForecast() const {
+    if (!Usable(Recent(2)) || !Usable(Recent(3))) return mean_;
+    const uint64_t fast = (Recent(1) + Recent(2) + Recent(3)) / 3;
     const int64_t change = int64_t(fast) - int64_t(mean_);
     if (std::abs(change) <= 900000) return mean_;
     const int64_t correction = phase_locked() || panel_ < period_ ? 3 * change / 2 : std::min<int64_t>(2 * change, 0);
