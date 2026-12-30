@@ -105,6 +105,8 @@ CASES = [
      {"ratio": 2, "target": 60, "fps": 30, "frames": 180, "display": True, "mode": "predict", "ahead": True}),
     ("deck-predict-block", ["--fps", "30", "--present-id"], {"deck_60": 1, "predict_30": 1},
      {"ratio": 2, "target": 60, "fps": 30, "frames": 180, "display": True, "mode": "predict", "block": True}),
+    ("deck-30-acquire", ["--fps", "30", "--present-id"], {"deck_60": 1, "predict_30": 1},
+     {"ratio": 2, "target": 60, "fps": 30, "frames": 180, "display": True, "mode": "predict", "acquire": True}),
     ("deck-predict-hitch", ["--fps", "30", "--hitches"], {"deck_60": 1, "predict_30": 1},
      {"ratio": 2, "target": 60, "fps": 30, "frames": 210, "mode": "predict", "hitches": 3}),
     ("deck-predict-oled", ["--fps", "30", "--present-id2"], {"deck_60": 1, "predict_30": 1, "refresh_hz": 0},
@@ -566,6 +568,10 @@ def run(case, args, game):
             env["ZEROFG_FAKE_BLOCK"] = "1"
         if expect.get("slot"):
             env["ZEROFG_FAKE_BUSY_SLOT"] = "1"
+        if expect.get("acquire"):
+            env["ZEROFG_FAKE_ACQUIRE"] = "1"
+        else:
+            env.pop("ZEROFG_FAKE_ACQUIRE", None)
         if expect.get("spike"):
             env["ZEROFG_FAKE_GPU_SPIKE"] = "1"
         if expect.get("margin"):
@@ -585,6 +591,8 @@ def run(case, args, game):
         if done.returncode == 77:
             return "skipped", output.strip().splitlines()[-1]
         problems = []
+        if expect.get("acquire") and output.count("acquire probe passed:") != 1:
+            problems.append(f"did not complete the acquire timeout probe\n{summary(output)}")
         if expect.get("no_prediction") and "ready:" not in output:
             problems.append("did not attempt to start the engine")
         if expect.get("lost") and "remade=1\n" not in output:

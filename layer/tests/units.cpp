@@ -964,6 +964,30 @@ static void TestDeckPhase() {
   EXPECT(samples >= 275, "lost predictions with alternating wake times");
 }
 
+static void TestContinuousSearch() {
+  DeckPacer clock;
+  uint64_t now = 10000000000;
+  const auto step = [&](uint64_t dt, double hz = 60, bool allow = true) {
+    now += dt;
+    if (clock.Observe(now, hz, allow) != DeckPacer::Mode::kFill) return DeckPacer::Plan{};
+    auto plan = clock.Schedule(now, true, false, allow);
+    if (plan.short_search) {
+      EXPECT(plan.ahead > 0 && plan.real_ns == now, "short search without an immediate real");
+      EXPECT(plan.generated_ns > now && plan.generated_ns <= now + 16666667, "extra prediction delay");
+    }
+    return plan;
+  };
+  for (int i = 0; i < 40; ++i) EXPECT(!step(22727273).short_search, "short search at 44 fps");
+  EXPECT(!step(33333333).short_search && !step(33333333).short_search, "short search on a single drop");
+  int light = 0;
+  for (int i = 0; i < 120; ++i) light += step(i % 2 ? 33000000 : 33666666).short_search;
+  EXPECT(light >= 115, "only %d continuous predictions near 30 fps", light);
+  EXPECT(!step(62000000).short_search && !step(33333333).short_search, "short search over a hitch");
+  for (int i = 0; i < 20; ++i) EXPECT(!step(25000000).short_search, "short search after recovery to 40 fps");
+  for (int i = 0; i < 20; ++i) EXPECT(!step(33333333, 60, false).short_search, "short search in interpolation");
+  for (int i = 0; i < 20; ++i) EXPECT(!step(33333333, 90).short_search, "short search off 60 Hz");
+}
+
 static void TestDisplayLead() {
   constexpr uint64_t tick = 16666667;
   DeckPacer clock;
@@ -1036,6 +1060,7 @@ static void TestAlternatingQueue() {
 }
 
 int main() {
+  TestContinuousSearch();
   TestDisplayLead();
   TestAlternatingQueue();
   TestDeck();

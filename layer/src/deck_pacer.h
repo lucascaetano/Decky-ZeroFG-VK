@@ -77,6 +77,7 @@ class DeckPacer {
     bool skipped = false;       // a needed frame was unsafe, not an intentionally empty slot
     float ahead = 0;            // nonzero: show the real first, predict this fraction of the last pair
     bool direct = false;        // real only: signal the copy and present it without a host wait
+    bool short_search = false;  // limit fine refinement on consecutive 30 -> 60 pairs
   };
 
   Mode mode() const { return mode_; }
@@ -270,7 +271,13 @@ class DeckPacer {
       const uint64_t margin = panel_ == period_ && mean_ > period_ + 2000000 && !phase_locked() ? 1000000 : 2000000;
       if (std::max(after_real, now + delay) > next_input + margin)
         return {0, now, true, 0, true};
-      return {now + delay, now, false, float(delay) / float(span)};
+      // When the game needs nearly every other tick, the prediction shares
+      // the GPU with the next real frame. Require three near-30 intervals,
+      // including a steady pair. Never shorten a search across a hitch.
+      const auto near_30 = [](uint64_t dt) { return dt >= 30000000 && dt <= 36000000; };
+      const bool continuous = panel_ == period_ && period_ <= 17000000 &&
+                              steady && near_30(span) && near_30(prior) && near_30(Recent(3));
+      return {now + delay, now, false, float(delay) / float(span), false, continuous};
     }
     // A warm-up spike can leave e.g. 40 -> 60 permanently half a tick behind.
     // Reclaim only slack shared by the last several interpolations. Adjust the

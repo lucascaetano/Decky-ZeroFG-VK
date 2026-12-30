@@ -1,0 +1,17 @@
+version,scenario,attempt,validator,time_scale,passed,failure,validation_note,refresh_hz,target_fps,real_fps,shown_fps,phase_locked,layer_p95_ms,busy_slots,direct_reals,predicted_frames,submit_p95_ms,return_p95_ms,display_p95_ms,skipped,deck_mode,vsync_coverage_pct,slot_recovery_verified,real_frames_trace,direct_real_tail_pct,prediction_pairs_trace,prediction_deadline_mismatches,prediction_real_first_errors,acquire_poll_ms,acquire_timeout_ms
+deck.9,deck-30-acquire,1,1.4.370,3,1,,,60.0,60.0,30.0,60.0,True,0.312,0,30,30,0.043,0.109,8.312,0,predict,100.0,,180,100.0,169,0,0,0.000,2.019
+deck.9,deck-40-lcd,1,1.4.370,3,1,,,60.0,60.0,40.0,60.5,True,0.338,0,41,21,0.054,0.12,20.641,0,predict,100.0,,240,100.0,113,0,0,,
+deck.9,deck-44-lcd,1,1.4.370,3,1,,,60.0,60.0,44.0,59.6,True,0.355,0,45,16,0.058,0.123,22.556,0,predict,100.0,,264,100.0,89,0,0,,
+deck.9,deck-60-slot,1,1.4.370,3,1,,,60.0,60.0,44.0,60.0,True,0.353,0,44,16,0.049,0.121,21.259,0,predict,100.0,1,264,100.0,89,0,0,,
+deck.9,deck-predict-10bit,1,1.4.370,3,1,,,60.0,60.0,30.0,60.0,False,0.352,0,31,31,0.047,0.114,0.0,0,predict,,,180,100.0,169,0,0,,
+deck.9,deck-predict-59,1,1.4.370,3,1,,,60.0,60.0,59.0,60.0,True,0.137,0,59,1,0.055,0.123,20.632,0,predict,100.0,,708,100.0,10,0,0,,
+deck.9,deck-predict-block,1,1.4.370,3,1,,,60.0,60.0,30.0,59.0,False,0.48,0,31,30,0.072,0.135,6.791,1,predict,98.712,,180,100.0,165,0,0,,
+deck.9,deck-predict-hitch,1,1.4.370,3,1,,,60.0,60.0,29.1,57.3,False,0.389,0,30,29,0.054,0.129,0.0,0,predict,,,210,100.0,196,0,0,,
+deck.9,deck-predict-hud,1,1.4.370,3,1,,,60.0,60.0,30.0,60.0,False,0.356,0,31,31,0.064,0.12,0.0,0,predict,,,180,100.0,169,0,0,,
+deck.9,deck-predict-id,1,1.4.370,3,1,,,60.0,60.0,30.0,60.0,True,0.356,0,31,31,0.065,0.178,6.448,0,predict,100.0,,180,100.0,96,0,0,,
+deck.9,deck-predict-lost,1,1.4.370,3,1,,,60.0,60.0,30.0,60.0,True,0.45,0,30,30,0.049,0.172,5.336,0,predict,100.0,,210,100.0,187,0,0,,
+deck.9,deck-predict-native,1,1.4.370,3,1,,,60.0,60.0,60.0,60.0,False,0.477,0,0,0,0.0,0.0,0.0,0,native,,,240,0.0,0,0,0,,
+deck.9,deck-predict-switch,1,1.4.370,3,1,,,60.0,60.0,30.0,60.0,False,0.326,0,30,30,0.084,0.142,0.0,0,predict,,,780,38.11,401,0,0,,
+deck.9,deck-recover-30,1,1.4.370,3,1,,,60.0,60.0,30.0,60.0,True,0.48,0,31,31,0.056,0.188,7.079,0,predict,100.0,,210,100.0,167,0,0,,
+deck.9,deck-recover-44,1,1.4.370,3,1,,,60.0,60.0,44.0,59.6,True,0.352,0,45,16,0.052,0.119,20.254,0,predict,100.0,,308,100.0,91,0,0,,
+deck.9,deck-varying,1,1.4.370,3,1,,,60.0,60.0,40.9,59.9,True,0.328,0,41,19,0.044,0.111,20.412,0,predict,99.931,,1440,86.97,730,0,0,,

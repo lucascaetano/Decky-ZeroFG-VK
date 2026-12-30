@@ -371,6 +371,9 @@ int main(int argc, char** argv) {
   size_t segment = 0;
   uint64_t blocked = 0;
   std::deque<uint32_t> waiting;
+#ifndef ZFGL_ON_DEVICE
+  bool probe_acquire = getenv("ZEROFG_FAKE_ACQUIRE") != nullptr;
+#endif
   for (int frame = 0; frame < frames; ++frame) {
     if (resize && frame == frames / 2) {
       if (!x11) width -= 64, height -= 36;  // the X window keeps its size
@@ -421,6 +424,32 @@ int main(int argc, char** argv) {
     const int slot = frame % kInFlight;
     CHECK(vkWaitForFences(device, 1, &fences[slot], VK_TRUE, UINT64_MAX));
     uint32_t image = 0;
+#ifndef ZFGL_ON_DEVICE
+    if (probe_acquire && presented >= 60) {
+      if (FILE* held = fopen("acquire-held", "r")) {
+        fclose(held);
+        // The simulated compositor will not return from the synthetic
+        // present until we acknowledge both attempts. Neither may acquire
+        // an image or consume the semaphore needed for the normal acquire.
+        constexpr uint64_t budget = 2000000;
+        const uint64_t begin = Now();
+        const VkResult poll = vkAcquireNextImageKHR(device, swapchain, 0, acquired[slot], VK_NULL_HANDLE, &image);
+        const uint64_t start_wait = Now();
+        const VkResult timed = poll == VK_NOT_READY
+            ? vkAcquireNextImageKHR(device, swapchain, budget, acquired[slot], VK_NULL_HANDLE, &image)
+            : VK_SUCCESS;
+        const uint64_t elapsed = Now() - start_wait;
+        if (FILE* ack = fopen("acquire-checked", "w")) fclose(ack);
+        if (poll != VK_NOT_READY || timed != VK_TIMEOUT || elapsed < budget) {
+          fprintf(stderr, "FAILED acquire: poll=%d timed=%d elapsed=%.3f ms\n", poll, timed, double(elapsed) * 1e-6);
+          exit(3);
+        }
+        printf("acquire probe passed: poll=%.3f ms finite=%.3f ms\n", double(start_wait - begin) * 1e-6,
+               double(elapsed) * 1e-6);
+        probe_acquire = false;
+      }
+    }
+#endif
     VkResult got = vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, acquired[slot], VK_NULL_HANDLE, &image);
     if (got == VK_ERROR_OUT_OF_DATE_KHR) {
       while (waiter_thread.joinable() && waited < presented) std::this_thread::sleep_for(std::chrono::milliseconds(1));

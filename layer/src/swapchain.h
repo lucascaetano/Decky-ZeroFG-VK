@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -20,6 +21,9 @@
 #include "refresh_probe.h"
 #include "zerofg/inline_pacer.h"
 #include "zerofg/zerofg.h"
+#ifdef ZFGL_DUMP
+#include "../tests/test_clock.h"
+#endif
 
 namespace zfgl {
 
@@ -104,7 +108,7 @@ class Swapchain {
     Queue* queue = nullptr;
     VkFence fence = VK_NULL_HANDLE;
     VkQueryPool timestamps = VK_NULL_HANDLE;
-    bool fills = false, reduced_flow = false;
+    bool fills = false, reduced_flow = false, short_search = false;
     float ahead = 0;
     uint64_t issue_ns = 0, done_ns = 0;  // game present, observed fence (0 when handed directly to WSI)
     uint64_t period_ns = 0;
@@ -142,7 +146,7 @@ class Swapchain {
 
   VkResult Passthrough(Queue& queue, const VkPresentInfoKHR& info, bool overlay = false);
   VkResult Generate(Queue& queue, const VkPresentInfoKHR& info, const Settings& settings, uint64_t now, bool overlay);
-  zerofg::InlinePacer::Plan PlanPair(const Settings& settings, uint64_t now, uint64_t period, float& ahead,
+  zerofg::InlinePacer::Plan PlanPair(const Settings& settings, uint64_t now, uint64_t period, Job& job,
                                     bool& direct, bool& idle);
   void RecordCopy(Slot& slot, VkImage game_image, bool overlay);
   void RecordOutputs(Slot& slot, Job& job, const std::array<float, kMaxGenerated>& phases, bool overlay);
@@ -290,28 +294,45 @@ class Swapchain {
 template <typename Acquire>
 VkResult Swapchain::AcquireForGame(uint64_t timeout_ns, Acquire&& acquire) {
   const uint64_t start = NowNs();
+  std::unique_lock<std::mutex> jobs(job_mutex_);
   for (;;) {
-    bool idle;
-    {
-      std::lock_guard<std::mutex> lock(job_mutex_);
-      idle = pending_ == 0;
-    }
+    const uint32_t pending = pending_;
+    jobs.unlock();
     // An asynchronous present can invalidate the swapchain after the game has
     // returned from present. Let it recreate before a potentially infinite acquire.
     const VkResult prior = VkResult(last_result_.load());
     if (prior < 0) return prior;
-    const uint64_t waited = NowNs() - start;
     // Only the game's present queues jobs, and it can't run during the game's acquire: idle stays idle.
-    if (idle) return acquire(timeout_ns == UINT64_MAX ? UINT64_MAX : (timeout_ns > waited ? timeout_ns - waited : 0));
-    VkResult result;
-    {
-      std::lock_guard<std::mutex> lock(swapchain_mutex_);
-      result = acquire(0);
+    if (!pending) {
+      if (timeout_ns == UINT64_MAX || !timeout_ns) return acquire(timeout_ns);
+      const uint64_t waited = NowNs() - start;
+      // Even a tiny finite timeout gets a chance to take an available image.
+      const VkResult result = acquire(waited < timeout_ns ? timeout_ns - waited : 0);
+      return result == VK_NOT_READY ? VK_TIMEOUT : result;
     }
-    if (result != VK_NOT_READY && result != VK_TIMEOUT) return result;
+    {
+      // A synthetic present can hold the swapchain inside the driver. Never
+      // spend a finite acquisition budget waiting for that mutex.
+      std::unique_lock<std::mutex> chain(swapchain_mutex_, std::defer_lock);
+      if (timeout_ns == UINT64_MAX) chain.lock();
+      else chain.try_lock();
+      if (chain.owns_lock()) {
+        const VkResult result = acquire(0);
+        if (result != VK_NOT_READY && result != VK_TIMEOUT) return result;
+      }
+    }
     if (timeout_ns == 0) return VK_NOT_READY;
-    if (timeout_ns != UINT64_MAX && waited >= timeout_ns) return VK_TIMEOUT;
-    SleepUntilNs(NowNs() + 200000);
+    jobs.lock();
+    const uint64_t waited = NowNs() - start;
+    if (waited >= timeout_ns) return VK_TIMEOUT;
+    // A presentation retiring can free the game immediately. The display
+    // can also release an image without notifying us, so keep polling.
+    uint64_t interval = std::min<uint64_t>(200000, timeout_ns - waited);
+#ifdef ZFGL_DUMP
+    interval *= TestClockScale();
+#endif
+    job_done_.wait_for(jobs, std::chrono::nanoseconds(interval), [&] { return pending_ < pending; });
+    if (timeout_ns != UINT64_MAX && NowNs() - start >= timeout_ns) return VK_TIMEOUT;
   }
 }
 

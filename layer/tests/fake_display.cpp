@@ -173,6 +173,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device, const VkSwapc
 static std::map<VkFence, uint64_t> g_notify;
 static const bool kBlock = getenv("ZEROFG_FAKE_BLOCK") != nullptr;
 static const bool kBusySlot = getenv("ZEROFG_FAKE_BUSY_SLOT") != nullptr;
+static const bool kAcquire = getenv("ZEROFG_FAKE_ACQUIRE") != nullptr;
+static bool g_probe_started = false, g_probe_active = false;
 static bool g_refuse_extra = false;
 // Report three expensive passes, then return the actual timestamps again
 // or emulate a reduced grid that still takes 18 ms per interpolation.
@@ -247,6 +249,10 @@ VKAPI_ATTR VkResult VKAPI_CALL AcquireNextImageKHR(VkDevice device, VkSwapchainK
                                                   VkSemaphore semaphore, VkFence fence, uint32_t* index) {
   if (timeout == 0) {
     std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_probe_active) {
+      fprintf(stderr, "VALIDATION: concurrent acquire entered the driver during present\n");
+      return VK_NOT_READY;
+    }
     if (g_refuse_extra) {
       g_refuse_extra = false;
       return VK_NOT_READY;
@@ -267,7 +273,7 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInf
     return value ? atoi(value) : 0;
   }();
   static int presents = 0;
-  bool delayed = false;
+  bool delayed = false, probe = false;
   bool lost;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -279,21 +285,42 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInf
     const uint64_t vsync = std::max((Now() + kLatch - kPhase) / kPeriod + 1, g_last_vsync + 1);
     g_last_vsync = vsync;
     if (file) fprintf(file, "%llu\n", static_cast<unsigned long long>(vsync)), fflush(file);
+    bool has_id = false;
     for (auto* node = static_cast<const VkBaseInStructure*>(info->pNext); node; node = node->pNext) {
       // The two versions' structures have the same fields.
       if (node->sType != VK_STRUCTURE_TYPE_PRESENT_ID_KHR && node->sType != VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR) continue;
       const uint64_t id = reinterpret_cast<const VkPresentIdKHR*>(node)->pPresentIds[0];
+      has_id = true;
       if (kBlock && (id == 60 || id == 120)) delayed = true;
       if (kBlock && (id == 90 || id == 150)) g_refuse_extra = true;
       if (!g_shown.empty() && id <= g_shown.rbegin()->first) fprintf(stderr, "VALIDATION: present id %llu goes back\n",
                                                                       static_cast<unsigned long long>(id));
       g_shown[id] = vsync;
     }
+    // The test game numbers all real presents. Hold a synthetic present
+    // after warm-up, inside the layer's swapchain lock but outside g_mutex.
+    if (kAcquire && !has_id && !g_probe_started && !g_shown.empty() && g_shown.rbegin()->first >= 60)
+      probe = g_probe_started = g_probe_active = true;
   }
   if (!next) next = PFN_vkQueuePresentKHR(g_gdpa(g_device, "vkQueuePresentKHR"));
   VkPresentInfoKHR plain = *info;
   plain.pNext = nullptr;
   const VkResult result = next(queue, &plain);  // also when lost: a refused present still uses its semaphores
+  if (probe) {
+    // Synchronize through run.py's private temporary directory. Only the
+    // watchdog uses wall time. Passing requires both calls before release.
+    if (FILE* marker = fopen("acquire-held", "w")) fclose(marker);
+    const uint64_t limit = Now() + 250000000;
+    FILE* ack = nullptr;
+    while (!(ack = fopen("acquire-checked", "r")) && Now() < limit) {
+      timespec ts{0, 100000};
+      nanosleep(&ts, nullptr);
+    }
+    if (ack) fclose(ack);
+    else fprintf(stderr, "VALIDATION: game acquire blocked behind a synthetic present\n");
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_probe_active = false;
+  }
   if (delayed) {
     // The compositor accepted the real but the CPU returns past the next tick.
     timespec ts{0, long(22000000 * TestClockScale())};
@@ -325,7 +352,7 @@ VKAPI_ATTR VkResult VKAPI_CALL WaitForPresent2KHR(VkDevice device, VkSwapchainKH
 
 PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, const char* name) {
   if (kGpuSpike && !strcmp(name, "vkGetQueryPoolResults")) return PFN_vkVoidFunction(GetQueryPoolResults);
-  if (kBlock && !strcmp(name, "vkAcquireNextImageKHR")) return PFN_vkVoidFunction(AcquireNextImageKHR);
+  if ((kBlock || kAcquire) && !strcmp(name, "vkAcquireNextImageKHR")) return PFN_vkVoidFunction(AcquireNextImageKHR);
   if ((kTail || kBusySlot) && !strcmp(name, "vkQueueSubmit")) return PFN_vkVoidFunction(QueueSubmit);
   if ((kTail || kBusySlot) && !strcmp(name, "vkWaitForFences")) return PFN_vkVoidFunction(WaitForFences);
   if (!strcmp(name, "vkGetDeviceProcAddr")) return PFN_vkVoidFunction(GetDeviceProcAddr);
@@ -338,7 +365,7 @@ PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, const char* nam
 
 PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance instance, const char* name) {
   if (kGpuSpike && !strcmp(name, "vkGetQueryPoolResults")) return PFN_vkVoidFunction(GetQueryPoolResults);
-  if (kBlock && !strcmp(name, "vkAcquireNextImageKHR")) return PFN_vkVoidFunction(AcquireNextImageKHR);
+  if ((kBlock || kAcquire) && !strcmp(name, "vkAcquireNextImageKHR")) return PFN_vkVoidFunction(AcquireNextImageKHR);
   if ((kTail || kBusySlot) && !strcmp(name, "vkQueueSubmit")) return PFN_vkVoidFunction(QueueSubmit);
   if ((kTail || kBusySlot) && !strcmp(name, "vkWaitForFences")) return PFN_vkVoidFunction(WaitForFences);
   if (!strcmp(name, "vkGetInstanceProcAddr")) return PFN_vkVoidFunction(GetInstanceProcAddr);

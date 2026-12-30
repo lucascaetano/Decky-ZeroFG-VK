@@ -18,6 +18,7 @@ import { FaForward } from "react-icons/fa";
 
 import { copyText } from "./clipboard";
 import { GamesModal } from "./games";
+import { requestResolution, savedResolution } from "./resolution";
 import { t } from "./strings";
 import { available, check, checking, deckBuild, install, setChecking } from "./update";
 import { addWrapper, dropDlo, hasDlo, hasWrapper, removeWrapper, watchLaunchOptions, writeLaunchOptions } from "./launchOptions";
@@ -219,6 +220,7 @@ function Content() {
   const [state, setState] = useState<State | null>(null);
   const [options, setOptions] = useState<string | null>(null);
   const [looks, setLooks] = useState(checking);
+  const [resizing, setResizing] = useState(false);
   const [request, setRequest] = useState<"check" | "install" | null>(null);
   // Where the panel really is: the document of this code is not the one on the screen.
   const anchor = useRef<HTMLDivElement>(null);
@@ -291,6 +293,25 @@ function Content() {
   };
 
   const { settings } = state;
+  const undoResolution = !!game.id && !!savedResolution(game.id);
+  const sourceSize = settings.enabled && settings.auto_upscale && !settings.hdr && state.status?.fresh &&
+    state.status.width > 0 && state.status.height > 0 ? `${state.status.width}×${state.status.height} · ` : "";
+  const canResize = game.id && settings.enabled && settings.deck_60 && settings.auto_upscale &&
+    !settings.hdr && state.upscale === "upscaleNative" && state.status?.fresh &&
+    state.status.width === 1280 && state.status.height === 800;
+  const changeResolution = async () => {
+    if (resizing || !game.id || (!canResize && !undoResolution)) return;
+    setResizing(true);
+    try {
+      const result = await requestResolution(game.id, undoResolution, () => runningGame().id === game.id);
+      const messages = {
+        saved: "sizeSaved", restored: "sizeRestored", manual: "sizeManual", failed: "sizeFailed",
+      } as const;
+      toaster.toast({ title: "ZeroFG", body: t(messages[result]) });
+    } finally {
+      setResizing(false);
+    }
+  };
   const update = looks ? available(state.version) : null;
   const requestUpdate = async (action: "check" | "install") => {
     const playing = () => runningGame().id !== null;
@@ -394,12 +415,21 @@ function Content() {
           <PanelSectionRow>
             <ToggleField
               label={t("autoUpscale")}
-              description={t(settings.hdr ? "upscaleHDR" :
+              description={sourceSize + t(settings.hdr ? "upscaleHDR" :
                 (settings.enabled && settings.auto_upscale && state.upscale) || "upscaleHint")}
               checked={!!settings.auto_upscale}
               disabled={!settings.enabled || settings.hdr}
               onChange={(value) => change("auto_upscale", value)}
             />
+          </PanelSectionRow>
+        )}
+        {(canResize || undoResolution) && (
+          <PanelSectionRow>
+            <ButtonItem layout="below" disabled={resizing} onClick={() => void changeResolution()}
+              description={t(!undoResolution ? "sizeHint" :
+                state.upscale === "upscaleNative" ? "sizeRetry" : "sizeUndoHint")}>
+              {t(resizing ? "sizeSaving" : undoResolution ? "sizeUndo" : "sizeApply")}
+            </ButtonItem>
           </PanelSectionRow>
         )}
         {!settings.deck_60 && (
