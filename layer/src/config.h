@@ -63,6 +63,7 @@ struct StatusInfo {
   float submit_p95_ms = 0, return_p95_ms = 0, hold_p95_ms = 0, display_p95_ms = 0;
   float generation_p95_ms = 0, completion_p95_ms = 0;
   uint32_t direct_reals = 0, predicted_frames = 0;  // successful real-first handoffs in this reporting interval
+  bool phase_locked = false;  // stable display feedback on the 60 Hz grid
   const char* deck_mode = "";
   const char* deck_pressure = "";
   bool reduced_flow = false;

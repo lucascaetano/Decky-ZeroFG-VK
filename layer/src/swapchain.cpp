@@ -1104,6 +1104,7 @@ void Swapchain::ReportStatus(const Settings& settings, uint64_t now, const char*
       status.submit_p95_ms = submit_delays_.TakeP95Ms();
       status.direct_reals = std::exchange(direct_reals_, 0);
       status.predicted_frames = std::exchange(predicted_frames_, 0);
+      status.phase_locked = deck_.phase_locked();
       status.return_p95_ms = return_delays_.TakeP95Ms();
       status.hold_p95_ms = hold_delays_.TakeP95Ms();
       status.display_p95_ms = display_delays_.TakeP95Ms();
@@ -1356,7 +1357,7 @@ void Swapchain::ObserveLoop() {
     if (WaitUntilShown(shown.id) != VK_SUCCESS) continue;
     const uint64_t actual = NowNs();
     if (shown.issue_ns) {
-      // Passive feedback only. Do not fit a 60 fps clock to the OLED's 90 Hz grid.
+      // Phase correction only applies when the panel and output clocks match.
       std::lock_guard<std::mutex> lock(pace_mutex_);
       display_delays_.Add(actual - shown.issue_ns);
       deck_.Presented(shown.submitted_ns, actual);

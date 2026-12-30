@@ -50,3 +50,5 @@ A meta é o menor valor entre 60 e a frequência informada. Feche jogos antes do
 
 O teste não simula a carga de um jogo comercial nem mede a latência entre o botão e o painel. O compositor do modo Desktop pode se comportar de forma diferente do modo Jogo.
 Para comparar a resposta de um título real, consulte a seção de métricas do README do plugin.
+
+Na versão .5, `janelas_com_fase_estavel` conta quantas janelas após o aquecimento terminaram com **Real primeiro** e confirmações de apresentação estáveis a 60 Hz. Zero é esperado em 90 Hz ou sem confirmações regulares. Esse contador não mede o atraso do controle.

@@ -84,7 +84,7 @@ def main(scene=None):
     # Require both the dynamic real-first layer and its matching panel.
     if not all(key in library for key in (b"predict_30", b"deck_pressure", b"reduced_flow",
                                           b"generation_p95_ms", b"completion_p95_ms",
-                                          b"direct_reals", b"predicted_frames")):
+                                          b"direct_reals", b"predicted_frames", b"phase_locked")):
         sys.exit("outdated layer: rebuild with scripts/build-layer.sh")
     panel = (ROOT / "dist/index.js").read_bytes()
     if not all(key in panel for key in (b"predict_30", b"deck_pressure", b"reduced_flow",

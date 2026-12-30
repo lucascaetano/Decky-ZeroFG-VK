@@ -906,8 +906,66 @@ static void TestDeckPressure() {
   EXPECT(blocked.skipped && !blocked.ahead, "real-first present overtook an outstanding real");
 }
 
+// Confirmations are asynchronous. A late callback from a previous mode
+// must not re-arm alignment on a newly active swapchain.
+static void TestDeckPhase() {
+  constexpr uint64_t tick = 16666667;
+  uint64_t now = 10000000000;
+  DeckPacer clock;
+  const auto step = [&](double hz, bool predict) {
+    clock.Observe(now += 2 * tick, hz, predict);
+    clock.Schedule(now, true, false, predict);
+  };
+  const auto train = [&](double hz, bool predict) {
+    for (int i = 0; i < 8; ++i) {
+      step(hz, predict);
+      clock.Presented(now - 10000000, now);
+    }
+  };
+  for (int i = 0; i < 12; ++i) step(60, true);
+  const uint64_t old = now;
+  for (int i = 0; i < 5; ++i) {
+    step(60, true);
+    clock.Presented(now - 10000000, now);
+    EXPECT(clock.phase_locked() == (i == 4), "wrong lock state after %d confirmations", i + 1);
+  }
+  step(60, true);
+  clock.Presented(now - 10000000, now - 3500000);
+  EXPECT(!clock.phase_locked(), "retained a discontinuous display phase");
+  train(60, true);
+  EXPECT(clock.phase_locked(), "did not reacquire phase");
+  for (int i = 0; i < 3; ++i) step(60, true);
+  EXPECT(!clock.phase_locked(), "stale display phase");
+  for (int i = 0; i < 6; ++i) clock.Presented(old + i * tick, old + i * tick + 5000000);
+  EXPECT(!clock.phase_locked(), "incorporated old confirmations");
+  train(60, true);
+  step(90, true);
+  EXPECT(!clock.phase_locked(), "kept phase on panel switch");
+  train(90, true);
+  EXPECT(!clock.phase_locked(), "aligned 90 Hz to 60 Hz");
+  train(60, true);
+  EXPECT(clock.phase_locked(), "failed to track 60 Hz again");
+  train(60, false);
+  EXPECT(!clock.phase_locked(), "prediction timing leaked into interpolation");
+
+  // Two equal and opposite wake-up errors should leave the middle stable.
+  DeckPacer jitter;
+  int samples = 0;
+  for (int i = 0; i < 300; ++i) {
+    now += i % 2 ? 32000000 : 34000000;
+    if (jitter.Observe(now, 60, true) != DeckPacer::Mode::kFill) continue;
+    auto p = jitter.Schedule(now, true, false, true);
+    EXPECT(p.real_ns == now && (p.direct || p.ahead), "held real under alternating jitter");
+    if (!p.generated_ns) continue;
+    EXPECT(p.generated_ns - now == 16500000 && p.ahead <= .55f, "prediction followed wake-up jitter");
+    ++samples;
+  }
+  EXPECT(samples >= 275, "lost predictions with alternating wake times");
+}
+
 int main() {
   TestDeck();
+  TestDeckPhase();
   TestDeckPressure();
   TestChangingCost();
   TestContinuousRate();

@@ -1,0 +1,16 @@
+version,scenario,validator,time_scale,passed,validation_note,refresh_hz,target_fps,real_fps,shown_fps,phase_locked,direct_reals,predicted_frames,submit_p95_ms,return_p95_ms,display_p95_ms,skipped,deck_mode
+deck.4,deck-44-lcd,1.4.309,3,0,WRITE_AFTER_PRESENT,60.0,60.0,44.0,59.7,,45,16,0.108,0.183,25.097,1,predict
+deck.4,deck-predict-id,1.4.309,3,0,WRITE_AFTER_PRESENT,60.0,60.0,30.0,60.0,,31,31,0.105,0.174,10.995,0,predict
+deck.4,deck-44-lcd,1.4.370,3,1,,60.0,60.0,44.0,60.0,,44,16,0.057,0.13,27.249,0,predict
+deck.4,deck-predict-id,1.4.370,3,1,,60.0,60.0,30.0,60.0,,31,31,0.052,0.116,7.931,0,predict
+deck.5,deck-44-lcd,off,2,1,,60.0,60.0,44.0,59.7,True,45,16,0.082,0.189,22.04,0,predict
+deck.5,deck-44-oled,off,2,1,,90.0,60.0,44.0,59.7,False,45,16,0.075,0.186,20.75,0,predict
+deck.5,deck-predict-59,off,2,1,,60.0,60.0,59.0,60.0,True,60,1,0.081,0.191,21.736,0,predict
+deck.5,deck-predict-id,off,2,1,,60.0,60.0,30.0,60.0,True,31,31,0.074,0.17,22.635,1,predict
+deck.5,deck-44-lcd,1.4.370,3,1,,60.0,60.0,44.0,60.6,True,45,17,0.068,0.132,21.491,0,predict
+deck.5,deck-44-oled,1.4.370,3,1,,90.0,60.0,44.0,60.6,False,45,17,0.057,0.167,20.629,0,predict
+deck.5,deck-predict-59,1.4.370,3,1,,60.0,60.0,59.0,60.0,True,59,1,0.06,0.141,21.192,0,predict
+deck.5,deck-predict-id,1.4.370,3,1,,60.0,60.0,30.0,60.0,True,30,30,0.07,0.155,7.415,0,predict
+deck.5,deck-predict-toggle,1.4.370,3,1,,60.0,60.0,30.0,60.0,True,31,31,0.044,0.117,10.829,0,predict
+deck.5,deck-recover-44,1.4.370,3,1,,60.0,60.0,44.0,60.0,True,44,16,0.055,0.131,22.258,0,predict
+deck.5,deck-varying,1.4.370,3,1,,60.0,60.0,40.9,59.9,True,41,19,0.06,0.129,21.7,0,predict

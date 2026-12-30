@@ -81,6 +81,7 @@ class DeckPacer {
   Mode mode() const { return mode_; }
   bool predicting() const { return predicting_; }
   uint64_t period_ns() const { return period_; }
+  bool phase_locked() const { return phase_.matches == 4; }
 
   // Observe the game at entry to present, before any work or wait imposed by the layer.
   // A short moving window and separate entry/exit thresholds reject one-off spikes.
@@ -95,7 +96,9 @@ class DeckPacer {
       last_ = now;
       return mode_;
     }
+    if (phase_.anchor && now > phase_.anchor + 4 * period) phase_ = {now};
     if (panel != panel_) {
+      phase_ = {now};
       panel_ = panel;
       fifo_free_ = 0;
     }
@@ -171,9 +174,8 @@ class DeckPacer {
     // Maintain the same order throughout. Keep interpolation at lower refresh
     // rates, for slow games, and when repeated hitches spoil the motion history.
     const uint64_t span = now - previous;
-    const auto usable = [](uint64_t dt) { return dt >= 13500000 && dt <= 40000000; };
     bool safe_motion = false;
-    if (dynamic && usable(span)) {
+    if (dynamic && Usable(span)) {
       // Do not predict across a hitch. On the next good pair, base the order
       // on the seven or eight usable intervals only. One 62 ms frame at 30 fps
       // otherwise delays re-entry for another seven frames. The fill clock
@@ -181,7 +183,7 @@ class DeckPacer {
       uint64_t sum = 0;
       unsigned samples = 0;
       for (uint64_t dt : intervals_) {
-        if (!usable(dt)) continue;
+        if (!Usable(dt)) continue;
         sum += dt;
         ++samples;
       }
@@ -205,8 +207,11 @@ class DeckPacer {
 
     // The expected surplus over one tick tells us when the next tick belongs to a
     // generated image. A little tolerance keeps 29.97/30 and 59.94/60 from oscillating.
-    const uint64_t extra = std::clamp(mean_, period_, 2 * period_) - period_;
-    const uint64_t next = cursor_ + period_;
+    const uint64_t forecast = predict && safe_motion ? Forecast() : mean_;
+    const uint64_t extra = std::clamp(forecast, period_, 2 * period_) - period_;
+    uint64_t next = cursor_ + period_;
+    if (predict && phase_locked() && mean_ + kTolerance < 2 * period_)
+      next = phase_.Align(next, period_);
     // Keep the decision independent of changes in GPU time. At a fractional
     // ratio even a small cost change could swap two fills for two empty slots.
     if (next + kTolerance >= now + extra) {
@@ -229,6 +234,13 @@ class DeckPacer {
       marginal_ = 0;
       return Miss(now, Pressure::kNone, predict);
     }
+    // A queued frame used up the slot. Consume it once instead of
+    // resetting the clock and immediately refilling it on the next pair.
+    if (drain_ && predict) {
+      drain_ = false;
+      cursor_ = std::max(next, now > kTolerance ? now - kTolerance : now) + period_;
+      return {0, now, true, 0, true};
+    }
     if (drain_ || (!predict && span < period_) || span > mean_ + period_ / 2) {
       drain_ = false;
       // An intentional gap, or jitter in the game, is not image starvation.
@@ -242,13 +254,17 @@ class DeckPacer {
       // Split only the selected gap. A full tick at 59 fps would leave
       // just 0.28 ms for the next real. Match the motion horizon to the
       // shorter delay instead of extrapolating almost a whole frame.
-      const uint64_t delay = std::min(period_, span / 2);
+      // Suppress alternating wake-up jitter. Blend one neighbouring input
+      // interval only when it is similar, never across a hitch or a cut.
+      const uint64_t prior = intervals_[(index_ + intervals_.size() - 2) % intervals_.size()];
+      const bool steady = Usable(prior) && std::max(prior, span) - std::min(prior, span) <= 2500000;
+      const uint64_t delay = std::min(period_, steady ? (span + prior) / 4 : span / 2);
       // A burst can leave the FIFO several refreshes behind even with
       // instant GPU completion. Reserve the real first, then check whether
       // an extra would push the next real beyond a full refresh of debt.
       // Consume this clock slot either way. Never repay a dropped prediction.
       const uint64_t after_real = std::max(now, fifo_free_) + panel_;
-      const uint64_t next_input = now + std::clamp(mean_, period_, 2 * period_);
+      const uint64_t next_input = now + std::clamp(forecast, period_, 2 * period_);
       if (std::max(after_real, now + delay) > next_input + 2000000)
         return {0, now, true, 0, true};
       return {now + delay, now, false, float(delay) / float(span)};
@@ -287,11 +303,16 @@ class DeckPacer {
   // persistent evidence beyond one tick plus compositor slack, then skip one fill.
   // Back off if a platform has an irreducible presentation delay.
   void Presented(uint64_t sent, uint64_t shown) {
-    if (mode_ != Mode::kFill || shown <= sent || drain_ || shown < check_queue_) return;
-    if (shown - sent <= period_ + 4000000) {
+    if (mode_ != Mode::kFill || shown <= sent || (predicting_ && sent < phase_.since)) return;
+    if (predicting_ && panel_ == period_ && shown - sent < 3 * period_) phase_.Sample(shown, period_);
+    if (drain_ || shown < check_queue_) return;
+    const uint64_t slack = phase_locked() ? phase_.lead + kTolerance : 4000000;
+    if (shown - sent <= period_ + slack) {
       queued_ = 0;
       drain_backoff_ = kRetryNs / 2;
     } else if (++queued_ >= 3) {
+      // On persistent overruns allow for a longer compositor pipeline.
+      if (phase_locked()) phase_.lead = std::min<uint64_t>(phase_.lead + 1000000, 9500000);
       queued_ = 0;
       drain_ = true;
       check_queue_ = shown + drain_backoff_;
@@ -356,6 +377,54 @@ class DeckPacer {
   }
 
  private:
+  // A present_wait completion includes wake-up jitter. Learn the phase only
+  // from a run of confirmations on the output grid. Keep the game thread
+  // independent of feedback, including when the compositor stops reporting.
+  struct DisplayPhase {
+    uint64_t since = 0;
+    uint64_t anchor = 0;
+    uint64_t lead = 5000000;  // initial allowance for render, copy and compositor
+    unsigned matches = 0;
+
+    void Sample(uint64_t shown, uint64_t period) {
+      if (shown <= anchor) return;
+      const uint64_t delta = shown - anchor;
+      const uint64_t ticks = (delta + period / 2) / period;
+      const int64_t error = int64_t(delta) - int64_t(ticks * period);
+      if (anchor && ticks >= 1 && ticks <= 4 && std::abs(error) <= 1200000) {
+        matches = std::min(matches + 1, 4u);
+        anchor = uint64_t(int64_t(shown) - 3 * error / 4);
+      } else {
+        anchor = shown;
+        matches = 0;
+      }
+    }
+
+    // Align the fill decision with the nearest latch, including its tolerance.
+    // Slew by at most 0.4 ms per input. Never change the real's deadline.
+    uint64_t Align(uint64_t next, uint64_t period) const {
+      const uint64_t phase = (anchor % period + period - lead - kTolerance) % period;
+      const uint64_t wrapped = (phase + period + period / 2 - next % period) % period;
+      const int64_t error = int64_t(wrapped) - int64_t(period / 2);
+      return uint64_t(int64_t(next) + std::clamp<int64_t>(error, -400000, 400000));
+    }
+  } phase_;
+
+  // Follow sustained changes faster than the mode detector. Without a
+  // matching display clock, anticipate acceleration to avoid queueing
+  // but wait for the full window before adding work when the game slows.
+  uint64_t Forecast() const {
+    const auto recent = [&](size_t age) { return intervals_[(index_ + intervals_.size() - age) % intervals_.size()]; };
+    if (!Usable(recent(2)) || !Usable(recent(3))) return mean_;
+    const uint64_t fast = (recent(1) + recent(2) + recent(3)) / 3;
+    const int64_t change = int64_t(fast) - int64_t(mean_);
+    if (std::abs(change) <= 900000) return mean_;
+    const int64_t correction = phase_locked() || panel_ < period_ ? 3 * change / 2 : std::min<int64_t>(2 * change, 0);
+    return uint64_t(int64_t(mean_) + std::clamp<int64_t>(correction, -4000000, 4000000));
+  }
+
+  static bool Usable(uint64_t dt) { return dt >= 13500000 && dt <= 40000000; }
+
   void Pause(uint64_t now, Pressure cause) {
     if (now < retry_) return;
     pressure_ = cause;
@@ -365,6 +434,7 @@ class DeckPacer {
   }
 
   void ResetPhase() {
+    phase_ = {last_};
     advance_ = 0;
     predicting_ = false;
     slack_.fill(0);

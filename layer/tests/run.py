@@ -343,13 +343,14 @@ def check_deck_trace(folder, target, segments, output, lost, block=False, hitche
     period = round(1e9 / target)
     ages = []
     last_real = 0
+    span = 0
     for i, (sent, due, real, returned, issued, finished, predicted, result) in enumerate(rows):
         if predicted and not predict:
             return "predicted with real-first disabled"
         if real:
             if issued <= last_real:
                 return "real frames were reordered"
-            span = issued - last_real
+            prior, span = span, issued - last_real
             last_real = issued
             if not finished and due and (due != issued or not predict):
                 return "direct handoff without a matching real-first slot"
@@ -378,7 +379,8 @@ def check_deck_trace(folder, target, segments, output, lost, block=False, hitche
                 return "prediction finished before the real present returned"
             if not 13_500_000 <= span <= 40_000_000:
                 return "predicted from an unsafe input interval"
-            delay = min(period, span // 2)
+            smooth = 13_500_000 <= prior <= 40_000_000 and abs(prior - span) <= 2_500_000
+            delay = min(period, (span + prior) // 4 if smooth else span // 2)
             deadline = issued + delay + min(sent - issued, delay // 4)
             if rows[i + 1][4] != issued or rows[i + 1][1] != deadline:
                 return "wrong prediction deadline"

@@ -32,7 +32,7 @@ class DeckPackageTest(unittest.TestCase):
         self.header[:7] = b"\x7fELF\x02\x01\x01"
         self.header[16:20] = b"\x03\x00\x3e\x00"
         self.lib.write_bytes(self.header + b"predict_30 deck_pressure reduced_flow generation_p95_ms completion_p95_ms "
-                             b"direct_reals predicted_frames")
+                             b"direct_reals predicted_frames phase_locked")
         (self.root / "dist/index.js").write_bytes(b"predict_30 deck_pressure reduced_flow vkd3d_low_latency 30 to 59 fps")
 
     def test_rejects_stale_panel_or_layer(self):
@@ -43,7 +43,8 @@ class DeckPackageTest(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "outdated panel"):
                 package.main()
         panel.write_bytes(latest)
-        for old in (b"deck_60", b"predict_30", b"predict_30 deck_pressure",
+        for old in (self.lib.read_bytes()[64:].split(b" phase_locked")[0],
+                    b"deck_60", b"predict_30", b"predict_30 deck_pressure",
                     b"predict_30 deck_pressure reduced_flow generation_p95_ms completion_p95_ms"):
             self.lib.write_bytes(self.header + old)
             with self.assertRaisesRegex(SystemExit, "outdated layer"):
@@ -202,7 +203,9 @@ class DeckReportTest(unittest.TestCase):
                       completion_p95_ms=19, skipped=0)
         paused = dict(sample, deck_mode="busy", shown_fps=44, generation_p95_ms=0, completion_p95_ms=0)
         stats = medir.summarize([paused, paused, sample, dict(paused, deck_pressure="image"),
-                                 dict(paused, deck_pressure="display", reduced_flow=True), dict(sample, reduced_flow=True)])
+                                 dict(paused, deck_pressure="display", reduced_flow=True, phase_locked=True),
+                                 dict(sample, deck_mode="predict", reduced_flow=True, phase_locked=True)])
+        self.assertEqual(stats["janelas_com_fase_estavel"], 1)
         self.assertEqual(stats["janelas_em_pausa"], {"display": 1, "image": 1})
         self.assertEqual(stats["geracao_gpu_mediana_p95_ms"], 3)
         self.assertEqual(stats["conclusao_mediana_p95_ms"], 19)

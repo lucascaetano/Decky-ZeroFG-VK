@@ -47,6 +47,7 @@ def summarize(samples, fps=30):
         "modos": {name: modes.count(name) for name in sorted(set(modes))},
         "janelas_em_pausa": {reason: pauses.count(reason) for reason in sorted(set(pauses))},
         "janelas_fluxo_reduzido": sum(1 for item in steady if item.get("reduced_flow") and item["deck_mode"] in ("fill", "predict")),
+        "janelas_com_fase_estavel": sum(1 for item in steady if item.get("phase_locked") and item["deck_mode"] == "predict"),
         # A median of 60 could hide a stall in the middle of a run.
         "janelas_30_para_60": matched(30),
         "janelas_na_meta": matched(fps) if isinstance(fps, int) else None,
