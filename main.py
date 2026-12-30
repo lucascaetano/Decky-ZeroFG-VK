@@ -6,6 +6,7 @@ from pathlib import Path
 import decky
 from zerofg_vk import Files, PowerLog, Settings, describe_atoms, detect_refresh, read_watts, running
 from zerofg_vk.upscale import AutoUpscale
+from zerofg_vk.monitor import Monitor
 
 PLAYING_S, IDLE_S = 2, 15
 INSPECT_S = 5
@@ -15,6 +16,7 @@ class Plugin:
     async def _main(self):
         self.files = Files(decky.DECKY_USER_HOME, decky.DECKY_PLUGIN_DIR)
         self.settings = Settings(Path(decky.DECKY_PLUGIN_SETTINGS_DIR) / "settings.json")
+        self.monitor = Monitor(self.settings.path.parent, decky.DECKY_PLUGIN_VERSION)
         self.refresh_hz = 0.0
         self.error = ""
         self.power = PowerLog()
@@ -58,12 +60,20 @@ class Plugin:
                     self.refresh_hz = refresh
                 playing = self.files.games_running()
                 watts = 0.0  # written only for an overlay that shows it: it changes all the time
+                reading = None
                 if now_playing:
-                    self.power.add(time.monotonic(), *now_playing, await asyncio.to_thread(read_watts))
+                    reading = await asyncio.to_thread(read_watts)
+                    self.power.add(time.monotonic(), *now_playing, reading)
                     if self.settings.for_game(now_playing[0])["overlay"] == 2:
                         watts = self.power.watts(time.monotonic())
                 if self.refresh_hz or watts:
                     self.files.write_runtime(self.refresh_hz, watts)
+                if self.monitor.allowed:
+                    try:
+                        await asyncio.to_thread(self.monitor.sample, now_playing, prefs, self.upscale_status[1],
+                                                self.refresh_hz, reading, self.files.cache)
+                    except (OSError, ValueError):
+                        decky.logger.warning("Could not sample local performance data")
             except OSError as error:
                 decky.logger.warning("refresh: %s", error)
                 playing = False
@@ -93,10 +103,15 @@ class Plugin:
 
     async def _unload(self):
         self.watcher.cancel()
+        await asyncio.to_thread(self.monitor.close)
         if not await asyncio.to_thread(self.upscale.close):
             decky.logger.warning("Could not restore the scaling filter. Check the Steam performance menu.")
 
     async def _uninstall(self):
+        if hasattr(self, "monitor"):
+            await asyncio.to_thread(self.monitor.close, True)
+        else:
+            (Path(decky.DECKY_PLUGIN_SETTINGS_DIR) / "local-reports.json").unlink(missing_ok=True)
         if hasattr(self, "upscale"):
             await asyncio.to_thread(self.upscale.close)
         Files(decky.DECKY_USER_HOME, decky.DECKY_PLUGIN_DIR).uninstall()
@@ -108,6 +123,7 @@ class Plugin:
         return {
             "version": decky.DECKY_PLUGIN_VERSION,
             "installed": self.files.installed(),
+            "reports": self.monitor.info(appid),
             "error": self.error,
             "automatic": self.files.armada_runs_wrapper(),
             "launch_wrapper": self.files.launch_wrapper(),
@@ -120,6 +136,11 @@ class Plugin:
             "why": await self._why(appid, status),
             "watts": self.power.watts(time.monotonic()) if appid else 0.0,
         }
+
+    async def report_action(self, appid, action, code=""):
+        await asyncio.to_thread(self.monitor.change, action, appid, code)
+        self.wake.set()
+        return await self.get_state(appid)
 
     async def set_setting(self, appid, key, value):
         self.settings.set(appid, key, value)

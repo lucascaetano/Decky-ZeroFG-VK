@@ -65,6 +65,18 @@ interface GameSettings {
 }
 
 interface State {
+  reports?: {
+    paired: boolean;
+    pairing: boolean;
+    ip: string;
+    code: string;
+    problem: string;
+    enabled: boolean;
+    samples: number;
+    sent: number;
+    queued: number;
+    dropped: number;
+  };
   version: string;
   installed: boolean;
   error: string;
@@ -91,6 +103,7 @@ const setProfile = callable<[appid: string, name: string, own: boolean], State>(
 const reinstall = callable<[appid: AppId], State>("reinstall");
 const getLog = callable<[], string>("get_log");
 const exportDiagnostics = callable<[], string>("export_diagnostics");
+const reportAction = callable<[AppId, string, string], State>("report_action");
 
 const CAPS = [0, 20, 24, 30, 36, 40, 45, 48, 60];
 const REFRESHES = [40, 45, 50, 60, 72, 80, 90];
@@ -221,6 +234,8 @@ function Content() {
   const [options, setOptions] = useState<string | null>(null);
   const [looks, setLooks] = useState(checking);
   const [resizing, setResizing] = useState(false);
+  const [reportBusy, setReportBusy] = useState(false);
+  const [forgetting, setForgetting] = useState(false);
   const [request, setRequest] = useState<"check" | "install" | null>(null);
   // Where the panel really is: the document of this code is not the one on the screen.
   const anchor = useRef<HTMLDivElement>(null);
@@ -293,6 +308,17 @@ function Content() {
   };
 
   const { settings } = state;
+  const reports = state.reports;
+  const reporting = async (action: string) => {
+    if (!reports || reportBusy || game.id !== runningGame().id) return;
+    setReportBusy(true);
+    setForgetting(false);
+    try {
+      await run(reportAction(game.id, action, action === "confirm" ? reports.code : ""));
+    } finally {
+      setReportBusy(false);
+    }
+  };
   const undoResolution = !!game.id && !!savedResolution(game.id);
   const sourceSize = settings.enabled && settings.auto_upscale && !settings.hdr && state.status?.fresh &&
     state.status.width > 0 && state.status.height > 0 ? `${state.status.width}×${state.status.height} · ` : "";
@@ -601,6 +627,60 @@ function Content() {
             {t("export")}
           </ButtonItem>
         </PanelSectionRow>
+        {reports && !reports.paired && (
+          <>
+            {reports.pairing && reports.code && (
+              <PanelSectionRow>
+                <ButtonItem layout="below" disabled={reportBusy} description={t("pairCompare", { code: reports.code })}
+                  onClick={() => void reporting("confirm")}>
+                  {t("pairConfirm")}
+                </ButtonItem>
+              </PanelSectionRow>
+            )}
+            <PanelSectionRow>
+              <ButtonItem layout="below" disabled={reportBusy}
+                description={!reports.pairing ? t("pairHint") : reports.code ? undefined :
+                  reports.ip ? t("pairIP", { ip: reports.ip }) : t("pairNetwork")}
+                onClick={() => void reporting(reports.pairing ? "cancel" : "pair")}>
+                {t(reports.pairing ? "pairCancel" : "pairPC")}
+              </ButtonItem>
+            </PanelSectionRow>
+          </>
+        )}
+        {reports?.paired && (
+          <>
+            {game.id && (
+              <PanelSectionRow>
+                <ToggleField label={t("localReports")} disabled={reportBusy} checked={reports.enabled}
+                  description={t(reports.enabled ? "reportsRunning" : "reportsOptIn", { samples: reports.samples })}
+                  onChange={(value) => void reporting(value ? "enable" : "disable")} />
+              </PanelSectionRow>
+            )}
+            <PanelSectionRow>
+              <Field focusable highlightOnFocus label={t("pairedPC")}
+                description={[
+                  !game.id && t("reportsStart"),
+                  t("reportsStatus", { queued: reports.queued, sent: reports.sent }),
+                  reports.dropped > 0 && t("reportsDropped", { count: reports.dropped }),
+                  reports.problem === "lan" && t("pairNetwork"),
+                  reports.problem === "storage" && t("reportsStorage"),
+                ].filter(Boolean).join(" ")} />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ButtonItem layout="below" disabled={reportBusy} description={forgetting ? t("forgetHint") : undefined}
+                onClick={() => forgetting ? void reporting("forget") : setForgetting(true)}>
+                {t(forgetting ? "forgetConfirm" : "forgetPC")}
+              </ButtonItem>
+            </PanelSectionRow>
+            {forgetting && (
+              <PanelSectionRow>
+                <ButtonItem layout="below" disabled={reportBusy} onClick={() => setForgetting(false)}>
+                  {t("pairKeep")}
+                </ButtonItem>
+              </PanelSectionRow>
+            )}
+          </>
+        )}
         {deckBuild(state.version) && (
           <PanelSectionRow>
             <ToggleField

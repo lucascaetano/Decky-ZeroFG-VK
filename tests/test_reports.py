@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: Apache-2.0
+import ipaddress
+import json
+from pathlib import Path
+import socket
+import ssl
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "py_modules"))
+sys.path.insert(0, str(ROOT))
+from receiver import client
+from zerofg_vk import monitor
+from zerofg_vk.transfer import lan, read, persist
+
+GAME = "4225980"
+STATUS = dict(state="active", fresh=True, width=1152, height=720, real_fps=30.1, shown_fps=60.0,
+              deck_mode="predict", deck_pressure="", skipped=1, generation_p95_ms=6.1,
+              name="NOT FOR TRANSFER", reason="/home/steam", command="private options")
+
+
+class Reports(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.deck = self.base / "deck"
+        self.pc = self.base / "pc"
+        self.pc.mkdir()
+        self.stamp = self.base / f"status-{GAME}.json"
+        self.stamp.touch()
+        self.m = monitor.Monitor(self.deck, "0.6.0-deck.10")
+        self.addCleanup(self.m.close)
+
+    def sample(self, game=GAME):
+        self.m.sample((game, STATUS) if game else None, {"auto_upscale": True, "name": "PRIVATE"},
+                      "upscaleActive", 60, 9.2, self.base)
+
+    def offline(self):
+        self.m._start = lambda: None
+        self.m.change("pair")
+        self.m.candidate = "a"*64
+        self.m.change("confirm", GAME, self.m.info(GAME)["code"])
+        self.m.change("enable", GAME)
+
+    def test_consent_timeout_and_lan(self):
+        self.sample()
+        self.assertFalse(self.m.path.exists())
+        self.assertIsNone(self.m.worker)
+        for addr in ["0.0.0.0", "127.0.0.1", "example.com", "192.168.0.1:12", "172.32.0.1",
+                     "::1", "1.2.3.4", "169.254.1.2", "100.64.1.1", 3, "192.168.0.1 "]:
+            self.assertFalse(lan(addr))
+        for addr in ["192.168.1.2", "172.31.0.1", "10.0.1.3"]:
+            self.assertTrue(lan(addr))
+        self.m._start = lambda: None
+        with self.assertRaises(ValueError):
+            self.m.change("enable", GAME)
+        self.m.change("pair")
+        self.m.candidate = "a"*64
+        with self.assertRaises(ValueError):
+            self.m.change("confirm", GAME, "wrong")
+        code = self.m.info(None)["code"]
+        self.m.deadline = 0
+        with self.assertRaises(ValueError):
+            self.m.change("confirm", None, code)
+        self.assertFalse(self.m.info(GAME)["paired"])
+
+    def test_window_revoke_and_bounded_queue(self):
+        self.offline()
+        self.sample("2")
+        self.assertEqual(self.m.window.count, 0)
+        self.sample()
+        self.sample()
+        self.assertEqual(self.m.window.count, 1)
+        with patch.object(monitor, "MAX_REPORTS", 3):
+            for _ in range(5):
+                self.sample()
+                self.sample(None)
+            self.assertEqual(len(self.m.queue), 3)
+            self.assertEqual(self.m.dropped, 2)
+        self.sample()
+        self.m.change("disable", GAME)
+        self.assertFalse(self.m.queue or self.m.window.count)
+        self.assertEqual(read(self.m.path)["queue"], [])
+        self.m.change("forget")
+        self.assertFalse(self.m.path.exists() or self.m.pin or self.m.proof)
+
+    def test_queue_reload_and_untrusted_data(self):
+        self.offline()
+        self.sample()
+        self.m.close()
+        state = read(self.m.path)
+        row = state["queue"][0]
+        state["queue"].extend([["2", row[1]], [GAME, {**row[1], "name": "private"}], [GAME, {}]])
+        persist(self.m.path, state)
+        with patch.object(monitor.Monitor, "_start"):
+            other = monitor.Monitor(self.deck, self.m.version)
+            self.assertEqual(other.queue, [row])
+            self.assertNotIn(other.proof, json.dumps(other.info(GAME)))
+            other.close()
+            other.close(True)
+            self.assertFalse(other.path.exists())
+
+    def test_bad_batch_and_duplicate_delivery(self):
+        self.offline()
+        self.sample()
+        self.sample(None)
+        report = self.m.queue[0][1]
+        msg = {"proof": self.m.proof, "items": [report]}
+        for bad in [{**msg, "proof": "wrong"}, {**msg, "items": [report, {**report, "id": "../outside"}]},
+                    {**msg, "items": [{**report, "data": {**report["data"], "extra": "no"}}]}]:
+            with self.assertRaises(ValueError):
+                client.accept(self.pc, self.m.proof, bad)
+        self.assertFalse((self.pc / "relatorios").exists())
+        for _ in range(2):
+            self.assertEqual(client.accept(self.pc, self.m.proof, msg), [report["id"]])
+        self.assertEqual(client.summarize(self.pc)["reports"], 1)
+        with patch.object(client, "DAYS", 0):
+            self.assertEqual(client.summarize(self.pc)["reports"], 0)
+
+    def test_real_tls_pair_and_pull(self):
+        # Loopback only. No network discovery, no physical interface, no external firewall rule.
+        address = "127.0.0.1"
+        with socket.socket() as check:
+            check.bind((address, 0))
+            port = check.getsockname()[1]
+        ctx, code = client.identity(self.pc)
+        with (patch.object(monitor, "_link", return_value=(address, ipaddress.ip_network("127.0.0.0/8"))),
+              patch.object(monitor, "PORT", port), patch.object(client, "PORT", port),
+              patch.object(monitor, "lan", lambda ip: ip == address), patch.object(client, "lan", lambda ip: ip == address)):
+            self.m.change("pair")
+            for _ in range(100):
+                if self.m.info(None)["ip"]:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(client.exchange(ctx, address, "pair"), {"status": "pending"})
+            self.assertEqual(self.m.info(None)["code"], code)
+            self.m.change("confirm", None, code)
+            config = {"ip": address, **client.exchange(ctx, address, "pair")}
+            self.m.change("enable", GAME)
+            with patch.object(monitor, "MAX_SAMPLES", 1):
+                self.sample()
+            self.assertEqual(len(self.m.queue), 1)
+            other, _ = client.identity(self.base)
+            with self.assertRaises((EOFError, OSError, ssl.SSLError)):
+                client.pull(self.pc, other, config)
+            with self.assertRaises(ValueError):
+                client.pull(self.pc, ctx, {**config, "proof": "0" * 64})
+            self.assertEqual(len(self.m.queue), 1)
+            self.assertEqual(client.pull(self.pc, ctx, config), 1)
+            for _ in range(100):
+                if self.m.sent:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(self.m.sent, 1)
+            self.assertEqual(self.m.queue, [])
+            self.assertEqual(client.summarize(self.pc)["samples"], 1)
+            contents = next((self.pc / "relatorios").glob("*.json")).read_text()
+            for private in (GAME, "NOT FOR TRANSFER", "PRIVATE", "/home/steam", "private options", self.m.proof):
+                self.assertNotIn(private, contents)
+            self.m.close(True)
+
+
+if __name__ == "__main__":
+    unittest.main()
