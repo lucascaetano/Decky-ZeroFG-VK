@@ -52,8 +52,10 @@ void Swapchain::RecordDump(VkCommandBuffer cmd, uint32_t slot, VkImage image) {
 void Swapchain::WriteDump(uint32_t slot, bool prediction) {
   const char* folder = getenv("ZEROFG_DUMP");
   if (!folder || dump_files_ >= kMaxFiles) return;
-  if (prediction && getenv("ZEROFG_DUMP_PAIR"))
+  if (prediction && getenv("ZEROFG_DUMP_PAIR")) {
     WriteImage(std::string(folder) + "/source" + std::to_string(dump_files_) + ".ppm", kSlots + 1 + slot);
+    WriteImage(std::string(folder) + "/previous" + std::to_string(dump_files_) + ".ppm", 2 * kSlots + 1 + slot);
+  }
   WriteImage(std::string(folder) + "/gen" + std::to_string(dump_files_++) + ".ppm", slot);
 }
 
@@ -83,6 +85,18 @@ void Swapchain::WriteImage(const std::string& path, uint32_t slot) {
     fwrite(row.data(), 1, row.size(), file);
   }
   fclose(file);
+}
+
+// A prediction can be cancelled after its real was handed off. Keep this
+// distinct from the presentations so missing or duplicate frames stay visible.
+void Swapchain::TraceCancelledPrediction(uint64_t issue, bool late) {
+  static FILE* const file = [] {
+    const char* folder = getenv("ZEROFG_DUMP");
+    return folder ? fopen((std::string(folder) + "/cancelled.csv").c_str(), "w") : nullptr;
+  }();
+  if (!file) return;
+  fprintf(file, "%llu,%d\n", static_cast<unsigned long long>(issue), int(late));
+  fflush(file);
 }
 
 // One line per present, in ns: driver call, planned vsync (Deck: planned driver call), 1 for a real frame,

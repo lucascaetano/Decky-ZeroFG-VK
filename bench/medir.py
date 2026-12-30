@@ -16,6 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 LAYER = "VK_LAYER_ZEROFG_frame_generation_decktest"
+VARIABLE_RATES = (37, 44, 52, 34, 30, 47, 60, 39, 30, 41)
 
 
 def summarize(samples):
@@ -33,9 +34,12 @@ def summarize(samples):
         return round(statistics.median(data), 2) if data else None
 
     modes = [item["deck_mode"] for item in steady]
+    pauses = [item.get("deck_pressure") or "unknown" for item in steady if item["deck_mode"] == "busy"]
     return {
         "janelas": len(steady),
         "modos": {name: modes.count(name) for name in sorted(set(modes))},
+        "janelas_em_pausa": {reason: pauses.count(reason) for reason in sorted(set(pauses))},
+        "janelas_fluxo_reduzido": sum(1 for item in steady if item.get("reduced_flow") and item["deck_mode"] in ("fill", "predict")),
         # A median of 60 could hide a stall in the middle of a run.
         "janelas_30_para_60": sum(
             abs(item["real_fps"] - 30) <= 1.5 and abs(item["shown_fps"] - 60) <= 2
@@ -49,6 +53,8 @@ def summarize(samples):
         "envio_maior_p95_ms": max(values("submit_p95_ms"), default=None),
         "retorno_mediana_p95_ms": median("return_p95_ms"),
         "apos_fence_mediana_p95_ms": median("hold_p95_ms"),
+        "geracao_gpu_mediana_p95_ms": median("generation_p95_ms"),
+        "conclusao_mediana_p95_ms": median("completion_p95_ms"),
         "apresentacao_mediana_p95_ms": median("display_p95_ms"),
         "pulados": sum(item["skipped"] for item in steady),
     }
@@ -80,6 +86,15 @@ def compare_30(runs):
             "reducao_apresentacao_ms": difference("apresentacao_mediana_p95_ms") if display else None}
 
 
+def scene_args(fps, seconds):
+    if isinstance(fps, int):
+        return ["--frames", str(fps * seconds), "--fps", str(fps)]
+    # The scene uses equal frame counts per segment. A single process keeps
+    # the pacing history and any pressure response across transitions.
+    per_segment = round(seconds / sum(1 / rate for rate in fps))
+    return ["--frames", str(per_segment * len(fps)), "--fps", ",".join(map(str, fps)), "--vary"]
+
+
 def measure(scene, work, fps, hz, size, seconds, predict):
     # A separate explicit layer name and private status file. No changes to
     # installed manifests, game profiles, shell configuration or Steam.
@@ -89,7 +104,7 @@ def measure(scene, work, fps, hz, size, seconds, predict):
     env = {k: v for k, v in os.environ.items() if not k.startswith("ZEROFG_")}
     env.update(VK_LAYER_PATH=str(ROOT / "camada"), VK_INSTANCE_LAYERS=LAYER,
                ZEROFG_CONFIG=str(config), ZEROFG_STATUS=str(status))
-    args = [str(scene), "--x11", "--size", size, "--frames", str(fps * seconds), "--fps", str(fps)]
+    args = [str(scene), "--x11", "--size", size, *scene_args(fps, seconds)]
     samples = []
     last = None
     with (work / "scene.log").open("w+b") as log:
@@ -110,6 +125,13 @@ def measure(scene, work, fps, hz, size, seconds, predict):
                                 raise ValueError(sample["reason"])
                             samples.append(sample)
                             last = key
+                            if not isinstance(fps, int):
+                                mode = sample["deck_mode"]
+                                if sample.get("deck_pressure"):
+                                    mode += " (" + sample["deck_pressure"] + ")"
+                                if sample.get("reduced_flow"):
+                                    mode += " · movimento simplificado"
+                                print(f"  {sample['real_fps']} → {sample['shown_fps']} FPS · {mode}", flush=True)
                 except FileNotFoundError:
                     pass
                 if finished:
@@ -134,13 +156,16 @@ def main():
                         help="frequência já configurada na tela (padrão 60)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--fps", type=int, choices=range(15, 91), nargs="+", metavar="FPS",
-                      default=[30, 40, 45, 50, 60], help="taxas da cena, de 15 a 90 FPS")
+                      default=[30, 40, 44, 45, 50, 60], help="taxas da cena, de 15 a 90 FPS")
     mode.add_argument("--comparar-30", action="store_true",
                       help="compara quatro rodadas a 30 FPS com e sem resposta rápida")
-    parser.add_argument("--segundos", type=int, choices=range(6, 61), metavar="N", default=9,
-                        help="segundos por taxa, de 6 a 60")
+    mode.add_argument("--variar", action="store_true",
+                      help="alterna entre 30 e 60 FPS na mesma cena, mostrando as mudanças de modo")
+    parser.add_argument("--segundos", type=int, choices=range(6, 61), metavar="N",
+                        help="de 6 a 60 segundos por taxa (padrão 9) ou pela sequência inteira com --variar (padrão 36)")
     parser.add_argument("--size", choices=["1280x800", "1280x720", "960x600", "480x270"], default="1280x800")
     args = parser.parse_args()
+    seconds = args.segundos or (36 if args.variar else 9)
     if args.comparar_30 and args.hz < 60:
         parser.error("A comparação de 30 para 60 FPS precisa de uma tela a pelo menos 60 Hz.")
     if sys.platform != "linux" or platform.machine() != "x86_64" or not os.environ.get("DISPLAY"):
@@ -155,26 +180,40 @@ def main():
             scene = path / "scene"
             shutil.copyfile(ROOT / "scene", scene)
             scene.chmod(0o700)
-        cases = ([(30, enabled) for enabled in (False, True, True, False)] if args.comparar_30
-                 else [(fps, True) for fps in args.fps])
+        if args.variar:
+            cases = [(VARIABLE_RATES, True)]
+        elif args.comparar_30:
+            cases = [(30, enabled) for enabled in (False, True, True, False)]
+        else:
+            cases = [(fps, True) for fps in args.fps]
         for i, (fps, predict) in enumerate(cases):
             state = "ligada" if predict else "desligada"
-            print(f"[{i + 1}/{len(cases)}] Cena a {fps} FPS, resposta rápida {state}", flush=True)
+            rates = " → ".join(map(str, fps)) if args.variar else str(fps)
+            print(f"[{i + 1}/{len(cases)}] Cena a {rates} FPS, resposta rápida {state}", flush=True)
             work = path / str(i)
             work.mkdir()
-            result = measure(scene, work, fps, args.hz, args.size, args.segundos, predict)
+            result = measure(scene, work, fps, args.hz, args.size, seconds, predict)
             runs.append(result)
             data = result["resumo"]
             send = data["envio_mediana_p95_ms"]
             delay = f"{send:.2f} ms" if send is not None else "sem amostras"
             modes = ", ".join(f"{count} {mode}" for mode, count in data["modos"].items())
-            print(f"  {data['reais_fps']} → {data['enviados_fps']} FPS | envio p95 típico {delay} | {modes}")
+            print(f"  Medianas de {data['reais_fps']} → {data['enviados_fps']} FPS | envio p95 típico {delay} | {modes}")
             if data["retorno_mediana_p95_ms"] is not None:
                 print(f"  Retorno do driver p95 típico {data['retorno_mediana_p95_ms']:.2f} ms")
+            if data["geracao_gpu_mediana_p95_ms"] is not None:
+                print(f"  Geração na GPU p95 típico {data['geracao_gpu_mediana_p95_ms']:.2f} ms")
+            if data["conclusao_mediana_p95_ms"] is not None:
+                print(f"  Até a confirmação de conclusão p95 típico {data['conclusao_mediana_p95_ms']:.2f} ms")
+            if data["janelas_em_pausa"]:
+                print(f"  Janelas em pausa por motivo {data['janelas_em_pausa']}")
+            if data["janelas_fluxo_reduzido"]:
+                print(f"  Janelas com movimento simplificado {data['janelas_fluxo_reduzido']}")
             if data["apresentacao_mediana_p95_ms"] is not None:
                 print(f"  Apresentação p95 típica {data['apresentacao_mediana_p95_ms']:.1f} ms")
     report = ROOT / f"resultado-deck-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.json"
-    payload = {"resolucao": args.size, "hz_informados": args.hz, "segundos_por_taxa": args.segundos, "testes": runs}
+    duration = "segundos_da_sequencia" if args.variar else "segundos_por_taxa"
+    payload = {"resolucao": args.size, "hz_informados": args.hz, duration: seconds, "testes": runs}
     if args.comparar_30:
         delta = payload["comparacao"] = compare_30(runs)
         if delta is None:

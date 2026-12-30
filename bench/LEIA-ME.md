@@ -14,12 +14,19 @@ O resumo compara a interpolação convencional (`fill`) com o envio do quadro re
 
 A redução é a média das diferenças entre os dois pares de rodadas, sempre calculada com a opção desligada menos ligada. Um valor positivo indica envio mais cedo. Um valor negativo indica maior atraso de envio. A comparação de apresentação só aparece se houver retorno do driver em todas as janelas analisadas.
 
+## Quando o FPS fica variando
+
+Use `python3 medir.py --variar`. Durante cerca de 36 segundos, a mesma cena passa por **37 → 44 → 52 → 34 → 30 → 47 → 60 → 39 → 30 → 41 FPS**. Ela muda de velocidade gradualmente e varia o tempo entre quadros. O teste mantém o histórico do ZeroFG durante as mudanças. Com `--variar`, o parâmetro `--segundos` define a duração aproximada da sequência inteira.
+
+O terminal mostra os FPS reais e enviados em cada janela. Observe se a geração retoma quando o jogo volta a ficar abaixo da meta. Perto de 60, o modo nativo é esperado. Se aparecer `busy`, o motivo aparece entre parênteses. As primeiras duas amostras ficam no JSON, mas em execuções com quatro ou mais amostras o resumo as exclui para reduzir o efeito do aquecimento.
+
 ## Outras taxas
 
-Execute `python3 medir.py` sem argumentos para testar 30, 40, 45, 50 e 60 FPS em 1280×800, por 9 segundos em cada taxa. Para testar o OLED mantido a 90 Hz ou observar uma única taxa por mais tempo, use um dos comandos abaixo.
+Execute `python3 medir.py` sem argumentos para testar 30, 40, 44, 45, 50 e 60 FPS em 1280×800, por 9 segundos em cada taxa. Para testar o OLED mantido a 90 Hz ou observar uma única taxa por mais tempo, use um dos comandos abaixo.
 
 ```sh
 python3 medir.py --hz 90
+python3 medir.py --fps 44 --segundos 20
 python3 medir.py --fps 30 45 --segundos 20
 python3 medir.py --size 1280x720 --fps 40
 ```
@@ -32,6 +39,9 @@ A meta é o menor valor entre 60 e a frequência informada. Feche jogos antes do
 - **Reais → enviados** são as medianas das taxas que chegaram à camada e saíram para o driver em janelas de aproximadamente um segundo. O compositor pode mostrar menos. O resumo descarta os dois primeiros relatórios de cada taxa quando existem pelo menos quatro.
 - **Envio p95 típico** é a mediana dos percentis 95 das janelas que tiveram amostras. Mede da entrada da apresentação do quadro real até a chamada ao driver. O pedido pode chegar antes de a GPU terminar o quadro. O semáforo Vulkan só permite a exibição após a conclusão da cópia.
 - **Retorno do driver** inclui o tempo que a chamada levou para retornar. **Apresentação** usa a confirmação do driver quando disponível. O JSON traz também o maior p95 de envio observado e o tempo após o sinal da GPU nos modos que esperam esse sinal. Um valor nulo indica ausência de amostra.
+- **Geração na GPU** mede o trecho do trabalho gráfico dedicado ao quadro gerado quando a fila oferece contadores de tempo. **Até a confirmação de conclusão** inclui também o trabalho pendente do jogo, a fila e o tempo até a CPU observar o fim. As duas métricas usam a mediana dos p95 das janelas com amostras.
+- **Janelas em pausa** separa os motivos da redução temporária para quadros reais. `gpu` indica geração cara, `queue` indica acúmulo ou demora na conclusão, `display` indica demora na apresentação e `image` indica indisponibilidade de uma imagem extra. Cada janela resume o estado no fim do intervalo.
+- **Janelas com movimento simplificado** conta os intervalos ativos em que o motor reduziu o detalhe do cálculo de movimento após sobrecarga da GPU. A resolução de saída não muda. A mudança aparece em `reduced_flow` no JSON.
 - **Modos** contam janelas em previsão (`predict`), interpolação (`fill`), taxa nativa (`native`), preparação (`warming`), recuperação da fila ou da GPU (`busy`) e taxa de entrada muito baixa (`slow`). Em modo nativo é normal não haver medição de envio pelo interpolador.
 - **Pulados** soma os preenchimentos descartados nas janelas incluídas. Se houver muitas pausas, repita com resolução menor e verifique o limite de energia.
 

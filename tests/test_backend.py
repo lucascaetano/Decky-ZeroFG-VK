@@ -226,7 +226,7 @@ class WrapperTest(Case):
         done = subprocess.run([str(self.files.wrapper), "env"], env=base, cwd=self.home, capture_output=True, text=True, check=True)
         self.assertEqual(done.stderr, "")
         after = dict(line.split("=", 1) for line in done.stdout.splitlines())
-        for key in ("DXVK_CONFIG", "DXVK_CONFIG_FILE"):
+        for key in ("DXVK_CONFIG", "DXVK_CONFIG_FILE", "VKD3D_SWAPCHAIN_LATENCY_FRAMES"):
             if key in base:
                 self.assertEqual(after.get(key), base[key])
         return {key: value for key, value in after.items() if key not in base and key not in ("_", "PWD", "SHLVL")}
@@ -247,6 +247,7 @@ class WrapperTest(Case):
         self.assertEqual(added["ENABLE_GAMESCOPE_WSI"], "0")
         self.assertEqual(added["DXVK_HDR"], "0")
         self.assertNotIn("DXVK_CONFIG", added)
+        self.assertNotIn("VKD3D_SWAPCHAIN_LATENCY_FRAMES", added)
         self.assertEqual(Path(added["ZEROFG_CONFIG"]).read_text(), render(self.settings.default))
         self.assertTrue(added["ZEROFG_STATUS"].endswith("/status-570.json"))
         self.assertAlmostEqual(int(added["ZEROFG_STARTED"]), time.time(), delta=5)
@@ -285,6 +286,31 @@ class WrapperTest(Case):
         self.files.write_settings(self.settings)
         (self.home / "dxvk.conf").write_text("dxgi.maxFrameLatency = 2")
         self.assertNotIn("DXVK_CONFIG", self.launch(SteamAppId="570"))
+
+    def test_vkd3d_short_queue_is_per_game_and_never_overrides_the_environment(self):
+        key = "VKD3D_SWAPCHAIN_LATENCY_FRAMES"
+        self.settings.set(None, "enabled", True)
+        self.settings.set_profile("570", "test", True)
+        self.settings.set("570", "vkd3d_low_latency", True)
+        self.files.write_settings(self.settings)
+        active = self.launch(SteamAppId="570")
+        self.assertEqual(active[key], "1")
+        self.assertNotIn("DXVK_CONFIG", active)
+        self.assertNotIn(key, self.launch(SteamAppId="730"))
+        for override in ("", "2", "3"):
+            self.assertNotIn(key, self.launch(SteamAppId="570", **{key: override}))
+        self.assertNotIn(key, self.launch(SteamAppId="570", DISABLE_ZEROFG_VK="1"))
+        self.settings.set("570", "dxvk_low_latency", True)
+        self.files.write_settings(self.settings)
+        self.assertEqual(self.launch(SteamAppId="570", DXVK_CONFIG="dxgi.maxFrameLatency = 2")[key], "1")
+        self.assertIn("DXVK_CONFIG", self.launch(SteamAppId="570", **{key: "2"}))
+        self.settings.set("570", "deck_60", False)
+        self.files.write_settings(self.settings)
+        self.assertNotIn(key, self.launch(SteamAppId="570"))
+        self.settings.set("570", "deck_60", True)
+        self.settings.set("570", "enabled", False)
+        self.files.write_settings(self.settings)
+        self.assertNotIn(key, self.launch(SteamAppId="570"))
 
     def test_a_shortcut_is_known_by_its_own_id(self):
         self.settings.set(None, "enabled", True)

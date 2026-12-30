@@ -21,6 +21,7 @@ DEFAULTS = {
     "overlay": 0,  # on the picture: 1 = fps, 2 = with the mode, the delay and the consumption
     # Read by the launch wrapper: they take effect the next time the game starts.
     "dxvk_low_latency": False,  # optional one-frame queue for DXVK games
+    "vkd3d_low_latency": False,  # independent override for VKD3D-Proton (D3D12)
     "gamescope_wsi": False,
     "hdr": False,
 }

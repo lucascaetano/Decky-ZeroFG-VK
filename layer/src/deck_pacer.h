@@ -48,6 +48,27 @@ class DeckPacer {
   }
 
   enum class Mode { kNative, kFill, kSlow, kBusy };
+  enum class Pressure { kNone, kGpu, kDisplay, kImage, kQueue };
+
+  Pressure pressure() const { return mode_ == Mode::kBusy ? pressure_ : Pressure::kNone; }
+  const char* reason() const {
+    switch (pressure()) {
+      case Pressure::kGpu: return "gpu";
+      case Pressure::kDisplay: return "display";
+      case Pressure::kImage: return "image";
+      case Pressure::kQueue: return "queue";
+      default: return "";
+    }
+  }
+
+  // Timestamp counters can wrap and need not have 64 valid bits. Values of
+  // zero or implausible durations are not evidence of a cheap interpolation.
+  static uint64_t WorkNs(uint64_t start, uint64_t end, uint32_t bits, double tick_ns) {
+    if (!bits || bits > 64 || !(tick_ns > 0)) return 0;
+    const uint64_t mask = UINT64_MAX >> (64 - bits);
+    const double elapsed = double((end - start) & mask) * tick_ns;
+    return elapsed >= 1 && elapsed <= 1e9 ? uint64_t(elapsed) : 0;
+  }
 
   struct Plan {
     uint64_t generated_ns = 0;  // zero means no work for the interpolator
@@ -81,6 +102,14 @@ class DeckPacer {
     if (count_ < intervals_.size()) return mode_;
     mean_ = sum_ / count_;
 
+    // A lighter scene can reach the target during a GPU cooldown. There is
+    // no work to throttle there, and the old cost no longer describes the
+    // scene when its rate falls again. Never clear a queue/display fault here.
+    if (now < retry_ && pressure_ == Pressure::kGpu && mean_ <= period_ * 102 / 100) {
+      retry_ = 0;
+      backoff_ = kRetryNs;
+      return Change(Mode::kNative);
+    }
     if (now < retry_) return Change(Mode::kBusy);
     if (mean_ > (mode_ == Mode::kSlow ? 40000000u : 43000000u)) return Change(Mode::kSlow);
     const bool filling = mode_ == Mode::kFill;
@@ -94,7 +123,8 @@ class DeckPacer {
   // Keep one evenly spaced output clock. At 40 fps the successive advances are one,
   // two, one, two ticks. At 30 fps they are two each. Beyond 2x, re-anchor instead of
   // accumulating a debt. Only the middle of a two-tick span is interpolated.
-  Plan Schedule(uint64_t now, bool have_previous, bool backlog, bool allow_prediction = false) {
+  Plan Schedule(uint64_t now, bool have_previous, bool backlog, bool allow_prediction = false,
+                bool single_real_pending = false) {
     const uint64_t previous = issued_;
     issued_ = now;
     if (!have_previous || !previous || now <= previous || now - previous > kMaxPairNs) {
@@ -108,9 +138,25 @@ class DeckPacer {
     // a 30 fps threshold at 40/50 Hz, or let alternating hitches fool the mean.
     const uint64_t span = now - previous;
     const auto usable = [](uint64_t dt) { return dt >= 26500000 && dt <= 40000000; };
-    const bool predict = allow_prediction && period_ <= 17000000 && usable(span) &&
-        mean_ >= (predicting_ ? 30750000u : 32000000u) && mean_ <= (predicting_ ? 36500000u : 35000000u) &&
-        std::count_if(intervals_.begin(), intervals_.end(), usable) >= 7;
+    bool predict = false;
+    if (allow_prediction && period_ <= 17000000 && usable(span)) {
+      // Do not predict across a hitch. On the next good pair, base the order
+      // on the seven or eight usable intervals only. One 62 ms frame at 30 fps
+      // otherwise delays re-entry for another seven frames. The fill clock
+      // below still sees the original mean, so this cannot add output ticks.
+      uint64_t sum = 0;
+      unsigned samples = 0;
+      for (uint64_t dt : intervals_) {
+        if (!usable(dt)) continue;
+        sum += dt;
+        ++samples;
+      }
+      if (samples >= 7) {
+        const uint64_t typical = sum / samples;
+        predict = typical >= (predicting_ ? 30750000u : 32000000u) &&
+                  typical <= (predicting_ ? 36500000u : 35000000u);
+      }
+    }
     if (predicting_ && !predict) {
       // The preceding prediction already covered this interval. Show its
       // actual endpoint, then start interpolating the next pair.
@@ -122,7 +168,6 @@ class DeckPacer {
 
     // The expected surplus over one tick tells us when the next tick belongs to a
     // generated image. A little tolerance keeps 29.97/30 and 59.94/60 from oscillating.
-    constexpr uint64_t kTolerance = 750000;
     const uint64_t extra = std::clamp(mean_, period_, 2 * period_) - period_;
     const uint64_t next = cursor_ + period_;
     // Keep the decision independent of changes in GPU time. At a fractional
@@ -132,9 +177,23 @@ class DeckPacer {
       if (predict) return {};
       return {0, std::max(now, cursor_ + cost_ - advance_)};
     }
-    if (backlog || drain_ || now - previous < period_ || now - previous > mean_ + period_ / 2) {
+    // At 44 fps the preceding real-only copy can still be on the GPU when
+    // the next pair arrives. The two slots allow that overlap in FIFO order.
+    // A real-first present must never overtake even a single earlier job.
+    if (backlog && (predict || !single_real_pending)) return Miss(now, Pressure::kQueue);
+    // On the reduced grid, two slightly expensive but safely finished
+    // interpolations can be followed by a real-only interval. Do not wait
+    // or repay this tick later. The next completion must still pass all
+    // safety checks or the normal three-strike pause applies.
+    if (marginal_ >= 2 && !predict && !backlog && !drain_ && !blocked_ &&
+        now > last_fill_ && now - last_fill_ < 2 * period_ && mean_ + kTolerance < 2 * period_) {
+      marginal_ = 0;
+      return Miss(now, Pressure::kNone);
+    }
+    if (drain_ || now - previous < period_ || now - previous > mean_ + period_ / 2) {
       drain_ = false;
-      return Miss(now);
+      // An intentional gap, or jitter in the game, is not image starvation.
+      return Miss(now, Pressure::kNone);
     }
     // Pull an expensive hold forward without moving the next tick forward with it.
     // Moving the clock as well would overfill it at 31-35 fps.
@@ -155,11 +214,11 @@ class DeckPacer {
   }
 
   // No free image: forget the abandoned slot as well as the hold on the real frame.
-  Plan Miss(uint64_t now) {
+  Plan Miss(uint64_t now, Pressure cause = Pressure::kImage) {
     cursor_ = now;
     ResetPhase();
     // A swapchain with no spare image should not keep paying for history copies.
-    if (++unavailable_ >= 6) Pause(now);
+    if (cause != Pressure::kNone && ++unavailable_ >= 6) Pause(now, cause);
     return {0, 0, true};
   }
 
@@ -185,30 +244,62 @@ class DeckPacer {
   void Returned(uint64_t issue, uint64_t returned) {
     if (mode_ != Mode::kFill || returned <= issue || returned < retry_) return;
     if (returned - issue <= 2 * period_ + 4000000) blocked_ = 0;
-    else if (++blocked_ >= 3) Pause(returned);
+    else if (++blocked_ >= 3) Pause(returned, Pressure::kDisplay);
   }
 
-  // Issue to fence includes the game's GPU tail. Avoid treating a copy-only pair as a
-  // cheap interpolation, or a single shader compilation as sustained GPU saturation.
-  void Complete(uint64_t issue, uint64_t done) {
-    if (done <= issue || !period_) return;
+  // The fence includes the game, driver queue and CPU wake-up. Only the GPU
+  // timestamps isolate the work of the generator. If they are unavailable
+  // keep the conservative budget. Independently bound end-to-end backlog.
+  void Complete(uint64_t issue, uint64_t done, uint64_t gpu_ns = 0, bool reduced_interpolation = false) {
+    if (mode_ != Mode::kFill || done <= issue || issue < retry_) return;
     unavailable_ = 0;
     const uint64_t elapsed = done - issue;
-    cost_ = (3 * cost_ + std::min(elapsed, period_ / 2)) / 4;
-    if (elapsed < period_) {
-      slow_ = 0;
+    const uint64_t work = gpu_ns ? gpu_ns : elapsed;
+    cost_ = (3 * cost_ + std::min(work, period_ / 2)) / 4;
+    const bool stuck = elapsed >= 2 * period_ + 4000000;
+    // Isolated interpolations can cost slightly over a display tick and
+    // still finish well before the next game frame. Use the reduced grid
+    // before allowing this at denser rates. Never extend a prediction.
+    const uint64_t latest = intervals_[(index_ + intervals_.size() - 1) % intervals_.size()];
+    const bool room = gpu_ns && gpu_ns <= elapsed && !predicting_ && !blocked_ &&
+        work < 5 * period_ / 4 && elapsed + 2000000 < std::min(mean_, latest);
+    const bool reduced_room = reduced_interpolation && room && mean_ + kTolerance < 2 * period_;
+    // Two delayed display confirmations on a marginal reduced pass call
+    // for an earlier drain, not a second GPU cooldown for the same frames.
+    // Blocking presents and late GPU completion retain their own limits.
+    if (reduced_room && work >= period_ && queued_ >= 2) {
+      queued_ = 0;
+      drain_ = true;
+    }
+    const bool spare = (reduced_room || (room && !drain_ && !queued_ && mean_ <= 3 * period_ / 2)) &&
+        last_fill_ && issue > last_fill_ && issue - last_fill_ >= 2 * period_;
+    last_fill_ = issue;
+    if (!stuck && (work < period_ || spare)) {
+      slow_ = expensive_ = marginal_ = 0;
       if (++good_ >= 30) backoff_ = kRetryNs;
       return;
     }
     good_ = 0;
-    if (++slow_ >= 3) Pause(done);
+    // Require three measured overruns for a quality change. A mixture of
+    // late notifications and one costly pass only warrants draining the queue.
+    expensive_ = gpu_ns >= period_ ? expensive_ + 1 : 0;
+    marginal_ = reduced_room && !stuck ? marginal_ + 1 : 0;
+    if (++slow_ >= 3) {
+      // For a small but persistent GPU overrun, keep the real-only pause
+      // short enough to notice a scene change. Stalls keep the full backoff.
+      if (expensive_ >= 3 && !stuck && !drain_ && !queued_ && !blocked_ &&
+          gpu_ns <= elapsed && work < 5 * period_ / 4) backoff_ = std::min(backoff_, 2 * kRetryNs);
+      Pause(done, expensive_ >= 3 ? Pressure::kGpu : Pressure::kQueue);
+    }
   }
 
  private:
-  void Pause(uint64_t now) {
+  void Pause(uint64_t now, Pressure cause) {
+    if (now < retry_) return;
+    pressure_ = cause;
     retry_ = now + backoff_;
     backoff_ = std::min(8 * kRetryNs, 2 * backoff_);
-    slow_ = good_ = blocked_ = unavailable_ = 0;
+    slow_ = expensive_ = marginal_ = good_ = blocked_ = unavailable_ = 0;
   }
 
   void ResetPhase() {
@@ -220,25 +311,27 @@ class DeckPacer {
   Mode Change(Mode next) {
     if (next != mode_) {
       mode_ = next;
-      issued_ = cursor_ = 0;
+      issued_ = cursor_ = last_fill_ = 0;
       ResetPhase();
       drain_ = false;
-      queued_ = blocked_ = unavailable_ = 0;
+      queued_ = blocked_ = slow_ = expensive_ = marginal_ = unavailable_ = 0;
     }
     return mode_;
   }
 
   static constexpr uint64_t kRetryNs = 1000000000;
+  static constexpr uint64_t kTolerance = 750000;
   Mode mode_ = Mode::kNative;
+  Pressure pressure_ = Pressure::kNone;
   std::array<uint64_t, 8> intervals_{};
   size_t index_ = 0, count_ = 0;
   uint64_t last_ = 0, sum_ = 0, mean_ = 0, period_ = 0;
-  uint64_t issued_ = 0, cursor_ = 0, cost_ = kInitialCostNs;
+  uint64_t issued_ = 0, cursor_ = 0, last_fill_ = 0, cost_ = kInitialCostNs;
   std::array<uint64_t, 6> slack_{};
   size_t slack_index_ = 0;
   uint64_t advance_ = 0;
   uint64_t retry_ = 0, backoff_ = kRetryNs;
-  uint32_t slow_ = 0, good_ = 0, blocked_ = 0, unavailable_ = 0;
+  uint32_t slow_ = 0, expensive_ = 0, marginal_ = 0, good_ = 0, blocked_ = 0, unavailable_ = 0;
   uint64_t check_queue_ = 0, drain_backoff_ = kRetryNs / 2;
   uint32_t queued_ = 0;
   bool drain_ = false, predicting_ = false;

@@ -31,18 +31,21 @@ class DeckPackageTest(unittest.TestCase):
         self.header = bytearray(64)
         self.header[:7] = b"\x7fELF\x02\x01\x01"
         self.header[16:20] = b"\x03\x00\x3e\x00"
-        self.lib.write_bytes(self.header + b"predict_30")
-        (self.root / "dist/index.js").write_bytes(b"predict_30")
+        self.lib.write_bytes(self.header + b"predict_30 deck_pressure reduced_flow generation_p95_ms completion_p95_ms")
+        (self.root / "dist/index.js").write_bytes(b"predict_30 deck_pressure reduced_flow vkd3d_low_latency")
 
     def test_rejects_stale_panel_or_layer(self):
         panel = self.root / "dist/index.js"
-        panel.write_bytes(b"deck_60")
-        with self.assertRaisesRegex(SystemExit, "outdated panel"):
-            package.main()
-        panel.write_bytes(b"predict_30")
-        self.lib.write_bytes(self.header + b"deck_60")
-        with self.assertRaisesRegex(SystemExit, "outdated layer"):
-            package.main()
+        latest = panel.read_bytes()
+        for old in (b"deck_60", b"predict_30", b"predict_30 deck_pressure"):
+            panel.write_bytes(old)
+            with self.assertRaisesRegex(SystemExit, "outdated panel"):
+                package.main()
+        panel.write_bytes(latest)
+        for old in (b"deck_60", b"predict_30", b"predict_30 deck_pressure"):
+            self.lib.write_bytes(self.header + old)
+            with self.assertRaisesRegex(SystemExit, "outdated layer"):
+                package.main()
 
     def test_only_deck_files_with_unix_modes(self):
         with mock.patch("builtins.print"):
@@ -118,6 +121,19 @@ class DeckPackageTest(unittest.TestCase):
 
 
 class DeckReportTest(unittest.TestCase):
+    def test_variable_benchmark_keeps_the_same_swapchain(self):
+        rates = medir.VARIABLE_RATES
+        self.assertEqual((min(rates), max(rates)), (30, 60))
+        self.assertEqual(rates.count(30), 2)
+        for seconds in (6, 36, 60):
+            args = medir.scene_args(rates, seconds)
+            self.assertIn("--vary", args)
+            self.assertEqual(args[args.index("--fps") + 1], ",".join(map(str, rates)))
+            frames = int(args[args.index("--frames") + 1])
+            self.assertEqual(frames % len(rates), 0)
+            self.assertAlmostEqual(frames / len(rates) * sum(1 / rate for rate in rates), seconds, delta=0.15)
+        self.assertEqual(medir.scene_args(30, 9), ["--frames", "270", "--fps", "30"])
+
     def test_comparison_requires_sustained_modes_and_target(self):
         runs = []
         for prediction, submit in [(False, 19), (True, 3), (True, 2), (False, 20)]:
@@ -152,6 +168,18 @@ class DeckReportTest(unittest.TestCase):
                 self.assertEqual(result["enviados_fps"], 60)
                 runs.append(dict(entrada_fps=30, previsao=enabled, resumo=result))
             self.assertIsNone(medir.compare_30(runs))
+
+    def test_distinguishes_gpu_work_from_slow_completion_and_pause_reasons(self):
+        sample = dict(real_fps=44, shown_fps=60, deck_mode="fill", generation_p95_ms=3,
+                      completion_p95_ms=19, skipped=0)
+        paused = dict(sample, deck_mode="busy", shown_fps=44, generation_p95_ms=0, completion_p95_ms=0)
+        stats = medir.summarize([paused, paused, sample, dict(paused, deck_pressure="image"),
+                                 dict(paused, deck_pressure="display", reduced_flow=True), dict(sample, reduced_flow=True)])
+        self.assertEqual(stats["janelas_em_pausa"], {"display": 1, "image": 1})
+        self.assertEqual(stats["geracao_gpu_mediana_p95_ms"], 3)
+        self.assertEqual(stats["conclusao_mediana_p95_ms"], 19)
+        self.assertEqual(stats["janelas_fluxo_reduzido"], 1)
+        self.assertIsNone(medir.summarize([paused])["geracao_gpu_mediana_p95_ms"])
 
     def test_excludes_startup_and_distinguishes_missing_samples(self):
         sample = dict(real_fps=30, shown_fps=60, deck_mode="fill", hold_p95_ms=15, skipped=1)

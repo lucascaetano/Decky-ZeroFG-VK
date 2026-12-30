@@ -70,6 +70,11 @@ class Swapchain;
   X(CmdPipelineBarrier)           \
   X(CmdCopyImage)                 \
   X(CmdCopyBufferToImage)         \
+  X(CreateQueryPool)              \
+  X(DestroyQueryPool)             \
+  X(CmdResetQueryPool)            \
+  X(CmdWriteTimestamp)            \
+  X(GetQueryPoolResults)          \
   X(CreateBuffer)                 \
   X(DestroyBuffer)                \
   X(GetBufferMemoryRequirements)  \
@@ -97,6 +102,7 @@ struct Queue {
   VkQueue handle = VK_NULL_HANDLE;
   uint32_t family = 0;
   VkQueueFlags flags = 0;
+  uint32_t timestamp_bits = 0;
   std::mutex mutex;
 };
 
@@ -120,6 +126,7 @@ struct Device {
   zerofg::Capabilities caps;
   Feedback feedback = Feedback::kNone;
   VkPhysicalDeviceMemoryProperties memory{};
+  float timestamp_ns = 0;
 
 #define X(name) PFN_vk##name name = nullptr;
   ZFGL_DEVICE_FUNCTIONS(X)

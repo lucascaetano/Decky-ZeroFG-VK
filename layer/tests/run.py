@@ -21,6 +21,10 @@ from collections import Counter
 from pathlib import Path
 
 REFRESH = 60.0
+VARIABLE_RATES = [37, 44, 52, 34, 30, 47, 60, 39, 30, 41]
+VARIABLE_OPTIONS = ["--vary", "--fps", ",".join(map(str, VARIABLE_RATES)), "--srgb", "--present-id"]
+VARIABLE_CHECKS = {"ratio": 60 / VARIABLE_RATES[-1], "target": 60, "fps": VARIABLE_RATES[-1],
+                   "frames": 144 * len(VARIABLE_RATES), "segments": VARIABLE_RATES, "display": True}
 
 # name, test_game options, layer settings, extra checks. x4 needs more than the pacer's 100 ms latency cap on a software driver.
 CASES = [
@@ -52,6 +56,23 @@ CASES = [
     ("auto-saver", ["--fps", "60"], {"auto": 1, "saver": 1}, {"ratio": 2, "least": 0.6, "fps": 30, "settled": False, "frames": 330}),
     ("auto-native", ["--fps", "60"], {"auto": 1}, {"state": "native", "frames": 700}),
     # Dynamic 60: the panel clock, the real frame rate and the target are three distinct values.
+    ("deck-44-lcd", ["--fps", "44", "--present-id"], {"deck_60": 1, "predict_30": 1},
+     {"ratio": 60 / 44, "target": 60, "fps": 44, "frames": 264, "display": True, "tail_ms": 19}),
+    ("deck-44-oled", ["--fps", "44", "--present-id2"], {"deck_60": 1, "predict_30": 1, "refresh_hz": 0},
+     {"ratio": 60 / 44, "target": 60, "fps": 44, "frames": 264, "display_hz": 90, "system_hz": 90, "tail_ms": 19}),
+    ("deck-44-switch", ["--fps", "44,40,48,42,46,44"], {"deck_60": 1, "predict_30": 1},
+     {"ratio": 60 / 44, "target": 60, "fps": 44, "frames": 780, "segments": [44, 40, 48, 42, 46, 44]}),
+    ("deck-varying", VARIABLE_OPTIONS, {"deck_60": 1, "predict_30": 1}, VARIABLE_CHECKS),
+    ("deck-varying-recover", VARIABLE_OPTIONS, {"deck_60": 1, "predict_30": 1}, {**VARIABLE_CHECKS, "spike": True}),
+    ("deck-varying-cost", ["--fps", "37,34,39,36,41", "--vary", "--present-id2"], {"deck_60": 1, "predict_30": 1},
+     {"ratio": 60 / 41, "target": 60, "fps": 41, "frames": 800, "segments": [37, 34, 39, 36, 41],
+      "display": True, "spike": True, "margin": True}),
+    ("deck-recover-44", ["--fps", "44", "--srgb", "--present-id"], {"deck_60": 1, "predict_30": 1},
+     {"ratio": 60 / 44, "target": 60, "fps": 44, "frames": 308, "display": True, "spike": True, "motion": True}),
+    ("deck-recover-30", ["--fps", "30", "--present-id2"], {"deck_60": 1, "predict_30": 1},
+     {"ratio": 2, "target": 60, "fps": 30, "frames": 210, "display": True, "mode": "predict", "spike": True, "ahead": True}),
+    ("deck-recover-hud", ["--fps", "30", "--motion-test"], {"deck_60": 1, "predict_30": 1},
+     {"ratio": 2, "target": 60, "fps": 30, "frames": 210, "display_hz": 90, "mode": "predict", "spike": True, "reversal": True}),
     ("deck-lcd", ["--fps", "30"], {"deck_60": 1},
      {"ratio": 2, "target": 60, "fps": 30, "frames": 180, "display": True, "motion": True}),
     ("deck-predict", ["--fps", "30"], {"deck_60": 1, "predict_30": 1},
@@ -60,6 +81,10 @@ CASES = [
      {"ratio": 2, "target": 60, "fps": 30, "frames": 180, "mode": "predict", "reversal": True}),
     ("deck-predict-id", ["--fps", "30", "--present-id", "--worker"], {"deck_60": 1, "predict_30": 1},
      {"ratio": 2, "target": 60, "fps": 30, "frames": 180, "display": True, "mode": "predict", "ahead": True}),
+    ("deck-predict-block", ["--fps", "30", "--present-id"], {"deck_60": 1, "predict_30": 1},
+     {"ratio": 2, "target": 60, "fps": 30, "frames": 180, "display": True, "mode": "predict", "block": True}),
+    ("deck-predict-hitch", ["--fps", "30", "--hitches"], {"deck_60": 1, "predict_30": 1},
+     {"ratio": 2, "target": 60, "fps": 30, "frames": 210, "mode": "predict", "hitches": 3}),
     ("deck-predict-oled", ["--fps", "30", "--present-id2"], {"deck_60": 1, "predict_30": 1, "refresh_hz": 0},
      {"ratio": 2, "target": 60, "fps": 30, "frames": 180, "display_hz": 90, "system_hz": 90, "refresh": 90,
       "mode": "predict", "ahead": True}),
@@ -167,12 +192,16 @@ def check_reversal(folder):
     hold = []
     cuts = []
     hud = []
-    previous = None
     for i in range(48):
         source = folder / f"source{i}.ppm"
         if not source.exists():
-            previous = None
             continue
+        # A skipped frame or GPU cooldown breaks continuity between dumps.
+        # Use the previous real image actually read by this prediction.
+        prior = folder / f"previous{i}.ppm"
+        if not prior.exists():
+            return f"missing prediction input at pair {i}"
+        previous, _ = box_edges(prior)
         predicted = folder / f"gen{i}.ppm"
         left, right = box_edges(source)
         next_left, next_right = box_edges(predicted)
@@ -191,7 +220,6 @@ def check_reversal(folder):
                 motion[delta].append((next_left - left, next_right - right))
             elif not delta:
                 hold.append(max(abs(next_left - left), abs(next_right - right)))
-        previous = left
     for delta, pairs in motion.items():
         if len(pairs) < 5 or any(abs(statistics.median(edge) - delta / 2) > 1 for edge in zip(*pairs)):
             return f"wrong direction after {delta}px motion: {pairs}"
@@ -251,12 +279,35 @@ def check_pacing(folder, target=None):
     return {"gap": statistics.median(gaps), "least": min(gaps), "late": sorted(late)[int(len(late) * 0.95)]}
 
 
-def check_deck_trace(folder, target, segments, output, lost):
+def check_deck_trace(folder, target, segments, output, lost, block=False, hitches=0):
     """Independently check the contract at the actual vkQueuePresentKHR call boundary."""
     with open(folder / "presents.csv", newline="") as file:
         rows = [list(map(int, row)) for row in csv.reader(file)]
     if len(rows) < 40:
         return "not enough Deck presents"
+    cancelled = {}
+    if (folder / "cancelled.csv").exists():
+        with open(folder / "cancelled.csv", newline="") as file:
+            for issue, late in csv.reader(file):
+                if int(issue) in cancelled or late not in ("0", "1"):
+                    return "invalid prediction cancellation"
+                cancelled[int(issue)] = int(late)
+    if block and sum(cancelled.values()) < 2:
+        return "a blocked present did not cancel both stale predictions"
+    if block and list(cancelled.values()).count(0) < 2:
+        return "a missing spare image did not cancel both predictions"
+    if len({row[4] for row in rows if row[2]}) != sum(row[2] for row in rows):
+        return "a real frame was submitted twice"
+    if hitches:
+        reals = [row for row in rows if row[2]]
+        gaps = [i for i in range(1, len(reals) - 1) if 55_000_000 < reals[i][4] - reals[i - 1][4] < 75_000_000]
+        if len(gaps) < hitches:
+            return "failed to produce the requested game hitches"
+        for i in gaps:
+            if reals[i][6] or any(not row[2] and row[4] == reals[i][4] for row in rows):
+                return "generated across a long frame"
+            if not reals[i + 1][6]:
+                return "did not recover real-first order on the next stable pair"
     period = round(1e9 / target)
     ages = []
     for i, (sent, due, real, returned, issued, finished, predicted, result) in enumerate(rows):
@@ -271,10 +322,16 @@ def check_deck_trace(folder, target, segments, output, lost):
                 if i + 1 < len(rows) and rows[i + 1][4] == issued:
                     return "submitted a prediction after losing the swapchain"
                 continue
-            if due != issued or i + 1 == len(rows) or rows[i + 1][2] or not rows[i + 1][6]:
-                return "the current frame waited for its prediction or lost its partner"
-            if finished:
-                return "free-running real observed a host fence"
+            if due != issued or finished:
+                return "the current frame waited for its prediction or a host fence"
+            if issued in cancelled:
+                if i + 1 < len(rows) and rows[i + 1][4] == issued:
+                    return "a cancelled prediction was still presented"
+                if not cancelled.pop(issued) and returned - sent >= period:
+                    return "acquired a new image after the deadline"
+                continue
+            if i + 1 == len(rows) or rows[i + 1][2] or not rows[i + 1][6]:
+                return "the real frame lost its predicted partner"
             if rows[i + 1][5] < returned:
                 return "prediction finished before the real present returned"
             deadline = issued + period + min(sent - issued, period // 4)
@@ -292,8 +349,11 @@ def check_deck_trace(folder, target, segments, output, lost):
             return "planned to queue a real frame for more than two ticks"
         if real and i >= len(rows) // 2:
             ages.append((sent - issued) / 1e6)
+    if cancelled:
+        return "unmatched prediction cancellation"
     if not ages:
         return "no real frames"
+    transitions = []
     if segments:
         starts = [(int(line.split()[1]), int(line.split()[2])) for line in output.splitlines() if line.startswith("segment ")]
         if [fps for fps, _ in starts] != [*segments, 0]:
@@ -312,7 +372,10 @@ def check_deck_trace(folder, target, segments, output, lost):
                 rate = len(pairs) * 1e9 / (high - low)
                 if abs(real - fps) > 3 or abs(rate - target) > 5:
                     return f"bad transition at {fps} fps: {real:.1f} -> {rate:.1f}"
-    return {"p50": statistics.median(ages), "p95": sorted(ages)[(95 * len(ages) - 1) // 100]}
+                if segments == VARIABLE_RATES and fps == 30 and not any(row[6] for row in pairs):
+                    return "real-first presentation did not resume in a stable 30 fps interval"
+                transitions.append(f"{real:.1f}->{rate:.1f}")
+    return {"p50": statistics.median(ages), "p95": sorted(ages)[(95 * len(ages) - 1) // 100], "rates": transitions}
 
 
 def check_display(folder):
@@ -419,6 +482,15 @@ def run(case, args, game):
             env["ZEROFG_FAKE_HZ"] = str(expect["display_hz"])
         if expect.get("lost"):
             env["ZEROFG_FAKE_LOST"] = str(expect["lost"])
+        if expect.get("tail_ms"):
+            env["ZEROFG_FAKE_FENCE_MS"] = str(expect["tail_ms"])
+        if expect.get("block"):
+            env["ZEROFG_FAKE_BLOCK"] = "1"
+        if expect.get("spike"):
+            env["ZEROFG_FAKE_GPU_SPIKE"] = "1"
+        if expect.get("margin"):
+            env["ZEROFG_FAKE_GPU_MARGIN"] = "1"
+            env["ZEROFG_FAKE_FENCE_MS"] = "19"
         if expect.get("display") or expect.get("lost") or "display_hz" in expect:
             layers.append("VK_LAYER_TEST_fake_display")
         env |= {"VK_LAYER_PATH": ":".join(paths), "VK_INSTANCE_LAYERS": ":".join(layers)}
@@ -457,7 +529,7 @@ def run(case, args, game):
                 if (folder / "gen0.ppm").exists():
                     problems.append("a native game generated frames")
         if state == "active" and not problems:
-            note = f"{status['real_fps']} -> {status['shown_fps']} fps, {status['gpu_ms']} ms, skipped {status['skipped']}"
+            note = f"{status['real_fps']} -> {status['shown_fps']} fps, skipped {status['skipped']}"
             # The validation layer on a software driver is too slow to hold a cadence: it checks correctness, the runs without
             # it check the pacing.
             paced = not args.validation
@@ -477,11 +549,34 @@ def run(case, args, game):
                     if abs(pacing["gap"] - wanted) > 2 or pacing["least"] <= 0 or pacing["late"] > 6:
                         problems.append(f"the pacing is off: {note} {pacing}")
             if "target" in expect:
-                timing = check_deck_trace(folder, expect["target"], expect.get("segments"), output, expect.get("lost"))
+                timing = check_deck_trace(folder, expect["target"], expect.get("segments"), output,
+                                          expect.get("lost"), expect.get("block"), expect.get("hitches", 0))
+                work, elapsed = status.get("generation_p95_ms", 0), status.get("completion_p95_ms", 0)
+                note += f", generation p95 {work:.1f} ms, completion p95 {elapsed:.1f} ms"
+                if status.get("deck_pressure") != "":
+                    problems.append(f"stale pause reason: {status}")
+                if expect.get("tail_ms") and (elapsed < expect["tail_ms"] or not 0 < work < elapsed):
+                    problems.append(f"failed to separate GPU work from the delayed fence: {status}")
+                if expect.get("tail_ms") and "deck: paused" in output:
+                    problems.append(f"an earlier pause was hidden by the last window\n{summary(output)}")
+                if expect.get("spike"):
+                    if not status.get("reduced_flow") or output.count("reduced motion grid active") != 1:
+                        problems.append(f"failed to switch motion grids once after overload\n{summary(output)}")
+                    if status["width"] != 480 or status["height"] != 270:
+                        problems.append(f"changed resolution during recovery: {status}")
+                elif expect.get("tail_ms") and status.get("reduced_flow"):
+                    problems.append("downgraded the motion grid just for slow fence notification")
+                if expect.get("margin"):
+                    if abs(work - 18) > 0.1 or elapsed < 19:
+                        problems.append(f"failed to deliver the sustained 18 ms workload: {status}")
+                    if output.count("deck: paused") != 1:
+                        problems.append(f"expected only the initial overload pause\n{summary(output)}")
                 if isinstance(timing, str):
                     problems.append(timing)
                 else:
                     note += f", real submit p50 {timing['p50']:.1f} ms, p95 {timing['p95']:.1f} ms"
+                    if timing["rates"]:
+                        note += ", segments " + " ".join(timing["rates"])
                 if status.get("submit_p95_ms", 0) <= 0 or status["multiplier"] != 2:
                     problems.append(f"wrong telemetry: {status}")
                 if status.get("return_p95_ms", 0) < status.get("submit_p95_ms", 0):
@@ -513,7 +608,7 @@ def run(case, args, game):
                 (Path(args.keep) / f"{name}-{kept}.ppm").write_bytes((folder / f"{kept}.ppm").read_bytes())
         if args.keep:
             Path(args.keep).mkdir(parents=True, exist_ok=True)
-            for trace in ("presents.csv", "display.csv", "status.json"):
+            for trace in ("presents.csv", "display.csv", "cancelled.csv", "status.json"):
                 if (folder / trace).exists():
                     (Path(args.keep) / f"{name}-{trace}").write_bytes((folder / trace).read_bytes())
         return ("FAILED", "\n".join(problems)) if problems else ("ok", note)

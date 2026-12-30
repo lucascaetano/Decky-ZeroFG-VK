@@ -60,6 +60,16 @@ if [[ -n $appid && -f $config/default.conf ]]; then
         printf '[zerofg-launch] keeping existing DXVK configuration\n' >>"$log"
       fi
     fi
+    # A shorter present queue can lower GPU utilization on the Deck. Keep it
+    # separate from DXVK and honor even an explicitly empty user override.
+    if [[ $(value deck_60) == 1 && $(value vkd3d_low_latency) == 1 && -z $DISABLE_ZEROFG_VK ]]; then
+      if [[ ! -v VKD3D_SWAPCHAIN_LATENCY_FRAMES ]]; then
+        export VKD3D_SWAPCHAIN_LATENCY_FRAMES=1
+        printf '[zerofg-launch] VKD3D-Proton frame latency cap requested: 1\n' >>"$log"
+      else
+        printf '[zerofg-launch] keeping existing VKD3D-Proton frame latency\n' >>"$log"
+      fi
+    fi
   fi
 fi
 

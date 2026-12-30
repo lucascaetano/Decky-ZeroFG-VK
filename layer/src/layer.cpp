@@ -195,6 +195,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical, const VkD
   // What the device has.
   VkPhysicalDeviceProperties properties{};
   instance->GetPhysicalDeviceProperties(physical, &properties);
+  device->timestamp_ns = properties.limits.timestampPeriod;
   const uint32_t api_version = std::min(properties.apiVersion, instance->api_version);
   VkPhysicalDevicePresentWaitFeaturesKHR has_wait{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
   VkPhysicalDevicePresentIdFeaturesKHR has_id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, &has_wait};
@@ -326,6 +327,7 @@ void NoteQueue(Device& device, VkQueue handle, uint32_t family) {
   queue.handle = handle;
   queue.family = family;
   queue.flags = family < count ? families[family].queueFlags : 0;
+  queue.timestamp_bits = family < count ? families[family].timestampValidBits : 0;
 }
 
 VKAPI_ATTR void VKAPI_CALL GetDeviceQueue(VkDevice handle, uint32_t family, uint32_t index, VkQueue* out) {

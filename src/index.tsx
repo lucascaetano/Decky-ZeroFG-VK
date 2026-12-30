@@ -40,6 +40,8 @@ interface LayerStatus {
   skipped: number;
   target_fps?: number;
   deck_mode?: "native" | "fill" | "predict" | "busy" | "slow" | "warming";
+  deck_pressure?: "gpu" | "display" | "image" | "queue" | "";
+  reduced_flow?: boolean;
   submit_p95_ms?: number;
 }
 
@@ -55,6 +57,7 @@ interface GameSettings {
   compat: boolean;
   overlay: number;
   dxvk_low_latency: boolean;
+  vkd3d_low_latency: boolean;
   gamescope_wsi: boolean;
   hdr: boolean;
 }
@@ -111,6 +114,14 @@ function runningGame(): Game {
   return app ? { id: String(app.appid), name: app.display_name } : { id: null, name: "" };
 }
 
+const pressureHints = {
+  gpu: "deckBusyGpu",
+  display: "deckBusyDisplay",
+  image: "deckBusyImage",
+  queue: "deckBusyQueue",
+  "": "deckBusy",
+} as const;
+
 function describe(state: State, game: Game, unlinked: boolean): { label: string; detail?: string } {
   const { status, settings } = state;
   if (state.error) return { label: t("problem"), detail: state.error };
@@ -119,11 +130,12 @@ function describe(state: State, game: Game, unlinked: boolean): { label: string;
   const watts = state.watts ? t("watts", { watts: state.watts.toFixed(1) }) : "";
   if (status?.fresh) {
     if (status.state === "unsupported") return { label: t("unsupported"), detail: status.reason };
+    const skipped = status.skipped === 1 ? t("skipOne") : t("skipCount", { count: status.skipped });
     if (status.target_fps && status.deck_mode) {
       const real = Math.round(status.real_fps);
       const target = Math.round(status.target_fps);
       if (status.state === "native") {
-        const hint = status.deck_mode === "busy" ? "deckBusy"
+        const hint = status.deck_mode === "busy" ? pressureHints[status.deck_pressure ?? ""] ?? "deckBusy"
           : status.deck_mode === "slow" ? "deckSlow"
           : status.deck_mode === "warming" ? "deckWarming" : "deckNative";
         return { label: t("realOnly", { real }), detail: t(hint, { target }) + watts };
@@ -134,9 +146,10 @@ function describe(state: State, game: Game, unlinked: boolean): { label: string;
           ms: ms.toLocaleString(undefined, { maximumFractionDigits: ms < 0.1 ? 2 : ms < 10 ? 1 : 0 }),
         }) : "";
         const mode = status.deck_mode === "predict" ? "deckPredicting" : "deckStatus";
+        const quality = status.reduced_flow ? t("deckReducedFlow") : "";
         return {
           label: t("active", { real, shown: Math.round(status.shown_fps) }),
-          detail: t(mode, { target, skipped: status.skipped }) + delay + watts,
+          detail: t(mode, { target, skipped }) + quality + delay + watts,
         };
       }
     }
@@ -152,7 +165,7 @@ function describe(state: State, game: Game, unlinked: boolean): { label: string;
         height: status.height,
         gpu: Math.round(status.gpu_ms),
         latency: Math.round(status.latency_ms),
-        skipped: status.skipped,
+        skipped,
       }) + watts,
     };
   }
@@ -438,6 +451,16 @@ function Content() {
               description={t("dxvkQueueHint")}
               checked={settings.dxvk_low_latency}
               onChange={(value) => change("dxvk_low_latency", value)}
+            />
+          </PanelSectionRow>
+        )}
+        {settings.deck_60 && (
+          <PanelSectionRow>
+            <ToggleField
+              label={t("vkd3dQueue")}
+              description={t("vkd3dQueueHint")}
+              checked={settings.vkd3d_low_latency}
+              onChange={(value) => change("vkd3d_low_latency", value)}
             />
           </PanelSectionRow>
         )}

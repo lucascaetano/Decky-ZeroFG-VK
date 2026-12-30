@@ -33,6 +33,9 @@ PFN_vkGetInstanceProcAddr g_gipa;
 PFN_vkGetDeviceProcAddr g_gdpa;
 VkInstance g_instance;
 VkDevice g_device;
+const bool kGpuMargin = getenv("ZEROFG_FAKE_GPU_MARGIN") != nullptr;
+const bool kGpuSpike = kGpuMargin || getenv("ZEROFG_FAKE_GPU_SPIKE") != nullptr;
+float g_timestamp_ns = 0;
 std::mutex g_mutex;
 constexpr const char* kNames[] = {VK_KHR_PRESENT_ID_EXTENSION_NAME, VK_KHR_PRESENT_WAIT_EXTENSION_NAME,
                                   VK_KHR_PRESENT_ID_2_EXTENSION_NAME, VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME};
@@ -140,6 +143,11 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical, const VkD
   reduced.ppEnabledExtensionNames = names.data();
   const VkResult result = create(physical, &reduced, allocator, out);
   g_device = *out;
+  if (kGpuSpike && result == VK_SUCCESS) {
+    VkPhysicalDeviceProperties properties{};
+    PFN_vkGetPhysicalDeviceProperties(g_gipa(g_instance, "vkGetPhysicalDeviceProperties"))(physical, &properties);
+    g_timestamp_ns = properties.limits.timestampPeriod;
+  }
   return result;
 }
 
@@ -159,6 +167,79 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device, const VkSwapc
   return PFN_vkCreateSwapchainKHR(g_gdpa(device, "vkCreateSwapchainKHR"))(device, &plain, allocator, out);
 }
 
+// Emulate an engine with outstanding work when the CPU submits a frame.
+// Delay completion *notification* only, independently of the duration of
+// the actual GPU commands. Do not sleep in vkQueueSubmit or under a lock.
+static std::map<VkFence, uint64_t> g_notify;
+static const bool kBlock = getenv("ZEROFG_FAKE_BLOCK") != nullptr;
+static bool g_refuse_extra = false;
+// Report three expensive passes, then return the actual timestamps again
+// or emulate a reduced grid that still takes 18 ms per interpolation.
+// This tests live recovery and the output of the reduced grid independently
+// of whether a particular test GPU is fast enough to trigger it naturally.
+VKAPI_ATTR VkResult VKAPI_CALL GetQueryPoolResults(VkDevice device, VkQueryPool pool, uint32_t first, uint32_t count,
+                                                  size_t length, void* data, VkDeviceSize stride, VkQueryResultFlags flags) {
+  auto next = PFN_vkGetQueryPoolResults(g_gdpa(device, "vkGetQueryPoolResults"));
+  const VkResult result = next(device, pool, first, count, length, data, stride, flags);
+  if (result == VK_SUCCESS && g_timestamp_ns > 0 && flags == VK_QUERY_RESULT_64_BIT &&
+      first == 0 && count == 2 && length == 16 && stride == 8) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    static int spikes = 0;
+    if (spikes < 3 || kGpuMargin) {
+      auto* times = static_cast<uint64_t*>(data);
+      const double duration = spikes < 3 ? 22000000.0 : 18000000.0;
+      times[1] = times[0] + uint64_t(duration * double(TestClockScale()) / double(g_timestamp_ns));
+      ++spikes;
+    }
+  }
+  return result;
+}
+
+static const uint64_t kTail = [] {
+  const char* value = getenv("ZEROFG_FAKE_FENCE_MS");
+  return value ? uint64_t(std::clamp(atoi(value), 0, 60)) * 1000000 : 0;
+}();
+
+VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo* info, VkFence fence) {
+  if (fence) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_notify[fence] = Now() + kTail;
+  }
+  return PFN_vkQueueSubmit(g_gdpa(g_device, "vkQueueSubmit"))(queue, count, info, fence);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL WaitForFences(VkDevice device, uint32_t count, const VkFence* fences,
+                                             VkBool32 all, uint64_t timeout) {
+  const VkResult result = PFN_vkWaitForFences(g_gdpa(device, "vkWaitForFences"))(device, count, fences, all, timeout);
+  if (result != VK_SUCCESS || count != 1 || timeout < 1000000000ull) return result;
+  uint64_t deadline = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (auto it = g_notify.find(*fences); it != g_notify.end()) {
+      deadline = it->second;
+      g_notify.erase(it);
+    }
+  }
+  const uint64_t now = Now();
+  if (deadline > now) {
+    timespec ts{0, long((deadline - now) * TestClockScale())};
+    nanosleep(&ts, nullptr);
+  }
+  return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL AcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
+                                                  VkSemaphore semaphore, VkFence fence, uint32_t* index) {
+  if (timeout == 0) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_refuse_extra) {
+      g_refuse_extra = false;
+      return VK_NOT_READY;
+    }
+  }
+  return PFN_vkAcquireNextImageKHR(g_gdpa(device, "vkAcquireNextImageKHR"))(device, swapchain, timeout, semaphore, fence, index);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
   static PFN_vkQueuePresentKHR next;
   static FILE* const file = [] {
@@ -171,6 +252,7 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInf
     return value ? atoi(value) : 0;
   }();
   static int presents = 0;
+  bool delayed = false;
   bool lost;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -186,6 +268,8 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInf
       // The two versions' structures have the same fields.
       if (node->sType != VK_STRUCTURE_TYPE_PRESENT_ID_KHR && node->sType != VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR) continue;
       const uint64_t id = reinterpret_cast<const VkPresentIdKHR*>(node)->pPresentIds[0];
+      if (kBlock && (id == 60 || id == 120)) delayed = true;
+      if (kBlock && (id == 90 || id == 150)) g_refuse_extra = true;
       if (!g_shown.empty() && id <= g_shown.rbegin()->first) fprintf(stderr, "VALIDATION: present id %llu goes back\n",
                                                                       static_cast<unsigned long long>(id));
       g_shown[id] = vsync;
@@ -195,6 +279,11 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInf
   VkPresentInfoKHR plain = *info;
   plain.pNext = nullptr;
   const VkResult result = next(queue, &plain);  // also when lost: a refused present still uses its semaphores
+  if (delayed) {
+    // The compositor accepted the real but the CPU returns past the next tick.
+    timespec ts{0, long(22000000 * TestClockScale())};
+    nanosleep(&ts, nullptr);
+  }
   return lost ? VK_ERROR_OUT_OF_DATE_KHR : result;
 }
 
@@ -220,6 +309,10 @@ VKAPI_ATTR VkResult VKAPI_CALL WaitForPresent2KHR(VkDevice device, VkSwapchainKH
 }
 
 PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, const char* name) {
+  if (kGpuSpike && !strcmp(name, "vkGetQueryPoolResults")) return PFN_vkVoidFunction(GetQueryPoolResults);
+  if (kBlock && !strcmp(name, "vkAcquireNextImageKHR")) return PFN_vkVoidFunction(AcquireNextImageKHR);
+  if (kTail && !strcmp(name, "vkQueueSubmit")) return PFN_vkVoidFunction(QueueSubmit);
+  if (kTail && !strcmp(name, "vkWaitForFences")) return PFN_vkVoidFunction(WaitForFences);
   if (!strcmp(name, "vkGetDeviceProcAddr")) return PFN_vkVoidFunction(GetDeviceProcAddr);
   if (!strcmp(name, "vkQueuePresentKHR")) return PFN_vkVoidFunction(QueuePresentKHR);
   if (!strcmp(name, "vkWaitForPresentKHR")) return PFN_vkVoidFunction(WaitForPresentKHR);
@@ -229,6 +322,10 @@ PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, const char* nam
 }
 
 PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance instance, const char* name) {
+  if (kGpuSpike && !strcmp(name, "vkGetQueryPoolResults")) return PFN_vkVoidFunction(GetQueryPoolResults);
+  if (kBlock && !strcmp(name, "vkAcquireNextImageKHR")) return PFN_vkVoidFunction(AcquireNextImageKHR);
+  if (kTail && !strcmp(name, "vkQueueSubmit")) return PFN_vkVoidFunction(QueueSubmit);
+  if (kTail && !strcmp(name, "vkWaitForFences")) return PFN_vkVoidFunction(WaitForFences);
   if (!strcmp(name, "vkGetInstanceProcAddr")) return PFN_vkVoidFunction(GetInstanceProcAddr);
   if (!strcmp(name, "vkCreateInstance")) return PFN_vkVoidFunction(CreateInstance);
   if (!strcmp(name, "vkCreateDevice")) return PFN_vkVoidFunction(CreateDevice);

@@ -8,6 +8,7 @@ the system's Vulkan loader finding the layer by itself, and the settings changin
 --overload tests a driver taking between 16.7 and 25 ms to interpolate. The 60 Hz
 profile must back off, then recover in the same process when switched to 40 Hz.
 --toggle-prediction changes the 30 fps setting twice while a game is running.
+--dynamic-44 verifies sustained fractional generation in the installed release.
 """
 
 import os
@@ -29,8 +30,12 @@ def main():
     game, options = Path(sys.argv[1]).resolve(), sys.argv[2:]
     overload = "--overload" in options
     toggle = "--toggle-prediction" in options
-    if toggle and overload:
-        sys.exit("test sustained 60 fps and overload in separate runs")
+    fractional = "--dynamic-44" in options
+    if sum((toggle, overload, fractional)) > 1:
+        sys.exit("test prediction, overload and dynamic 44 fps in separate runs")
+    if fractional:
+        options.remove("--dynamic-44")
+    fps = 44 if fractional else 30
     if overload:
         options.remove("--overload")
     if toggle:
@@ -43,8 +48,8 @@ def main():
         files.write_runtime(60.0)
         env = {key: value for key, value in os.environ.items() if not key.startswith(("XDG_DATA", "VK_", "ZEROFG"))}
         env |= {"HOME": home, "SteamAppId": APPID, "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/lvp_icd.json"}
-        command = [str(files.wrapper), str(game), "--size", "480x270", "--fps", "30", "--no-catch-up", "--frames",
-                   "600" if overload or toggle else "360", *options]
+        command = [str(files.wrapper), str(game), "--size", "480x270", "--fps", str(fps), "--no-catch-up", "--frames",
+                   str(fps * (20 if overload or toggle or fractional else 12)), *options]
         process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
         seen = []
@@ -55,7 +60,7 @@ def main():
                 status = files.status(APPID)
                 if status and status["fresh"] and check(status):
                     seen.append(f"{what}: {status['state']} {status['real_fps']} -> {status['shown_fps']} fps")
-                    return
+                    return status
                 time.sleep(0.1)
             process.kill()
             sys.exit(f"never {what}: {files.status(APPID)}\n{process.communicate()[0]}\n{files.read_log()}")
@@ -67,13 +72,24 @@ def main():
         target = 40 if overload else 60
 
         def generating(mode, seconds=6):
-            expect(mode, lambda s: s["state"] == "active" and s.get("target_fps") == target
+            return expect(mode, lambda s: s["state"] == "active" and s.get("target_fps") == target
                    and s.get("deck_mode") == mode and s.get("submit_p95_ms", 0) > 0
                    and s.get("return_p95_ms", 0) >= s["submit_p95_ms"]
-                   and 28 < s["real_fps"] < 32 and abs(s["shown_fps"] - target) < 4, seconds)
+                   and abs(s["real_fps"] - fps) < 2 and abs(s["shown_fps"] - target) < 4, seconds)
 
         # A fresh Mesa cache can spend multiple seconds compiling on first use.
-        generating("fill" if overload else "predict", seconds=10)
+        first = generating("fill" if overload or fractional else "predict", seconds=10)
+        if fractional:
+            # Re-reading the same status does not count as sustained generation.
+            last = first["time"]
+            for _ in range(2):
+                sample = expect("next status", lambda s: s["time"] > last, seconds=3)
+                if not (sample["state"] == "active" and sample["deck_mode"] == "fill"
+                        and sample["target_fps"] == 60 and sample["deck_pressure"] == ""
+                        and sample["completion_p95_ms"] > 0 and sample["generation_p95_ms"] >= 0
+                        and abs(sample["real_fps"] - 44) < 2 and abs(sample["shown_fps"] - 60) < 4):
+                    sys.exit(f"lost fractional pacing: {sample}\n{files.read_log()}")
+                last = sample["time"]
         if toggle:
             settings.set_profile(APPID, "test", True)
             for enabled in (False, True):

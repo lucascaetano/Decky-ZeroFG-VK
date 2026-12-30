@@ -2,8 +2,8 @@
 // A small Vulkan 1.1 "game" to run the layer under: a textured scene with a moving box, drawn by the CPU and copied into the
 // swapchain. Run it through layer/tests/run.py, which sets the layer, the validation layers and the checks.
 //
-//   test_game [--frames N] [--fps N[,N...]] [--size WxH] [--srgb] [--10bit] [--x11] [--resize] [--worker]
-//             [--present-id] [--present-id2] [--mailbox] [--late N] [--motion-test] [--no-catch-up]
+//   test_game [--frames N] [--fps N[,N...]] [--vary] [--size WxH] [--srgb] [--10bit] [--x11] [--resize] [--worker]
+//             [--present-id] [--present-id2] [--mailbox] [--late N] [--motion-test] [--no-catch-up] [--hitches]
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -97,6 +97,9 @@ int main(int argc, char** argv) {
   std::vector<int> rates{30};
   bool srgb = false, ten_bit = false, x11 = false, resize = false, worker = false, use_present_id = false, mailbox = false;
   bool motion_test = false;
+  bool hitches = false;
+  bool vary = false;
+  uint64_t ramp = 0;
 #ifdef ZFGL_ON_DEVICE
   bool no_catch_up = true;
 #else
@@ -120,12 +123,17 @@ int main(int argc, char** argv) {
     else if (arg == "--resize") resize = true;
     else if (arg == "--worker") worker = true;
     else if (arg == "--motion-test") motion_test = true;
+    else if (arg == "--hitches") hitches = true;
+    else if (arg == "--vary") vary = true;
     else if (arg == "--no-catch-up") no_catch_up = true;
     else if (arg == "--present-id") use_present_id = true;
     else if (arg == "--present-id2") use_present_id2 = true;
     else if (arg == "--mailbox") mailbox = true;
     else if (arg == "--late") late = size_t(atoi(argv[++i]));  // submissions between a frame's own and its present
     else return fprintf(stderr, "unknown option %s\n", argv[i]), 2;
+  }
+  if (vary) {
+    for (int rate : rates) if (rate <= 0) return fprintf(stderr, "--vary needs positive rates\n"), 2;
   }
 
   void* library = dlopen("libvulkan.so.1", RTLD_NOW);
@@ -369,21 +377,40 @@ int main(int argc, char** argv) {
       create_swapchain();
     }
     if (rates.size() > 1 && (frame == 0 || size_t(frame) * rates.size() / frames != segment)) {
+      // Continue the same clock through the ramp. Starting a segment at
+      // Now() would inject a near-zero interval after every previous frame.
+      if (vary && frame) segment_start += ramp + 1000000000ull / uint64_t(rates[segment]);
+      else segment_start = Now();
       segment = size_t(frame) * rates.size() / frames;
       first_frame = frame;
-      segment_start = Now();
       printf("segment %d %llu\n", rates[segment], static_cast<unsigned long long>(segment_start));
     }
     const int fps = rates[segment];
     if (fps > 0) {
+      // One long game frame every two seconds at 30 fps. Shift the timeline
+      // so the next pair has its normal span instead of a catch-up burst.
+      if (hitches && frame && frame % 60 == 0) segment_start += 30000000;
       uint64_t tick = segment_start + uint64_t(frame - first_frame) * 1000000000ull / uint64_t(fps);
+      if (vary) {
+        // Sweep between rates over the first quarter of each segment. Add
+        // deterministic, non-accumulating jitter even during the plateaus.
+        if (frame == first_frame) ramp = 0;
+        else {
+          const int steps = frames / int(rates.size()) / 4;
+          const int step = frame - first_frame;
+          const double rate = segment && step < steps
+              ? rates[segment - 1] + double(fps - rates[segment - 1]) * step / steps : fps;
+          ramp += uint64_t(1e9 / rate);
+        }
+        tick = segment_start + ramp + (uint64_t(frame) * 7 % 17) * 100000;
+      }
       // A cold driver can stall on first use. Do not run a burst of stale
       // frames at the display cap just to catch up with the original timer.
       if (no_catch_up) {
         const uint64_t current = Now();
         if (current > tick + 1000000000ull / uint64_t(fps)) {
-          tick = segment_start = current;
-          first_frame = frame;
+          segment_start += current - tick;
+          tick = current;
         }
       }
       const uint64_t due = tick * TestClockScale();

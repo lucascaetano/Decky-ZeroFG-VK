@@ -542,14 +542,244 @@ static void TestRealFirst() {
   EXPECT(step(33).ahead > 0, "failed to re-enable");
   EXPECT(!step(47).generated_ns, "extrapolated across a hitch");
   for (int i = 0; i < 16; ++i) step(33);
+  EXPECT(!step(62).generated_ns, "predicted across a 62 ms gap");
+  const auto resumed = step(33);
+  EXPECT(resumed.ahead > 0 && resumed.real_ns == now, "one hitch delayed the next good real frame");
+  EXPECT(!step(73).generated_ns, "predicted across a second gap");
+  for (int i = 0; i < 4; ++i) EXPECT(!step(33).ahead, "ignored two hitches in the same window");
+  for (int i = 0; i < 12; ++i) step(33);
+  EXPECT(step(33).ahead > 0, "did not recover at stable 30 fps");
   const auto backed = step(33, true, true);
   EXPECT(backed.skipped && !backed.generated_ns && !backed.real_ns, "queued a prediction behind a real");
   for (int i = 0; i < 40; ++i) EXPECT(!step(33, true, false, 40).ahead, "prediction at 40 Hz");
   for (int i = 0; i < 80; ++i) EXPECT(!step(i % 2 ? 23 : 44).ahead, "predicted unstable motion");
 }
 
+// No fixed-rate segments. The game continually moves between 30 and 60 fps
+// while the cost of a generated frame changes independently of the game.
+static void TestContinuousRate() {
+  using Mode = DeckPacer::Mode;
+  for (double hz : {60.0, 90.0}) {
+    DeckPacer clock;
+    std::mt19937 rng(unsigned(hz) + 43);
+    constexpr uint64_t start = 1000000000000ull;
+    constexpr int frames = 12000;
+    uint64_t now = start, ready = 0;
+    bool prior_fill = false;
+    int fills = 0, predictions = 0, native = 0, busy = 0, late = 0;
+    for (int frame = 0; frame < frames; ++frame) {
+      const double noise = (int(rng() % 1001) - 500) / 500.0;
+      const double fps = 45.0 + 14.5 * std::sin(frame * 0.0071) + 0.5 * noise;
+      now += uint64_t(1e9 / fps);
+      const Mode mode = clock.Observe(now, hz);
+      if (mode != Mode::kFill) {
+        native += mode == Mode::kNative;
+        busy += mode == Mode::kBusy;
+        ready = 0;
+        continue;
+      }
+      const auto plan = clock.Schedule(now, ready != 0, ready > now, true, !prior_fill);
+      prior_fill = plan.generated_ns != 0;
+      ready = std::max(now + 1000000, plan.real_ns);
+      late += plan.skipped;
+      if (!prior_fill) continue;
+      ++fills;
+      const uint64_t work = 2000000 + rng() % 5000001;
+      clock.Complete(now, now + work + 1000000, work);
+      if (plan.ahead > 0) {
+        ++predictions;
+        EXPECT(plan.real_ns == now, "held real for a prediction");
+        ready = plan.generated_ns;
+      }
+    }
+    const double rate = (frames + fills) * 1e9 / double(now - start);
+    EXPECT(native > 100 && predictions > 100 && fills > predictions && !busy,
+           "unexpected modes at %.0f Hz: %d native, %d predicted, %d fills, %d paused",
+           hz, native, predictions, fills, busy);
+    EXPECT(rate >= 58.0 && rate <= 60.25, "continuous input at %.0f Hz: %.2f fps", hz, rate);
+    printf("Continuous %.0f Hz: %.3f fps, %d native, %d filled (%d predicted), %d skipped, %d paused\n",
+           hz, rate, native, fills, predictions, late, busy);
+  }
+}
+
+static void TestChangingCost() {
+  using Mode = DeckPacer::Mode;
+  using Pressure = DeckPacer::Pressure;
+  // Cost after reducing the motion grid. The full grid would already have
+  // hit the three-strike pause. Vary the real intervals around each rate.
+  for (int fps = 32; fps <= 46; ++fps) {
+    DeckPacer clock;
+    uint64_t now = 1000000000000ull;
+    int filled = 0, recovered = 0, skipped = 0, paused = 0;
+    for (int i = 0; i < 22 * fps; ++i) {
+      const bool heavy = i < 16 * fps;
+      now += 1000000000ull / fps + (i % 5 == 0 ? 400000 : 0) - (i % 5 == 2 ? 400000 : 0);
+      if (clock.Observe(now, 60) != Mode::kFill) {
+        if (i >= fps) ++paused;
+        continue;
+      }
+      const auto plan = clock.Schedule(now, true, false, true);
+      if (plan.skipped) {
+        ++skipped;
+        EXPECT(heavy && !plan.real_ns && !plan.generated_ns, "held a real while shedding load at %d fps", fps);
+      }
+      if (!plan.generated_ns) continue;
+      if (i >= fps && heavy) ++filled;
+      if (i >= 17 * fps) ++recovered;
+      clock.Complete(now, now + (heavy ? 19500000 : 5500000), heavy ? 18000000 : 4000000, !plan.ahead);
+    }
+    const double output = fps + filled / 15.0;
+    EXPECT(!paused && output >= (fps < 35 ? 55.9 : 59.8) && output <= 60.2,
+           "marginal GPU at %d fps: %.2f output, %d paused", fps, output, paused);
+    EXPECT(fps >= 35 || skipped, "did not shed adjacent fills at %d fps", fps);
+    EXPECT(std::abs(fps + recovered / 5.0 - 60) <= 0.21, "slow recovery at %d fps", fps);
+  }
+  // Above budget at 30 fps, keep real-first strict. Re-test a mild GPU
+  // overrun within two seconds, and let a native scene end the GPU pause.
+  DeckPacer clock;
+  uint64_t now = 1000000000000ull;
+  for (int i = 0; i < 18; ++i) clock.Observe(now += 33333333, 60);
+  for (int pass = 0; pass < 4; ++pass) {
+    clock.Schedule(now, false, false, true);
+    for (int i = 0; i < 3; ++i) {
+      clock.Observe(now += 33333333, 60);
+      const auto plan = clock.Schedule(now, true, false, true);
+      EXPECT(plan.ahead > 0, "real-first order lost on retry");
+      clock.Complete(now, now + 19500000, 18000000);
+    }
+    EXPECT(clock.Observe(now += 33333333, 60) == Mode::kBusy && clock.pressure() == Pressure::kGpu,
+           "prediction overrun was ignored");
+    if (pass == 3) break;
+    for (int i = 0; i < 61; ++i) clock.Observe(now += 33333333, 60);
+    EXPECT(clock.mode() == Mode::kFill, "late retry after slight GPU overrun");
+  }
+  for (int i = 0; i < 9; ++i) clock.Observe(now += 16666667, 60);
+  EXPECT(clock.mode() == Mode::kNative && clock.pressure() == Pressure::kNone, "stale GPU warning at native rate");
+  for (int i = 0; i < 9; ++i) clock.Observe(now += 27027027, 60);
+  EXPECT(clock.mode() == Mode::kFill, "old GPU pause survived native scene");
+  // A delayed FIFO confirmation and GPU work are different signals.
+  // Drain a tick, but never use a coarser grid to mask a blocking driver.
+  clock.Schedule(now, false, false);
+  clock.Presented(now - 60000000, now - 34000000);
+  clock.Presented(now - 27000000, now);
+  clock.Complete(now, now + 19500000, 18000000, true);
+  bool drained = false;
+  for (int i = 0; i < 3; ++i) {
+    clock.Observe(now += 27027027, 60);
+    const auto plan = clock.Schedule(now, true, false);
+    drained |= plan.skipped && !plan.real_ns && !plan.generated_ns;
+  }
+  EXPECT(drained && clock.mode() == Mode::kFill, "did not drain a marginal pass after two FIFO delays");
+  for (int i = 0; i < 3; ++i) {
+    clock.Complete(now, now + 19500000, 3000000, true);
+    clock.Returned(now, now + 43000000);
+    clock.Observe(now += 45000000, 60);
+  }
+  EXPECT(clock.pressure() == Pressure::kDisplay, "blocking driver hidden by grid reduction");
+  for (int i = 0; i < 10; ++i) clock.Observe(now += 16666667, 60);
+  EXPECT(clock.pressure() == Pressure::kDisplay, "native rate cleared a display cooldown");
+}
+
+static void TestDeckPressure() {
+  using Mode = DeckPacer::Mode;
+  using Pressure = DeckPacer::Pressure;
+  EXPECT(DeckPacer::WorkNs(200, 240, 64, 2.5) == 100, "wrong GPU timestamp scale");
+  EXPECT(DeckPacer::WorkNs(0xfffffff8, 12, 32, 2) == 40, "failed 32-bit wrap");
+  EXPECT(DeckPacer::WorkNs(UINT64_MAX - 7, 12, 64, 2) == 40, "failed 64-bit wrap");
+  EXPECT(!DeckPacer::WorkNs(1, 2, 0, 1) && !DeckPacer::WorkNs(1, 2, 65, 1) &&
+         !DeckPacer::WorkNs(1, 2, 32, 0) && !DeckPacer::WorkNs(100, 99, 64, 1),
+         "an invalid timestamp was accepted");
+  uint64_t now = 1000000000000ull;
+  DeckPacer clock;
+  auto step = [&](int fps = 44) { return clock.Observe(now += 1000000000ull / fps, 60); };
+  for (int i = 0; i < 24; ++i) step();
+  clock.Schedule(now, false, false);
+  int fills = 0;
+  for (int i = 0; i < 440; ++i) {
+    EXPECT(step() == Mode::kFill, "false cooldown on a late fence at 44 fps");
+    auto plan = clock.Schedule(now, true, true, true, true);
+    EXPECT(!plan.ahead && !plan.skipped, "overlapped prediction or rejected a real-only predecessor");
+    if (plan.generated_ns) {
+      ++fills;
+      clock.Complete(now, now + 19000000, 3000000);
+    }
+  }
+  EXPECT(fills >= 159 && fills <= 161, "44 fps failed fractional pacing: %d fills", fills);
+  // A measured 18 ms interpolation every second or third game frame
+  // finishes ahead of the following 44 fps input. It must not trip a pause.
+  for (int i = 0; i < 88; ++i) {
+    if (step() != Mode::kFill) {
+      EXPECT(false, "sparse 18 ms work with headroom paused at 44 fps");
+      break;
+    }
+    const auto p = clock.Schedule(now, true, false, true);
+    if (p.generated_ns) clock.Complete(now, now + 19500000, 18000000);
+  }
+  // Only isolated, measured fills receive headroom. Keep at least 2 ms
+  // before the next game frame, and retain the original 30 fps cutoff.
+  const auto check_guard = [](int fps, int spacing, uint64_t elapsed, uint64_t gpu, const char* context) {
+    DeckPacer guard;
+    const uint64_t frame = 1000000000ull / fps;
+    uint64_t at = 10000000000;
+    for (int i = 0; i < 20; ++i) guard.Observe(at += frame, 60);
+    for (int i = 0; i < 3; ++i) {
+      guard.Complete(at, at + elapsed, gpu);
+      for (int j = 0; j < spacing; ++j) guard.Observe(at += frame, 60);
+    }
+    EXPECT(guard.mode() == Mode::kBusy, "missing overload protection for %s", context);
+  };
+  check_guard(30, 1, 19500000, 18000000, "30 fps");
+  check_guard(44, 2, 21500000, 18000000, "insufficient time to the next real");
+  check_guard(44, 2, 19500000, 0, "unavailable timestamps");
+  check_guard(44, 1, 19500000, 18000000, "consecutive fills");
+  check_guard(40, 2, 22000000, 21100000, "over 1.25 ticks on the GPU");
+  for (int i = 0; i < 3; ++i) {
+    clock.Complete(now, now + 21000000, 18000000);
+    step();
+  }
+  EXPECT(clock.mode() == Mode::kBusy && clock.pressure() == Pressure::kGpu,
+         "genuinely expensive GPU work must still back off");
+  for (int i = 0; i < 52; ++i) step();
+  EXPECT(clock.mode() == Mode::kFill && clock.pressure() == Pressure::kNone, "did not resume from GPU pause");
+  for (int i = 0; i < 3; ++i) {
+    clock.Complete(now, now + 50000000, 2000000);
+    step();
+  }
+  EXPECT(clock.mode() == Mode::kBusy && clock.pressure() == Pressure::kQueue,
+         "short shader time concealed a stalled queue");
+  clock = {};
+  for (int i = 0; i < 20; ++i) step();
+  for (uint64_t gpu : {0, 0, 20000000}) {
+    clock.Complete(now, now + 22000000, gpu);
+    step();
+  }
+  EXPECT(clock.pressure() == Pressure::kQueue, "one GPU sample requested a lower detail level");
+  for (Pressure cause : {Pressure::kDisplay, Pressure::kImage, Pressure::kQueue}) {
+    clock = {};
+    for (int i = 0; i < 20; ++i) step(30);
+    for (int i = 0; i < 8; ++i) {
+      clock.Miss(now, Pressure::kNone);
+      EXPECT(step(30) == Mode::kFill, "an intentional gap triggered a pause");
+    }
+    for (int i = 0; i < 6; ++i) {
+      clock.Miss(now, cause);
+      step(30);
+    }
+    EXPECT(clock.mode() == Mode::kBusy && clock.pressure() == cause && *clock.reason(), "wrong reported pause");
+  }
+  clock = {};
+  for (int i = 0; i < 18; ++i) step(30);
+  clock.Schedule(now, false, false, true);
+  step(30);
+  auto blocked = clock.Schedule(now, true, true, true, true);
+  EXPECT(blocked.skipped && !blocked.ahead, "real-first present overtook an outstanding real");
+}
+
 int main() {
   TestDeck();
+  TestDeckPressure();
+  TestChangingCost();
+  TestContinuousRate();
   TestRealFirst();
   CompareSubmission();
   CompareRealFirst();

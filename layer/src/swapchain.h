@@ -88,6 +88,7 @@ class Swapchain {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkCommandBuffer prediction = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
+    VkQueryPool timestamps = VK_NULL_HANDLE;
     std::array<VkSemaphore, kMaxGenerated> acquired{};
     bool submitted = false;
   };
@@ -99,6 +100,8 @@ class Swapchain {
   struct Job {
     Queue* queue = nullptr;
     VkFence fence = VK_NULL_HANDLE;
+    VkQueryPool timestamps = VK_NULL_HANDLE;
+    bool fills = false, reduced_interpolation = false;
     float ahead = 0;
     uint64_t issue_ns = 0, done_ns = 0;  // game present, observed fence (0 when handed directly to WSI)
     uint64_t period_ns = 0;
@@ -121,11 +124,13 @@ class Swapchain {
     std::unique_ptr<zerofg::Interpolator> engine;
     zerofg::Status status = zerofg::Status::kUnsupported;
     const char* backend = "none";
+    bool reduced_flow = false;
   };
 
   bool EnsureEngine(Queue& queue, const Settings& settings);
   bool CreateResources(Queue& queue);
-  EngineBuild CreateEngine(bool compat, uint32_t contexts, bool deck) const;
+  EngineBuild CreateEngine(bool compat, uint32_t contexts, bool deck, bool reduced_flow = false) const;
+  void BuildDeckEngine(bool reduced_flow);
   bool ActivateEngine(EngineBuild build);
   void DestroyResources();
   bool CreateOwnedImage(VkImageUsageFlags usage, OwnedImage& out);
@@ -135,7 +140,8 @@ class Swapchain {
   VkResult Passthrough(Queue& queue, const VkPresentInfoKHR& info, bool overlay = false);
   VkResult Generate(Queue& queue, const VkPresentInfoKHR& info, const Settings& settings, uint64_t now, bool overlay);
   zerofg::InlinePacer::Plan PlanPair(const Settings& settings, uint64_t now, uint64_t period, float& ahead);
-  void Record(Slot& slot, VkImage game_image, Job& job, const std::array<float, kMaxGenerated>& phases, bool overlay);
+  void RecordCopy(Slot& slot, VkImage game_image, bool overlay);
+  void RecordOutputs(Slot& slot, Job& job, const std::array<float, kMaxGenerated>& phases, bool overlay);
   VkResult TryAcquire(VkSemaphore semaphore, uint32_t* index, bool wait);
   void ApplyFpsCap(double cap);
   // The refresh to pace for: the user's, the measured one, or what the system says. Starts the measuring when it is due.
@@ -165,8 +171,10 @@ class Swapchain {
 
   ConfigWatcher config_;
   bool retired_ = false, failed_ = false, failed_compat_ = false, engine_compat_ = false;
+  bool tried_reduced_flow_ = false, reduced_flow_ = false;
   uint32_t slot_count_ = kSlots, context_count_ = kEngineContexts;
   std::string reason_;
+  std::string last_pressure_;
   const char* backend_ = "none";
 
   Queue* queue_ = nullptr;
@@ -198,6 +206,7 @@ class Swapchain {
   std::condition_variable job_submitted_, job_ready_, job_done_;
   std::deque<Job> submitted_, ready_;
   uint32_t pending_ = 0;  // jobs in either, or being presented
+  uint32_t pending_fills_ = 0;
   uint64_t game_id_done_ = 0, game_id_failed_ = 0;  // the game's last present numbers that the display took, and refused
   bool stop_ = false;
   std::thread fence_waiter_, presenter_;
@@ -212,6 +221,7 @@ class Swapchain {
   std::mutex pace_mutex_;
   DeckPacer deck_;
   FrameDelays submit_delays_, return_delays_, hold_delays_, display_delays_;
+  FrameDelays generation_delays_, completion_delays_;
   zerofg::InlinePacer pacer_;
   zerofg::InlineReadiness readiness_;
   uint64_t vsync_ns_ = 0;  // an instant on the panel's vsync grid
@@ -241,6 +251,7 @@ class Swapchain {
     double cap = 0;
     double seconds = 0, gpu_ms = 0, gpu_most_ms = 0, latency_ms = 0;
     double max_submit_p95_ms = 0, max_return_p95_ms = 0, max_hold_p95_ms = 0, max_display_p95_ms = 0;
+    double max_generation_p95_ms = 0, max_completion_p95_ms = 0;
     uint32_t reports = 0, real = 0, shown = 0, skipped = 0;
     uint32_t fill_reports = 0, predict_reports = 0, busy_reports = 0, slow_reports = 0;
   } play_;
@@ -252,8 +263,8 @@ class Swapchain {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     void* data = nullptr;
   };
-  // Per-slot generated image, the overlay dump, then optional prediction references.
-  std::array<DumpBuffer, 2 * kSlots + 1> dumps_{};
+  // Per-slot output, overlay, and both actual inputs to a prediction.
+  std::array<DumpBuffer, 3 * kSlots + 1> dumps_{};
   static constexpr uint32_t kMaxFiles = 48;
   uint32_t recorded_files_ = 0, dump_files_ = 0, presented_files_ = 0;
   void RecordDump(VkCommandBuffer cmd, uint32_t slot, VkImage image);
@@ -262,6 +273,7 @@ class Swapchain {
   void WriteImage(const std::string& path, uint32_t slot);
   void DestroyDumps();
   void WriteTrace(const Job& job, const Output& output, uint64_t started, uint64_t ended, VkResult result);
+  void TraceCancelledPrediction(uint64_t issue, bool late);
 #endif
 };
 
