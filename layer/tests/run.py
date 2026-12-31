@@ -57,6 +57,10 @@ CASES = [
     ("auto-saver", ["--fps", "60"], {"auto": 1, "saver": 1}, {"ratio": 2, "least": 0.6, "fps": 30, "settled": False, "frames": 330}),
     ("auto-native", ["--fps", "60"], {"auto": 1}, {"state": "native", "frames": 700}),
     # Dynamic 60: the panel clock, the real frame rate and the target are three distinct values.
+    *((f"deck-cap-{limit}", ["--fps", "0", "--present-id2"],
+       {"deck_60": 1, "predict_30": 1, "deck_real_cap": limit, "fps_cap": 24},
+       {"ratio": 60 / limit, "target": 60, "fps": limit, "frames": limit * 8, "display": True,
+        "mode": "predict", "least": 0.95}) for limit in (30, 40)),
     ("deck-44-lcd", ["--fps", "44", "--present-id"], {"deck_60": 1, "predict_30": 1},
      {"ratio": 60 / 44, "target": 60, "fps": 44, "frames": 264, "display": True, "tail_ms": 19, "mode": "predict"}),
     ("deck-60-slot", ["--fps", "44", "--present-id"], {"deck_60": 1, "predict_30": 1},
@@ -67,6 +71,11 @@ CASES = [
     ("deck-44-switch", ["--fps", "44,40,48,42,46,44"], {"deck_60": 1, "predict_30": 1},
      {"ratio": 60 / 44, "target": 60, "fps": 44, "frames": 780, "segments": [44, 40, 48, 42, 46, 44],
       "mode": "predict"}),
+    *((f"deck-ticks-{rate}", ["--fps", str(rate), "--ticks", "--present-id2"], {"deck_60": 1, "predict_30": 1},
+       {"ratio": 60 / rate, "target": 60, "fps": rate, "frames": rate * 8, "display": True, "mode": "predict",
+        "least": 0.95}) for rate in (38, 40, 45)),
+    ("deck-alternate-40", ["--fps", "40", "--alternate", "--present-id2"], {"deck_60": 1, "predict_30": 1},
+     {"ratio": 1.5, "target": 60, "fps": 40, "frames": 320, "display": True, "mode": "predict", "least": 0.95}),
     ("deck-varying", VARIABLE_OPTIONS, {"deck_60": 1, "predict_30": 1}, {**VARIABLE_CHECKS, "mode": "predict"}),
     ("deck-varying-recover", VARIABLE_OPTIONS, {"deck_60": 1, "predict_30": 1},
      {**VARIABLE_CHECKS, "spike": True, "mode": "predict"}),
@@ -363,6 +372,7 @@ def check_deck_trace(folder, target, segments, output, lost, block=False, hitche
     period = round(1e9 / target)
     ages = []
     last_real = 0
+    intervals = []
     span = 0
     for i, (sent, due, real, returned, issued, finished, predicted, result) in enumerate(rows):
         if predicted and not predict:
@@ -371,6 +381,8 @@ def check_deck_trace(folder, target, segments, output, lost, block=False, hitche
             if issued <= last_real:
                 return "real frames were reordered"
             prior, span = span, issued - last_real
+            if last_real:
+                intervals.append(span)
             last_real = issued
             if not finished and due and (due != issued or not predict):
                 return "direct handoff without a matching real-first slot"
@@ -398,7 +410,14 @@ def check_deck_trace(folder, target, segments, output, lost, block=False, hitche
             if rows[i + 1][5] < returned:
                 return "prediction finished before the real present returned"
             if not 13_500_000 <= span <= 40_000_000:
-                return "predicted from an unsafe input interval"
+                # The 60 Hz exception requires 40 uninterrupted alternating
+                # transitions ending on the short interval, never a hitch.
+                history = intervals[-41:][::-1]
+                if (target != 60 or len(history) != 41 or not 10_000_000 <= span < 13_500_000
+                        or not all(10_000_000 <= dt < 17_000_000 for dt in history[::2])
+                        or not all(33_000_000 <= dt <= 42_500_000 for dt in history[1::2])
+                        or not 24_750_000 <= sum(history[:8]) // 8 <= 27_000_000):
+                    return "predicted from an unsafe input interval"
             smooth = 13_500_000 <= prior <= 40_000_000 and abs(prior - span) <= 2_500_000
             delay = min(period, (span + prior) // 4 if smooth else span // 2)
             deadline = issued + delay + min(sent - issued, delay // 4)
@@ -610,6 +629,8 @@ def run(case, args, game):
             problems.append(f"state {status.get('state')!r}, expected {state!r}: {status}\n{summary(output)}")
         note = ""
         if "target" in expect and not problems:
+            if values.get("deck_real_cap") and status.get("fps_cap") != values["deck_real_cap"]:
+                problems.append(f"wrong limit on real frames: {status}")
             if status.get("target_fps") != expect["target"] or status.get("deck_mode") != expect.get("mode", "fill"):
                 problems.append(f"wrong Deck target or mode: {status}")
             if state == "native":

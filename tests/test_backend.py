@@ -105,6 +105,80 @@ class SettingsTest(Case):
         self.files.write_settings(saved)
         self.assertIn("predict_30=1\n", game.read_text())
 
+    def test_deck_real_cap_requires_an_existing_game_profile(self):
+        self.settings.set_profile("570", "Game", True)
+        before = self.settings.path.read_bytes()
+        for appid in (None, "", "730", "0"):
+            for cap in (0, 30, 40):
+                with self.subTest(appid=appid, cap=cap), self.assertRaises(ValueError):
+                    self.settings.set(appid, "deck_real_cap", cap)
+        self.assertEqual(self.settings.path.read_bytes(), before)
+        self.assertEqual(self.settings.default["deck_real_cap"], 0)
+        self.assertEqual(self.settings.for_game("730")["deck_real_cap"], 0)
+        self.assertNotIn("730", self.settings.games)
+
+    def test_deck_real_cap_is_strictly_an_integer_choice(self):
+        self.settings.set_profile("570", "Game", True)
+        self.settings.set("570", "deck_real_cap", 30)
+        before = self.settings.path.read_bytes()
+        for value in (False, True, None, "40", 0.0, 30.0, 40.1, -1, 1, 35, 60, [], {}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.settings.set("570", "deck_real_cap", value)
+        self.assertEqual(self.settings.path.read_bytes(), before)
+        self.assertEqual(self.settings.for_game("570")["deck_real_cap"], 30)
+
+    def test_deck_real_cap_syncs_only_the_selected_profile_and_clears_on_removal(self):
+        self.settings.set(None, "fps_cap", 55)
+        self.settings.set_profile("570", "", True)
+        self.settings.set_profile("730", "Other", True)
+        self.settings.set("570", "fps_cap", 48)
+        self.assertEqual(self.settings.for_game("570")["deck_real_cap"], 0)
+        game = self.files.config / "games/570.conf"
+        for cap in (30, 0, 40):
+            self.settings.set("570", "deck_real_cap", cap)
+            saved = Settings(self.settings.path)
+            data = json.loads(saved.path.read_text(encoding="utf-8"))
+            self.assertNotIn("deck_real_cap", data["default"])
+            self.assertEqual(data["games"]["570"]["deck_real_cap"], cap)
+            self.assertEqual(saved.for_game("570")["deck_real_cap"], cap)
+            self.assertEqual(saved.for_game("730")["deck_real_cap"], 0)
+            self.assertEqual(saved.for_game("570")["fps_cap"], 48)
+            self.assertEqual(saved.default["fps_cap"], 55)
+            self.files.write_settings(saved)
+            self.assertIn(f"deck_real_cap={cap}\n", game.read_text())
+            self.assertIn("fps_cap=48\n", game.read_text())
+            self.assertIn("deck_real_cap=0\n", (self.files.config / "games/730.conf").read_text())
+            self.assertNotIn("deck_real_cap", (self.files.config / "default.conf").read_text())
+        self.settings.set_profile("570", "", False)
+        self.files.write_settings(self.settings)
+        self.assertNotIn("deck_real_cap", game.read_text())
+        self.assertIn("fps_cap=55\n", game.read_text())
+        self.settings.set_profile("570", "Back", True)
+        self.assertEqual(Settings(self.settings.path).for_game("570")["deck_real_cap"], 0)
+
+    def test_old_or_invalid_deck_real_caps_never_leak_into_other_games(self):
+        self.settings.path.write_text(json.dumps({
+            "default": {"deck_real_cap": 40, "fps_cap": 30, "auto": True},
+            "games": {"1": {"fps_cap": 40}, "2": {"deck_real_cap": "30"},
+                      "3": {"deck_real_cap": 30.0}, "4": {"deck_real_cap": 50},
+                      "5": {"deck_real_cap": 30}},
+        }))
+        settings = Settings(self.settings.path)
+        settings.set_profile("6", "New", True)
+        self.assertEqual(settings.default["deck_real_cap"], 0)
+        for appid in ("1", "2", "3", "4", "6"):
+            self.assertEqual(settings.for_game(appid)["deck_real_cap"], 0)
+        self.assertEqual(settings.for_game("5")["deck_real_cap"], 30)
+        self.assertEqual(settings.for_game("1")["fps_cap"], 40)
+        self.assertNotIn("deck_real_cap", json.loads(settings.path.read_text())["default"])
+        games = self.files.config / "games"
+        games.mkdir(parents=True)
+        (games / "7.conf").write_text("deck_real_cap=40\n")
+        self.files.write_settings(settings)
+        self.assertNotIn("deck_real_cap", (games / "7.conf").read_text())
+        self.assertIn("deck_real_cap=0\n", (games / "2.conf").read_text())
+        self.assertIn("deck_real_cap=30\n", (games / "5.conf").read_text())
+
     def test_render_leaves_an_automatic_refresh_out(self):
         self.assertNotIn("refresh_hz", render(DEFAULTS))
         self.assertIn("refresh_hz=120\n", render({**DEFAULTS, "refresh_hz": 120}))

@@ -194,6 +194,8 @@ class Swapchain {
   DeckTiming timing_;
   std::mutex timing_query_;
   bool direct_storage_ = false, menu_ = false;
+  uint64_t gameplay_sample_ns_ = 0;
+  float gameplay_real_ = 0, gameplay_shown_ = 0;
   void TryGrid(uint64_t now, bool restore, bool reduce, bool compatible);
   std::thread restoration_;
   EngineBuild restored_;
@@ -228,7 +230,8 @@ class Swapchain {
   uint32_t next_slot_ = 0, next_context_ = 0, multiplier_ = 0;
   uint64_t frame_ = 0;  // real frames copied into the ring; also the engine's sequence
   bool have_previous_ = false;
-  uint64_t last_real_ns_ = 0, next_real_ns_ = 0;
+  uint64_t last_real_ns_ = 0;
+  RealFrameClock real_clock_;
 
   std::mutex swapchain_mutex_;  // every use of handle_; taken before a queue's lock
   std::atomic<int> last_result_{VK_SUCCESS};

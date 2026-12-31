@@ -1,4 +1,91 @@
-# ZeroFG .13 no Steam Deck a 60 Hz
+# ZeroFG .14 · Steam Deck a 60 Hz
+
+**O que foi verificado.** Os jogos e o monitor dos testes são sintéticos. `real_fps` conta os quadros do jogo. `shown_fps` conta os envios ao driver, que podem incluir previsões. O compositor pode descartar um envio. O teste não mede fótons, o botão físico nem o tempo de resposta da tela. As taxas observadas no Trails motivaram os testes, mas não há um traço dos tempos de quadro dessa partida.
+
+## Limite do jogo e saída dinâmica
+
+O valor `deck_real_cap` só pode ser salvo em perfil individual. Vale 0 (Livre), 30 ou 40. O campo `fps_cap` da configuração manual permanece independente. O teto da .14 controla o retorno à próxima iteração do jogo, depois do encaminhamento do quadro real. O dispositivo continua com alvo de 60 Hz e a tarefa da previsão pode enviar seu quadro durante a espera. O intervalo até o próximo prazo é recalculado quando se troca o teto. Um jogo mais lento não precisa aguardar o prazo vencido.
+
+[Ensaio com a biblioteca de produção](validacao/limite-60-v14.csv) em Linux. No mesmo processo, a fonte de 90 FPS passou por Livre, teto de 40, menu, retomada, teto de 30 e Livre. Houve outro teste com uma fonte de 30 FPS. A tabela mostra medianas de janelas de aproximadamente um segundo marcadas como estáveis, depois de dois segundos em cada etapa. O arquivo inclui o aquecimento, as transições e as leituras sem arredondar para FPS inteiros.
+
+| Etapa | Reais por segundo | Envios por segundo |
+|---|---:|---:|
+| Livre | 60 | 60 |
+| 40 FPS | 40 | 60 |
+| Menu Steam com teto de 40 | 40 | 40 |
+| Retomada com teto de 40 | 40 | 60 |
+| 30 FPS | 30 | 60 |
+| Volta a Livre | 60 | 60 |
+| Fonte de 30 com teto de 40 | 30 | 60 |
+
+Na primeira janela que misturou jogo e menu, o contador ainda marcou 40 → 57,6. As três seguintes marcaram 40 → 40. As quatro conservaram 40 → 60 como a leitura anterior. Ao retirar o teto de 30, uma janela chegou a 63,2 → 65,2 antes de estabilizar em 60 → 60. A tela de 60 Hz não exibe todas essas submissões.
+
+Durante a pausa no menu, o painel mostra a última leitura completa da partida se ela tiver até 1,5 s na entrada do menu. O aviso de proximidade do alvo só aparece com taxa real arredondada de pelo menos 59 para a meta de 60. O contador `layer_p95_ms` inclui a espera intencional do limitador. O contador `submit_p95_ms` mede até o envio do real. Nenhum deles determina o atraso do botão à tela.
+
+## Intervalos curtos e longos
+
+Uma mesma média de 40 FPS pode vir de intervalos de 25 ms, de um e dois ciclos de 60 Hz ou de pares como 13 e 37 ms. Na .13, 13 ms era um intervalo curto demais para prever o movimento e 37 ms podia ser considerado uma travada. O jogo podia ficar sem extras. Em 45 FPS com um intervalo duplo a cada três, o critério de início também podia deixar a geração inativa.
+
+A .14 procura uma sequência repetida de um e dois ciclos. Confere o desvio acumulado em oito intervalos e só usa a repetição se ela contém os dois comprimentos. Para o caso fora dessa grade, exige 40 transições alternadas consecutivas, quatro pares recentes consistentes, retorno do driver em até 4,5 ms e folga na fila. A previsão parte do intervalo curto e continua limitada a metade dele. Oscilações isoladas não ativam essa exceção.
+
+[Ensaio Vulkan com depuração](validacao/linux-60-v14.csv) em Linux, Xvfb e lavapipe com relógio simulado em 2× e validação de sincronização. As colunas `trace_*` agregam cinco segundos a partir de 2,004 s, ou três segundos no controle de 44 FPS. As colunas de estado e cadência usam a última janela de aproximadamente um segundo. A linha `trails-switch` usa taxas de entrada de 38, 40, 38, 44, 40 e 38 FPS com variação de tempo entre quadros. É uma simulação.
+
+| Cenário de entrada | Envios/s .13 | Envios/s .14 | Intervalos acima de 25 ms .13 → .14 |
+|---|---:|---:|---:|
+| 40 FPS com 13 e 37 ms alternados | 40,0 | 60,0 | 100 → 100 |
+| 38 FPS em ciclos inteiros | 59,0 | 59,8 | 82 → 41 |
+| 40 FPS em ciclos inteiros | 58,8 | 59,8 | 99 → 32 |
+| 45 FPS em ciclos inteiros | 45,0 | 59,8 | 75 → 31 |
+| 44 FPS regulares | 60,0 | 59,67 | 0 → 0 |
+| Variação de 38 a 44 FPS | 59,8 | 60,0 | 68 → 72 |
+| Teto de 30 FPS | Indisponível | 60,0 | 0 na .14 |
+| Teto de 40 FPS | Indisponível | 59,8 | 33 na .14 |
+
+Os oito casos da .14 passaram, com 2.776 reais e 1.360 pares de previsão sem erros de ordem ou validação. A rodada de depuração usou a compilação anterior ao ajuste final que mantém o teto na pausa do menu. Os oito casos rodam sem abrir o menu. O teste de produção acima usa a correção final.
+
+Em 13/37 ms, os intervalos maiores que 33 ms passaram de 100 para zero. Os maiores que 25 ms continuaram em 100 porque a previsão sai cedo para limitar a extrapolação de movimento. Outra execução da correção sem teto registrou 59,4 envios/s. A média próxima de 60 não significa intervalos uniformes de 16,67 ms. O caso variável teve quatro intervalos longos a mais. Diferenças pequenas em janelas curtas podem refletir variação do teste.
+
+## Simulação reproduzível do agendador
+
+[Resultados completos](validacao/cadencia-60-v14.csv) com [o mesmo programa](bench/cadence.cpp) compilado contra os dois cabeçalhos. São 588 condições por versão, 200 entradas para aquecer e 2.400 medidas por condição. O gerador pseudoaleatório usa semente fixa. O modelo representa uma fila ordenada com corte de 3,5 ms, custo de GPU de 5 ou 12 ms, com ou sem confirmação do real. O atraso artificial em cada chegada varia de zero ao valor em `jitter_us`. O teste injeta os tempos de entrada diretamente, sem o limitador.
+
+- Em 108 casos de 38 a 46 FPS alinhados a ciclos inteiros (`ticks`), a média passou de 57,74 para 60,00 envios/s. Com intervalos regulares (`even`), permaneceu em 59,98.
+- A 38 FPS, alternando intervalos a partir de 13,5 ms (`boundary`) com até 1,1 ms de variação, o resultado passou de 42,20 para 57 envios/s. Há um intervalo longo a cada dois reais. Usá-lo só uma vez dá 19 extras por segundo. Forçar mais extras nesse padrão pode atrasar o próximo real.
+- No padrão `mixed`, o ritmo muda a cada 85 reais. A média caiu ligeiramente de 59,04 para 58,89 e a média dos p95 simulados da chegada do real até o ciclo de exibição passou de 33,22 para 32,84 ms. A coluna `extra_before_short` só é avaliada em `ticks`, `mixed` e `drift`. O modelo não prevê o desempenho da GPU do Steam Deck.
+
+A partir da raiz da .14, com o histórico da .13 disponível e um compilador C++20, os comandos abaixo criam uma pasta temporária para o ensaio.
+
+```sh
+tmp=$(mktemp -d)
+mkdir "$tmp/prev"
+git show v0.6.0-deck.13:layer/src/deck_pacer.h > "$tmp/prev/deck_pacer.h"
+c++ -O2 -std=c++20 -I"$tmp/prev" bench/cadence.cpp -o "$tmp/v13"
+c++ -O2 -std=c++20 -Ilayer/src bench/cadence.cpp -o "$tmp/v14"
+"$tmp/v13"
+"$tmp/v14"
+```
+
+Os CSVs de cada execução têm as mesmas colunas após retirar a coluna inicial de versão. Para repetir os casos Vulkan, siga a [compilação do projeto](README.md) e execute individualmente os cenários com `--only`.
+
+```sh
+for caso in deck-cap-30 deck-cap-40 deck-alternate-40 deck-ticks-38 deck-ticks-40 deck-ticks-45 deck-44-lcd
+do
+  xvfb-run -a python3 layer/tests/run.py build/test --x11 --time-scale 2 --only "$caso" --validation /usr/share/vulkan/explicit_layer.d
+done
+```
+
+O validador verifica ordem, sincronização e integridade. Para cobrar também os limites de desempenho do roteiro, repita sem `--validation`.
+
+## Verificações e limites
+
+- Passaram as unidades C++, 87 testes Python do projeto, 10 da camada, a verificação TypeScript e 24 testes Node. Os 48 casos de pressão e os 15 de recuperação conservaram as saídas da [versão .13](https://github.com/lucascaetano/Decky-ZeroFG-VK/blob/v0.6.0-deck.13/VALIDACAO.md).
+- A instalação simulada em Linux verificou atualização, reversão e persistência de perfis. A interface foi conferida em prévia local estreita. O teste do atualizador usa o código da .13 e simula a confirmação do Decky. O protocolo do receptor não mudou.
+- No aparelho, compare **Livre**, **40 FPS** e **30 FPS** no mesmo percurso do Trails em 1152×720, a 60 Hz, sem o limitador do Steam, com o mesmo TDP, perfil de fila e upscale. Aqueça 30 segundos e meça dois minutos por etapa com o menu fechado. Confira os dois números em **Mostrar FPS no jogo → Detalhes**. Repita na ordem inversa.
+- Para conferir a meta de menos de 80 ms, filme botão e tela juntos a 240 quadros/s ou mais e compare mediana e p95 de pelo menos 50 ações por condição. Os extras não recebem uma nova leitura dos controles. A 30 FPS reais, o intervalo de simulação é de cerca de 33,3 ms, contra 25 ms a 40 FPS.
+
+---
+
+# Histórico da .13 no Steam Deck a 60 Hz
 
 **Versão experimental para teste.** O [plano da .13](PLANO-0.6.0-deck.13.md) definiu metas para jogos compatíveis. A geração usa no máximo um extra por real. Com 26 reais o teto é 52 envios/s. A 30 reais o jogo ainda produz um quadro a cada 33,33 ms. Os extras não leem o controle de novo. Sem filmar o botão e a tela no aparelho, não é possível afirmar que a latência fica abaixo de 80 ms.
 

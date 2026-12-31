@@ -15,6 +15,7 @@ struct Settings {
   bool enabled = true;
   bool deck_60 = false;     // explicitly selected by the Deck plugin, independent of the saved manual settings
   bool predict_30 = false;  // saved key retained for real-first scheduling at 30..59 fps
+  uint32_t deck_real_cap = 0;  // per-game input ceiling only, independent of the 60 Hz output
   uint32_t multiplier = 2;  // 1 = passthrough, 2..4
   double fps_cap = 0;       // cap on the game's real frames, 0 = none
   bool automatic = false;   // the layer picks the two above
@@ -77,6 +78,8 @@ struct StatusInfo {
   uint32_t late_pairs = 0, late_waits = 0, ontime_pairs = 0, ontime_waits = 0;
   float late_submit = 0, ontime_submit = 0, queue_end = 0, repeat_driver = 0, repeat_gpu = 0;
   bool menu = false;
+  // Last complete gameplay window before Steam took focus, never menu FPS.
+  float before_menu_real = 0, before_menu_shown = 0;
   DeckWindow cadence;
   uint32_t direct_reals = 0, predicted_frames = 0;  // successful real-first handoffs in this reporting interval
   bool phase_locked = false;  // stable display feedback on the 60 Hz grid

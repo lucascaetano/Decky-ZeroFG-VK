@@ -31,6 +31,89 @@ static int g_failed = 0;
 #include "test_timing.cpp"
 #include "deck_cadence.h"
 
+static void TestRealFrameClock() {
+  RealFrameClock clock;
+  const uint64_t start = 1000000000;
+  EXPECT(!clock.Deadline(start, 30), "first real after launch must not wait");
+  EXPECT(clock.Deadline(start + 10000000, 30) == start + 33333333, "30 fps period");
+  EXPECT(!clock.Deadline(start + 40000000, 40), "stale 30 fps deadline");
+  EXPECT(clock.Deadline(start + 50000000, 40) == start + 65000000, "40 fps period");
+  EXPECT(!clock.Deadline(start + 91000000, 40), "late game should never wait");
+  EXPECT(clock.Deadline(start + 99000000, 40) == start + 115000000, "lost grid on small jitter");
+  EXPECT(!clock.Deadline(start + 270000000, 40), "repaid stall");
+  EXPECT(clock.Deadline(start + 280000000, 40) == start + 295000000, "did not rebase");
+  EXPECT(!clock.Deadline(start + 300000000, 0), "free still limited");
+  EXPECT(!clock.Deadline(start + 305000000, 40), "old deadline after free");
+}
+
+static void TestFractionalArrivals() {
+  using Mode = DeckPacer::Mode;
+  constexpr uint64_t tick = 16666667;
+  // The game never tells the layer its underlying fps. Reconstruct the
+  // one/two-tick rhythm, including an occasional change of the ratio.
+  for (unsigned fps : {36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 48, 50}) {
+    DeckPacer p;
+    unsigned extras = 0;
+    bool previous = false;
+    uint64_t first = 0;
+    for (unsigned i = 0; i < 1400; ++i) {
+      auto index = (i * 60 + fps / 2) / fps;
+      const auto now = 1000000000ull + index * tick + (i * 83 % 11) * 100000;
+      if (i == 200) first = now;
+      bool fill = p.Observe(now, 60, true) == Mode::kFill;
+      auto plan = fill ? p.Schedule(now, previous, false, true) : DeckPacer::Plan{};
+      previous = fill;
+      if (i >= 200) {
+        EXPECT(fill && plan.real_ns == now, "held or bypassed real at %u", fps);
+        const bool expected = (i * 60 + 60 + fps / 2) / fps == index + 2;
+        EXPECT(expected == bool(plan.ahead), "wrong slot at %u, frame %u", fps, i);
+        extras += plan.ahead > 0;
+      }
+      p.Submitted(now + 300000);
+      p.Returned(now, now + 400000);
+      if (plan.ahead) {
+        EXPECT(plan.ahead <= .55f, "exceeded motion horizon");
+        p.Complete(now, now + 5400000, 5000000);
+        p.Submitted(plan.generated_ns + 300000);
+      }
+      if (i == 1399)
+        EXPECT(std::abs((1200 + extras) * 1e9 / (now - first + tick * 60 / fps) - 60) < .12,
+               "missed 60 fps from %u", fps);
+    }
+    for (int i = 0; i < 40; ++i) p.Observe(60000000000ull + i * tick, 60, true);
+    EXPECT(p.mode() == Mode::kNative, "did not return to native");
+  }
+  // 13/37 at 40 fps used to reject *both* halves. Never relax the
+  // normal lower bound for isolated short frames or a blocked driver.
+  for (bool blocked : {false, true}) {
+    DeckPacer p;
+    uint64_t now = 1000000000;
+    int extras = 0;
+    for (int i = 0; i < 400; ++i) {
+      const bool short_pair = (i % 2) == 1;
+      now += short_pair ? 13000000 : 37000000;
+      if (p.Observe(now, 60, true) != Mode::kFill) continue;
+      auto plan = p.Schedule(now, true, false, true);
+      EXPECT(plan.real_ns == now, "delayed an alternating real");
+      p.Submitted(now + 300000);
+      p.Returned(now, now + (blocked ? 6000000 : 400000));
+      if (plan.ahead) {
+        EXPECT(!blocked && i >= 40 && short_pair && plan.generated_ns == now + 6500000 &&
+               plan.ahead == .5f, "unsafe short prediction at %d", i);
+        if (i >= 80) ++extras;
+        p.Complete(now, now + 5400000, 5000000);
+        p.Submitted(plan.generated_ns + 300000);
+      }
+    }
+    EXPECT(extras == (blocked ? 0 : 160), "expected 40 to 60, got %d extras", extras);
+    for (auto dt : {47000000, 13000000, 37000000, 13000000}) {
+      now += dt;
+      if (p.Observe(now, 60, true) == Mode::kFill)
+        EXPECT(!p.Schedule(now, true, false, true).ahead, "kept a stale alternating pattern after a hitch");
+    }
+  }
+}
+
 static void TestDeck13() {
   constexpr uint64_t ms = 1000000, base = 1000 * ms;
   DeckCadence c;
@@ -1228,6 +1311,8 @@ static void TestDeckBudget() {
 }
 
 int main() {
+  TestRealFrameClock();
+  TestFractionalArrivals();
   TestDeck13();
   TestDeckTiming();
   TestDeck12();

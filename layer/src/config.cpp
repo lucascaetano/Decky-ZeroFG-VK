@@ -115,6 +115,10 @@ void ConfigWatcher::Parse(const std::string& path, Settings& out) {
     if (key == "enabled") out.enabled = atoi(value) != 0;
     else if (key == "deck_60") out.deck_60 = atoi(value) != 0;
     else if (key == "predict_30") out.predict_30 = atoi(value) != 0;
+    else if (key == "deck_real_cap") {
+      const std::string limit(value, strcspn(value, "\r\n"));
+      out.deck_real_cap = limit == "30" ? 30 : limit == "40" ? 40 : 0;
+    }
     else if (key == "multiplier") out.multiplier = uint32_t(std::clamp(atoi(value), 1, 4));
     else if (key == "fps_cap") out.fps_cap = std::clamp(atoi(value), 0, 240);
     else if (key == "auto") out.automatic = atoi(value) != 0;
@@ -135,6 +139,7 @@ void ConfigWatcher::Reload() {
   Settings next;
   // The game's file last: a refresh the user forces there wins over the detected one.
   Parse(runtime_.path, next);
+  next.deck_real_cap = 0;  // only the individual game's configuration can set the limit
   const float detected = next.refresh_hz;
   next.refresh_hz = 0.0f;
   Parse(game_.path, next);
@@ -145,9 +150,9 @@ void ConfigWatcher::Reload() {
   next.menu_until_ns = settings_.menu_until_ns;
   if (std::exchange(loaded_, true) && settings_ == next) return;
   settings_ = next;
-  Log("settings: enabled=%d deck_60=%d predict_30=%d auto=%d saver=%d multiplier=%u fps_cap=%.0f refresh=%.2f%s compat=%d overlay=%u",
+  Log("settings: enabled=%d deck_60=%d predict_30=%d auto=%d saver=%d multiplier=%u fps_cap=%.0f refresh=%.2f%s compat=%d overlay=%u deck_real_cap=%u",
       int(next.enabled), int(next.deck_60), int(next.predict_30), int(next.automatic), int(next.saver), next.multiplier, next.fps_cap, double(next.refresh_hz),
-      next.refresh_forced ? " (forced)" : "", int(next.compat), next.overlay);
+      next.refresh_forced ? " (forced)" : "", int(next.compat), next.overlay, next.deck_real_cap);
 }
 
 const Settings& ConfigWatcher::Poll(uint64_t now_ns) {
@@ -248,6 +253,9 @@ void WriteStatus(const StatusInfo& info) {
           info.late_pairs, info.late_waits, info.late_submit,
           info.ontime_pairs, info.ontime_waits, info.ontime_submit, info.repeat_driver, info.repeat_gpu,
           info.backend, int(getpid()), static_cast<long long>(time(nullptr)));
+  if (info.menu && info.before_menu_real > 0)
+    fprintf(file, "\"before_menu_real\":%.1f,\"before_menu_shown\":%.1f,",
+            double(info.before_menu_real), double(info.before_menu_shown));
   const auto& c = info.cadence;
   fprintf(file, "\"cadence\":{"
           "\"planned\":%u,\"attempted\":%u,\"sent\":%u,\"repeats\":%u,"

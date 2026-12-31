@@ -10,6 +10,32 @@
 
 namespace zfgl {
 
+// Only the game's presenting thread observes this clock. The worker that
+// delivers an extra frame is free to submit while the game sleeps.
+class RealFrameClock {
+ public:
+  uint64_t Deadline(uint64_t now, double cap) {
+    const uint64_t period = cap > 0 ? uint64_t(1e9 / cap) : 0;
+    if (period != period_) {
+      period_ = period;
+      next_ = 0;
+    }
+    if (!period) return 0;
+    if (next_ > now && next_ - now <= period) {
+      const uint64_t deadline = next_;
+      next_ += period;
+      return deadline;
+    }
+    // Absorb small wake-up errors, but never repay a stall with a burst.
+    const bool on_grid = next_ && next_ <= now && now - next_ < period / 2;
+    next_ = (on_grid ? next_ : now) + period;
+    return 0;
+  }
+
+ private:
+  uint64_t period_ = 0, next_ = 0;
+};
+
 // One reporting interval of real frames. Sampling and summarizing never allocate.
 class FrameDelays {
  public:
@@ -310,6 +336,7 @@ class DeckPacer {
     period_ = period;
     const uint64_t elapsed = now - last_;
     last_ = now;
+    RecordTicks(elapsed, real_first && panel_ == period_ && period_ <= 17000000);
     const uint64_t base = phase_times_[phase_index_];
     phase_times_[phase_index_] = now;
     phase_index_ = (phase_index_ + 1) % phase_times_.size();
@@ -364,7 +391,7 @@ class DeckPacer {
       if (filling) return mode_;
     }
     // A single loading hitch can raise the mean. Require several slower frames to start.
-    if (mean_ <= threshold || (!filling && std::count_if(intervals_.begin(), intervals_.end(),
+    if (mean_ <= threshold || (!filling && !MixedTicks() && std::count_if(intervals_.begin(), intervals_.end(),
         [threshold](uint64_t dt) { return dt > threshold; }) < 4)) return Change(Mode::kNative);
     return Change(Mode::kFill);
   }
@@ -380,6 +407,7 @@ class DeckPacer {
     const uint64_t slow_limit = predicting_ ? 36500000u : 35000000u;
     const bool prefer_real = dynamic && mean_ <= slow_limit;
     if (!have_previous || !previous || now <= previous || now - previous > kMaxPairNs) {
+      alternating_ = 0;
       cursor_ = now + period_;
       ResetPhase();
       if (prefer_real && !backlog) return {0, now, false, 0, true};
@@ -408,6 +436,12 @@ class DeckPacer {
     // A bad motion sample disqualifies the prediction, not the real.
     // Switching to interpolation on every short/long pair could reintroduce
     // a full tick of holding at 55..59 fps even when no extra was needed.
+    if (!dynamic || panel_ != period_) alternating_ = 0;
+    const bool alternating = dynamic && panel_ == period_ && Alternating(span) &&
+                             !backlog && !blocked_ && last_return_ && last_return_ <= 4500000;
+    const bool room = alternating && span < 17000000 &&
+        std::max(now, fifo_free_) + 2 * period_ <= now + 2 * mean_ - span + 2000000;
+    if (room) safe_motion = true;
     bool predict = safe_motion || prefer_real;
     // A previous real-only copy can overlap a fractional interpolation in
     // queue order. Never hand off a new real ahead of that earlier copy.
@@ -423,7 +457,9 @@ class DeckPacer {
 
     // The expected surplus over one tick tells us when the next tick belongs to a
     // generated image. A little tolerance keeps 29.97/30 and 59.94/60 from oscillating.
-    const uint64_t forecast = predict && safe_motion ? Forecast() : mean_;
+    uint64_t ticks = predict && safe_motion ? TickForecast() : 0;
+    if (!ticks && alternating) ticks = room ? 2 * period_ : period_;
+    const uint64_t forecast = ticks ? ticks : (predict && safe_motion ? Forecast() : mean_);
     const uint64_t extra = std::clamp(forecast, period_, 2 * period_) - period_;
     uint64_t next = cursor_ + period_;
     bool align = predict && phase_locked() && mean_ + kTolerance < 2 * period_;
@@ -442,8 +478,14 @@ class DeckPacer {
         hitch = false;
     }
 #endif
-    if (align)
+    if (ticks) {
+      // The current real occupies the first tick. Reserve only the second
+      // when the next interval has room. Never pay back a missed slot.
+      next = now;
+      hitch = false;
+    } else if (align) {
       next = phase_.Align(next, period_);
+    }
     // Keep the decision independent of changes in GPU time. At a fractional
     // ratio even a small cost change could swap two fills for two empty slots.
     if (next + kTolerance >= now + extra) {
@@ -587,6 +629,7 @@ class DeckPacer {
   // the driver return. Three breaches of the two-tick budget warrant a pause.
   void Returned(uint64_t issue, uint64_t returned) {
     if (mode_ != Mode::kFill || returned <= issue || returned < retry_) return;
+    last_return_ = returned - issue;
     if (returned - issue <= 2 * period_ + 4000000) blocked_ = 0;
     else if (++blocked_ >= 3) Pause(returned, Pressure::kDisplay);
   }
@@ -743,6 +786,67 @@ class DeckPacer {
     return uint64_t(int64_t(mean_) + std::clamp<int64_t>(correction, -4000000, 4000000));
   }
 
+  // A game running at a fraction of the panel rate can arrive at
+  // alternating one- and two-refresh intervals. Keep two 64-bit windows
+  // in a bit mask. An off-grid interval immediately invalidates this clock.
+  void RecordTicks(uint64_t elapsed, bool enabled) {
+    const bool two = elapsed > period_ + period_ / 2;
+    const uint64_t expected = (1 + unsigned(two)) * period_;
+    if (!enabled || !Usable(elapsed) ||
+        std::max(expected, elapsed) - std::min(expected, elapsed) > 2400000) {
+      older_ticks_ = tick_history_ = tick_count_ = 0;
+      return;
+    }
+    older_ticks_ = older_ticks_ << 1 | (tick_history_ >> 63);
+    tick_history_ = tick_history_ << 1 | uint64_t(two);
+    tick_count_ = std::min(128u, tick_count_ + 1);
+  }
+
+  bool MixedTicks() const {
+    if (tick_count_ < 8) return false;
+    const int slow = std::popcount(tick_history_ & 255u);
+    // A 14/35 ms cadence resembles one/two ticks individually but drifts
+    // by 4 ms every eight frames. Do not run a faster clock than the panel.
+    const uint64_t expected = (8 + slow) * period_;
+    return slow <= 6 && std::max(sum_, expected) - std::min(sum_, expected) <= 2400000 &&
+           (slow >= 2 || (tick_count_ >= 10 && slow && std::popcount(tick_history_ & 1023u) >= 2));
+  }
+
+  // Find an earlier sequence ending in the same pattern. Only predict
+  // a slot after at least four matching intervals of both lengths.
+  uint64_t TickForecast() const {
+    if (!MixedTicks()) return 0;
+    unsigned best = 3;
+    uint64_t forecast = 0;
+    for (unsigned shift = 2; shift < 64 && shift + best < tick_count_ && best < 64; ++shift) {
+      const uint64_t diff = tick_history_ ^ ((tick_history_ >> shift) | (older_ticks_ << (64 - shift)));
+      const unsigned match = std::min(tick_count_ - shift, unsigned(std::countr_zero(diff)));
+      if (match <= best) continue;
+      const uint64_t mask = UINT64_MAX >> (64 - match);
+      if (!(tick_history_ & mask) || !(~tick_history_ & mask)) continue;
+      best = match;
+      forecast = ((tick_history_ >> (shift - 1)) & 1) ? 2 * period_ : period_;
+    }
+    return forecast;
+  }
+
+  // A game can alternate off the panel grid, e.g. 13/37 ms. In that
+  // case there is room AFTER the short arrival, not the long one.
+  // Count consecutive transitions and reject a single catch-up burst.
+  bool Alternating(uint64_t span) {
+    const auto fast = [](uint64_t dt) { return dt >= 10000000 && dt < 17000000; };
+    const auto slow = [](uint64_t dt) { return dt >= 33000000 && dt <= 42500000; };
+    const auto prior = Recent(2);
+    const bool matched = span == Recent(1) &&
+        ((fast(span) && slow(prior)) || (slow(span) && fast(prior)));
+    alternating_ = matched ? std::min(40u, alternating_ + 1) : 0;
+    if (alternating_ < 40 || mean_ < 24750000 || mean_ > 27000000) return false;
+    for (size_t i = 1; i <= intervals_.size(); i += 2) {
+      if (std::abs(int64_t(Recent(i) + Recent(i + 1)) - int64_t(2 * mean_)) > 3500000) return false;
+    }
+    return true;
+  }
+
   static bool Usable(uint64_t dt) { return dt >= 13500000 && dt <= 40000000; }
 
   void Pause(uint64_t now, Pressure cause, bool mild = false) {
@@ -782,7 +886,8 @@ class DeckPacer {
   Mode Change(Mode next) {
     if (next != mode_) {
       mode_ = next;
-      issued_ = cursor_ = last_fill_ = fifo_free_ = 0;
+      alternating_ = 0;
+      issued_ = cursor_ = last_fill_ = fifo_free_ = last_return_ = 0;
       ResetPhase();
       drain_ = false;
       streak_ = 0;
@@ -797,9 +902,11 @@ class DeckPacer {
   Pressure pressure_ = Pressure::kNone;
   std::array<uint64_t, 8> intervals_{};
   size_t index_ = 0, count_ = 0;
+  uint64_t older_ticks_ = 0, tick_history_ = 0;
+  unsigned tick_count_ = 0, alternating_ = 0;
   uint64_t last_ = 0, sum_ = 0, mean_ = 0, period_ = 0;
   uint64_t issued_ = 0, cursor_ = 0, last_fill_ = 0, cost_ = kInitialCostNs;
-  uint64_t panel_ = 0, fifo_free_ = 0;
+  uint64_t panel_ = 0, fifo_free_ = 0, last_return_ = 0;
   std::array<uint64_t, 6> slack_{};
   size_t slack_index_ = 0;
   uint64_t advance_ = 0;

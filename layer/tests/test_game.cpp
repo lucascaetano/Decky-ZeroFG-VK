@@ -99,6 +99,9 @@ int main(int argc, char** argv) {
   bool motion_test = false;
   bool hitches = false;
   bool vary = false;
+#ifndef ZFGL_ON_DEVICE
+  bool ticks = false, alternate = false;
+#endif
   uint64_t ramp = 0;
 #ifdef ZFGL_ON_DEVICE
   bool no_catch_up = true;
@@ -125,6 +128,10 @@ int main(int argc, char** argv) {
     else if (arg == "--motion-test") motion_test = true;
     else if (arg == "--hitches") hitches = true;
     else if (arg == "--vary") vary = true;
+#ifndef ZFGL_ON_DEVICE
+    else if (arg == "--ticks") ticks = true;
+    else if (arg == "--alternate") alternate = true;
+#endif
     else if (arg == "--no-catch-up") no_catch_up = true;
     else if (arg == "--present-id") use_present_id = true;
     else if (arg == "--present-id2") use_present_id2 = true;
@@ -135,6 +142,10 @@ int main(int argc, char** argv) {
   if (vary) {
     for (int rate : rates) if (rate <= 0) return fprintf(stderr, "--vary needs positive rates\n"), 2;
   }
+#ifndef ZFGL_ON_DEVICE
+  if ((ticks || alternate) && (vary || hitches || rates.size() != 1 ||
+      rates[0] < 30 || rates[0] > 60 || (alternate && (ticks || rates[0] != 40)))) return 2;
+#endif
 
   void* library = dlopen("libvulkan.so.1", RTLD_NOW);
   if (!library) return fprintf(stderr, "%s\n", dlerror()), 2;
@@ -394,6 +405,15 @@ int main(int argc, char** argv) {
       // so the next pair has its normal span instead of a catch-up burst.
       if (hitches && frame && frame % 60 == 0) segment_start += 30000000;
       uint64_t tick = segment_start + uint64_t(frame - first_frame) * 1000000000ull / uint64_t(fps);
+#ifndef ZFGL_ON_DEVICE
+      // Same mean as --fps. Reproduce periodic short/long arrivals without
+      // communicating the next frame time to the Vulkan layer.
+      if (ticks) {
+        const auto vsync = (uint64_t(frame) * 60 + fps / 2) / uint64_t(fps);
+        tick = segment_start + vsync * 1000000000ull / 60;
+      }
+      if (alternate && frame % 2) tick -= 12000000;  // 13 ms then 37 ms at 40 fps
+#endif
       if (vary) {
         // Sweep between rates over the first quarter of each segment. Add
         // deterministic, non-accumulating jitter even during the plateaus.

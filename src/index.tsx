@@ -16,6 +16,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { FaForward } from "react-icons/fa";
 
+import { describeDeck, type DeckReading } from "./deckStatus";
 import { copyText } from "./clipboard";
 import { GamesModal } from "./games";
 import { requestResolution, savedResolution } from "./resolution";
@@ -23,14 +24,11 @@ import { t } from "./strings";
 import { available, check, checking, deckBuild, install, setChecking } from "./update";
 import { addWrapper, dropDlo, hasDlo, hasWrapper, removeWrapper, watchLaunchOptions, writeLaunchOptions } from "./launchOptions";
 
-interface LayerStatus {
-  state: "active" | "native" | "passthrough" | "unsupported";
+interface LayerStatus extends DeckReading {
   reason: string;
   fresh: boolean;
   width: number;
   height: number;
-  real_fps: number;
-  shown_fps: number;
   multiplier: number;
   fps_cap: number;
   auto: boolean;
@@ -39,16 +37,12 @@ interface LayerStatus {
   latency_ms: number;
   gpu_ms: number;
   skipped: number;
-  target_fps?: number;
-  deck_mode?: "native" | "fill" | "predict" | "busy" | "slow" | "warming";
-  deck_pressure?: "gpu" | "display" | "image" | "queue" | "";
-  reduced_flow?: boolean;
-  submit_p95_ms?: number;
 }
 
 interface GameSettings {
   enabled: boolean;
   deck_60: boolean;
+  deck_real_cap: 0 | 30 | 40;
   predict_30: boolean;
   auto_upscale: boolean;
   auto: boolean;
@@ -130,14 +124,6 @@ function runningGame(): Game {
   return app ? { id: String(app.appid), name: app.display_name } : { id: null, name: "" };
 }
 
-const pressureHints = {
-  gpu: "deckBusyGpu",
-  display: "deckBusyDisplay",
-  image: "deckBusyImage",
-  queue: "deckBusyQueue",
-  "": "deckBusy",
-} as const;
-
 function describe(state: State, game: Game, unlinked: boolean): { label: string; detail?: string } {
   const { status, settings } = state;
   if (state.error) return { label: t("problem"), detail: state.error };
@@ -147,28 +133,8 @@ function describe(state: State, game: Game, unlinked: boolean): { label: string;
   if (status?.fresh) {
     if (status.state === "unsupported") return { label: t("unsupported"), detail: status.reason };
     const skipped = status.skipped === 1 ? t("skipOne") : t("skipCount", { count: status.skipped });
-    if (status.target_fps && status.deck_mode) {
-      const real = Math.round(status.real_fps);
-      const target = Math.round(status.target_fps);
-      if (status.state === "native") {
-        const hint = status.deck_mode === "busy" ? pressureHints[status.deck_pressure ?? ""] ?? "deckBusy"
-          : status.deck_mode === "slow" ? "deckSlow"
-          : status.deck_mode === "warming" ? "deckWarming" : "deckNative";
-        return { label: t("realOnly", { real }), detail: t(hint, { target }) + watts };
-      }
-      if (status.state === "active") {
-        const ms = status.submit_p95_ms;
-        const delay = ms ? t("deckSubmit", {
-          ms: ms.toLocaleString(undefined, { maximumFractionDigits: ms < 0.1 ? 2 : ms < 10 ? 1 : 0 }),
-        }) : "";
-        const mode = status.deck_mode === "predict" ? "deckPredicting" : "deckStatus";
-        const quality = status.reduced_flow ? t("deckReducedFlow") : "";
-        return {
-          label: t("active", { real, shown: Math.round(status.shown_fps) }),
-          detail: t(mode, { target, skipped }) + quality + delay + watts,
-        };
-      }
-    }
+    const deck = describeDeck(status, t, skipped, watts);
+    if (deck) return deck;
     if (status.state === "native") {
       return { label: t("native", { real: Math.round(status.real_fps) }), detail: t("nativeDetail") + watts };
     }
@@ -528,6 +494,23 @@ function Content() {
               label={t("ownProfile")}
               checked={state.own_profile}
               onChange={(own) => void run(setProfile(game.id as string, game.name, own))}
+            />
+          </PanelSectionRow>
+        )}
+        {game.id && settings.deck_60 && (
+          <PanelSectionRow>
+            <DropdownItem
+              label={t("realCap")}
+              description={t(!state.own_profile ? "realCapProfile" : !settings.enabled ? "realCapDisabled"
+                : settings.deck_real_cap === 30 ? "realCap30" : settings.deck_real_cap === 40 ? "realCap40" : "realCapFreeHint")}
+              rgOptions={[
+                { data: 0, label: t("realCapFree") },
+                { data: 30, label: "30 FPS" },
+                { data: 40, label: "40 FPS" },
+              ]}
+              selectedOption={settings.deck_real_cap ?? 0}
+              disabled={!settings.enabled || !state.own_profile}
+              onChange={(option) => change("deck_real_cap", option.data)}
             />
           </PanelSectionRow>
         )}

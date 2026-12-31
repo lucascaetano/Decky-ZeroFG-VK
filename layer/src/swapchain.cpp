@@ -455,20 +455,8 @@ void Swapchain::Retire() {
 }
 
 void Swapchain::ApplyFpsCap(double cap) {
-  if (cap <= 0) {
-    next_real_ns_ = 0;
-    return;
-  }
-  const uint64_t period = uint64_t(1e9 / cap);
-  const uint64_t now = NowNs();
-  if (next_real_ns_ > now && next_real_ns_ <= now + period) {
-    SleepUntilNs(next_real_ns_);
-    next_real_ns_ += period;
-  } else {
-    // A frame a little late keeps the grid, so the average stays on the cap.
-    const bool on_grid = next_real_ns_ && next_real_ns_ <= now && now - next_real_ns_ < period / 2;
-    next_real_ns_ = on_grid ? next_real_ns_ + period : now + period;
-  }
+  if (const uint64_t deadline = real_clock_.Deadline(cap > 0 ? NowNs() : 0, cap))
+    SleepUntilNs(deadline);
 }
 
 VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
@@ -483,12 +471,16 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
   const bool menu = deck && settings.menu_until_ns > arrived && settings.menu_until_ns - arrived <= 2000000000;
   const bool was_deck = deck_enabled_;
   if (deck != deck_enabled_ || menu != menu_) {
+    // Only offer a recent sample from this swapchain on entry. Forget it
+    // when focus returns, including repeated quick menu opens.
+    if (!menu || deck != was_deck || arrived < gameplay_sample_ns_ ||
+        arrived - gameplay_sample_ns_ > 1500000000ull) gameplay_sample_ns_ = 0;
     menu_ = menu;
     Flush();
     ForgetPair();
     deck_enabled_ = deck;
     play_ = {};
-    next_real_ns_ = 0;
+    if (deck != was_deck || !settings.deck_real_cap) real_clock_ = {};
     pair_skipped_ = 0;
     tuner_ = {};
     std::lock_guard<std::mutex> lock(pace_mutex_);
@@ -509,7 +501,9 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
     std::lock_guard lock(pace_mutex_);
     cadence_.State(arrived, true, false, false);
     settings.multiplier = 1;
-    settings.fps_cap = 0;
+    // Steam focus suspends only generation. Keep the requested game
+    // ceiling so opening the panel cannot cause a burst of real frames.
+    settings.fps_cap = settings.deck_real_cap;
   } else if (deck) {
     // Follow Gamescope, without injecting random probe delays into the game. Start
     // natively and defer engine allocation until the game actually needs a fill.
@@ -537,7 +531,7 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
                (preparing_small_ && deck_.pressure() == DeckPacer::Pressure::kGpu));
     settings.automatic = true;
     settings.multiplier = mode == DeckPacer::Mode::kFill ? 2 : 1;
-    settings.fps_cap = DeckPacer::Target(settings.refresh_hz);
+    settings.fps_cap = settings.deck_real_cap ? settings.deck_real_cap : DeckPacer::Target(settings.refresh_hz);
   } else if (wanted && settings.Active()) {
     settings.refresh_hz = Refresh(settings, arrived);
     if (automatic) {
@@ -568,9 +562,9 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
   // Limit a fast game *after* handing its current frame to the driver. The next
   // simulation step can sample newer input. Slow games keep their full real rate.
   if (deck && result >= 0 && (native || generate)) {
-    // The 60 Hz fill clock already accounts for the game's shorter intervals.
-    // Waiting again here delays the next input sample on a catch-up frame.
-    ApplyFpsCap(generate && pace_fills ? 0 : settings.fps_cap);
+    // Free mode avoids double pacing. An explicit real cap must also
+    // operate while filling, or the game will oscillate between rates.
+    ApplyFpsCap(generate && pace_fills && !settings.deck_real_cap ? 0 : settings.fps_cap);
     layer_delays_.Add(NowNs() - arrived);
   }
   if (automatic && !probing_ && (generate || native) &&
@@ -1277,6 +1271,7 @@ void Swapchain::ReportStatus(const Settings& settings, uint64_t now, const char*
   const uint64_t since = stats_since_ns_;
   stats_since_ns_ = now;
   if (!since || now - since > 10 * kStatusNs || yielded_) {
+    gameplay_sample_ns_ = 0;
     play_ = {};
     if (deck_enabled_) {
       std::lock_guard<std::mutex> lock(pace_mutex_);
@@ -1361,6 +1356,15 @@ void Swapchain::ReportStatus(const Settings& settings, uint64_t now, const char*
       status.repeat_gpu = samples_.repeat_gpu.TakeP95Ms();
       status.menu = menu_;
       status.cadence = cadence_.Take();
+      if (menu_ && gameplay_sample_ns_) {
+        status.before_menu_real = gameplay_real_;
+        status.before_menu_shown = gameplay_shown_;
+      } else if (!menu_ && !status.cadence.menu_ms && status.cadence.game_ms >= 900 &&
+                 status.cadence.game_ms <= 1100 && (active || !strcmp(state, "native"))) {
+        gameplay_sample_ns_ = now;
+        gameplay_real_ = status.real_fps;
+        gameplay_shown_ = status.shown_fps;
+      }
       status.late_pairs = std::exchange(samples_.next.late.pairs, 0);
       status.late_waits = std::exchange(samples_.next.late.waits, 0);
       status.late_submit = samples_.next.late.submit.TakeP95Ms();

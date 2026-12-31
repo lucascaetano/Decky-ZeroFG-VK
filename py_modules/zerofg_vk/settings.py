@@ -15,6 +15,7 @@ DEFAULTS = {
     "multiplier": 2,
     "fps_cap": 0,  # cap on the frames the game renders, 0 = none
     "deck_60": True,  # prefer real frames, interpolate only the missing ticks up to 60
+    "deck_real_cap": 0,  # exposed as off without a profile, persisted only for individual games
     "predict_30": True,  # keep the existing profile key for real-first scheduling from 30 to 59 fps
     "auto_upscale": False,  # opt in to Gamescope's FSR for sub-native game surfaces
     "refresh_hz": 0,  # 0 = read from gamescope
@@ -34,6 +35,10 @@ def clean_value(key, value):
     """The value as the type its key has, or ValueError."""
     if key not in DEFAULTS:
         raise ValueError(f"unknown setting {key!r}")
+    if key == "deck_real_cap":
+        if type(value) is not int or value not in (0, 30, 40):
+            raise ValueError("deck_real_cap must be 0, 30 or 40")
+        return value
     if isinstance(DEFAULTS[key], bool):
         if not isinstance(value, bool):
             raise ValueError(f"{key} is on or off")
@@ -67,6 +72,8 @@ class Settings:
             return
         default = data.get("default")
         self.default = self._clean(default, DEFAULTS)
+        # A stray global cap must never propagate to games or new profiles.
+        self.default["deck_real_cap"] = 0
         if isinstance(default, dict) and "auto" not in default:
             # From before the automatic mode: what the user picked goes on.
             self.default["auto"] = False
@@ -98,7 +105,8 @@ class Settings:
         return result
 
     def save(self):
-        write_text(self.path, json.dumps({"default": self.default, "games": self.games}, indent=2, ensure_ascii=False) + "\n")
+        common = {key: value for key, value in self.default.items() if key != "deck_real_cap"}
+        write_text(self.path, json.dumps({"default": common, "games": self.games}, indent=2, ensure_ascii=False) + "\n")
 
     def for_game(self, appid):
         """The settings a game runs with: its profile's, or everybody's."""
@@ -108,6 +116,8 @@ class Settings:
         """Changes a game's profile when it has one (or is given), else the settings of every game."""
         value = clean_value(key, value)
         target = self.games.get(str(appid)) if appid is not None else None
+        if key == "deck_real_cap" and target is None:
+            raise ValueError("deck_real_cap requires a game profile")
         (self.default if target is None else target)[key] = value
         self.save()
 
@@ -126,6 +136,8 @@ def render(values):
     for key in DEFAULTS:
         if key == "auto_upscale":
             continue  # controller only, never part of the layer or launch wrapper config
+        if key == "deck_real_cap" and "name" not in values:
+            continue  # only profiles have a name, including profiles with an empty title
         if key == "refresh_hz" and not values[key]:
             continue  # the layer then uses the one the plugin reads from gamescope
         lines.append(f"{key}={int(values[key])}")
