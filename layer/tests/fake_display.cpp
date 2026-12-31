@@ -204,11 +204,18 @@ static const uint64_t kTail = [] {
   const char* value = getenv("ZEROFG_FAKE_FENCE_MS");
   return value ? uint64_t(std::clamp(atoi(value), 0, 60)) * 1000000 : 0;
 }();
+static const bool kTailBurst = getenv("ZEROFG_FAKE_FENCE_BURST") != nullptr;
 
 VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo* info, VkFence fence) {
   if (fence) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    g_notify[fence] = Now() + kTail;
+    // Every 23rd layer submission finishes just after the next 30 fps
+    // arrival. Leave the game's own TRANSFER wait and all GPU times alone.
+    static unsigned layer_submits = 0;
+    const bool burst = kTailBurst && count == 1 && info->waitSemaphoreCount &&
+                       info->pWaitDstStageMask[0] == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT &&
+                       ++layer_submits % 23 == 0;
+    g_notify[fence] = Now() + kTail + (burst ? 9000000 : 0);
   }
   return PFN_vkQueueSubmit(g_gdpa(g_device, "vkQueueSubmit"))(queue, count, info, fence);
 }

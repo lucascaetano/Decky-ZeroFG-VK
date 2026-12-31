@@ -736,15 +736,24 @@ VkResult Swapchain::TryAcquire(VkSemaphore semaphore, uint32_t* index, bool wait
 zerofg::InlinePacer::Plan Swapchain::PlanPair(const Settings& settings, uint64_t now, uint64_t period, Job& job,
                                            bool& direct, bool& idle) {
   if (settings.deck_60) {
-    bool single_real;
+    bool single_real, single_fill;
     {
       std::lock_guard<std::mutex> lock(job_mutex_);
       idle = pending_ == 0;
       single_real = pending_ == 1 && !pending_fills_;
+      single_fill = pending_ == 1 && pending_fills_ == 1;
     }
     std::lock_guard<std::mutex> lock(pace_mutex_);
     deck_.BeginPlan();
-    auto times = deck_.Schedule(now, have_previous_, !idle, settings.predict_30 && engine_->CanPredict(), single_real);
+    const bool real_first = settings.predict_30 && engine_->CanPredict();
+    auto times = deck_.Schedule(now, have_previous_, !idle, real_first, single_real);
+    // A late prediction can still be in the presenter at the next real.
+    // Preserve that order without putting a second CPU fence wait in front
+    // of the real. Only a real-only decision with no planned hold qualifies.
+    job.ordered_real = single_fill && real_first && settings.deck_real_cap &&
+                       settings.refresh_hz >= 59 && settings.refresh_hz <= 60 &&
+                       !times.direct && !times.generated_ns && times.real_ns <= now;
+    if (job.ordered_real) times.real_ns = now;  // due on arrival, still subject to FIFO
     return_advance_ns_ = times.advance;
     if (times.ahead > 0 && idle && budget_.Probe()) {
       // Schedule has consumed this slot. Keep the immediate, fenced real
@@ -1023,7 +1032,7 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
   }
   const VkResult result = enqueue(submit, slot.fence);
   if (result != VK_SUCCESS) return failed(result);
-  slot.fence_owner = job.count ? FenceOwner::kWorker : FenceOwner::kGame;
+  slot.fence_owner = job.count && !job.ordered_real ? FenceOwner::kWorker : FenceOwner::kGame;
   next_slot_ = (next_slot_ + 1) % slots;
   have_previous_ = true;
 #ifdef ZFGL_DUMP
@@ -1464,6 +1473,13 @@ void Swapchain::FenceLoop() {
       job = submitted_.front();
       submitted_.pop_front();
     }
+    if (job.ordered_real) {
+      // The previous job has reached ready_ or retired. PresentLoop is FIFO.
+      // As for a direct real, the copy submission already waits on the game
+      // and signals this image's present_ready. The game owns the slot fence.
+      release(job);
+      continue;
+    }
     // Before the present, and with no lock held: a present that waited for the GPU with the queue locked could deadlock with a
     // game whose next submission is what the GPU is waiting for.
     // A cold shader compile can last longer than a timeout. Never read back or
@@ -1654,7 +1670,7 @@ uint64_t Swapchain::PresentJob(const Job& job) {
         // Include the zero holds too. Comparing p95s from different
         // populations overstates holding on fractional real-first runs.
         hold_delays_.Add(job.done_ns ? started - job.done_ns : 0);
-        deck_.Returned(job.issue_ns, ended);
+        deck_.Returned(job.issue_ns, ended, job.ordered_real);
         sequence_.Sent(job.issue_ns, started, samples_.next);
       } else if (job.ahead > 0 && !output.repeated) {
         samples_.rgba += output.direct_rgba;

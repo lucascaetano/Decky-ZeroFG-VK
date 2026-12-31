@@ -100,7 +100,7 @@ static void TestFixedCaps() {
     }
     EXPECT(extras == 40, "unstable prediction count under the 40 fps cap");
   }
-  for (unsigned rate : {27, 28, 29, 30, 33, 35, 38, 40}) {
+  for (unsigned rate : {25, 26, 27, 28, 29, 30, 33, 35, 38, 40}) {
     DeckPacer p;
     int fills = 0;
     uint64_t now = 1000 * ms;
@@ -121,6 +121,32 @@ static void TestFixedCaps() {
     now += 75 * ms;
     p.Observe(now, 60, true, 30);
     EXPECT(!p.Schedule(now, true, false, true).ahead, "predicted across a load");
+  }
+  // A dip through 26 fps followed by a slightly longer interval must
+  // not keep the real waiting for interpolation. Still reject an unsafe
+  // motion pair, and leave the genuinely slow mode alone.
+  for (unsigned cap : {30u, 40u}) {
+    DeckPacer p;
+    uint64_t now = 1000 * ms;
+    for (int i = 0; i < 80; ++i) {
+      const auto span = (i < 16 ? 33 : i == 50 ? 41 : 39) * ms;
+      now += span;
+      if (p.Observe(now, 60, true, cap) != Mode::kFill) continue;
+      auto plan = p.Schedule(now, true, false, true);
+      if (i >= 25) {
+        EXPECT(plan.real_ns == now, "deferred real during dip, cap %u", cap);
+        if (i == 50) EXPECT(!plan.generated_ns, "extrapolated past 40 ms");
+        else EXPECT(plan.ahead > 0 && plan.ahead <= .5f, "lost safe dip prediction");
+      }
+      p.Submitted(now);
+      p.Returned(now, now + 300000);
+      if (plan.ahead) {
+        p.Complete(now, now + 27 * ms, 1300000);
+        p.Submitted(now + 27 * ms);
+      }
+    }
+    for (int i = 0; i < 10; ++i) p.Observe(now += 46 * ms, 60, true, cap);
+    EXPECT(p.mode() == Mode::kSlow, "slow cutoff bypassed");
   }
   for (bool aligned : {false, true}) {
     DeckPacer p;
@@ -152,6 +178,45 @@ static void TestFixedCaps() {
          q.Choose(false, true, false, 25 * ms, 12 * ms, 170 * ms) == 4 &&
          q.Choose(false, false, false, 25 * ms, 12 * ms, 170 * ms, true) == 4 &&
          q.Choose(false, true, false, 25 * ms, 12 * ms, 500 * ms, true) == 4, "wrong fixed GPU budget");
+}
+
+static void TestOrderedHandoff() {
+  // Two 25 ms legs. The first prediction finishes just after the second
+  // real arrives. Only a recent, bounded hold with phase feedback permits
+  // the following fill. An unrelated driver wait must not buy more room.
+  const auto following = [](bool feedback, bool ordered, uint64_t tail) {
+    DeckPacer p;
+    uint64_t now = 1000000000;
+    for (int i = 0; i < 90; ++i) {
+      now += 25000000;
+      if (feedback && i % 2 == 0) p.Presented(now - 9000000, now - 3000000);
+      if (p.Observe(now, 60, true, 40) != DeckPacer::Mode::kFill) continue;
+      auto first = p.Schedule(now, true, false, true);
+      if (i < 40 || !first.ahead) continue;
+      p.Submitted(now);
+      p.Returned(now, now + 200000);
+      // Keep the confirmation grid alive during both legs. Even arrivals
+      // are 3 ms after a tick and odd arrivals are half a tick later.
+      if (feedback) p.Presented(now, now + (i % 2 ? 5333333 : 13666667));
+      p.Observe(now + 25000000, 60, true, 40);
+      auto second = p.Schedule(now + 25000000, true, true, true);
+      EXPECT(!second.generated_ns && !second.direct, "overtook an outstanding prediction");
+      p.Complete(now, now + tail, 1300000);
+      p.Submitted(now + tail);
+      p.Submitted(now + tail + 100000);
+      p.Returned(now + 25000000, now + tail + 200000, ordered);
+      p.Observe(now + 50000000, 60, true, 40);
+      EXPECT(p.phase_locked() == feedback, "unexpected display phase in ordered handoff");
+      return p.Schedule(now + 50000000, true, false, true).ahead > 0;
+    }
+    EXPECT(false, "missing 40 fps pair");
+    return false;
+  };
+  EXPECT(following(true, true, 27500000), "charged the previous short handoff to a new pair");
+  EXPECT(!following(true, false, 27500000), "ignored an unrelated slow real");
+  EXPECT(!following(false, true, 27500000), "extended FIFO margin without display phase");
+  EXPECT(!following(true, true, 29200000), "extended FIFO margin beyond a quarter tick");
+  EXPECT(!following(true, true, 31000000), "continued to fill behind a long handoff");
 }
 
 static void TestFractionalArrivals() {
@@ -1421,6 +1486,7 @@ static void TestDeckBudget() {
 int main() {
   TestRealFrameClock();
   TestFixedCaps();
+  TestOrderedHandoff();
   TestFractionalArrivals();
   TestDeck13();
   TestDeckTiming();

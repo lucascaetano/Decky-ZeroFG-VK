@@ -44,10 +44,14 @@ def trace(folder, cap):
     tail = ticks[len(ticks) // 3:]
     if any(b <= a for a, b in zip(tail, tail[1:])):
         raise ValueError("invalid simulated FIFO order")
+    overlaps = [after[0] - after[4] for before, after in zip(rows, rows[1:])
+                if start <= after[0] < end and before[6] and not before[2]
+                and after[2] and after[4] < before[5]]
     return dict(real=len(lags), predicted=predicted, interpolated=len(kept) - len(lags) - predicted,
                 driver=len(kept), over25=sum(t > 25 for t in gaps), over33=sum(t > 100 / 3 for t in gaps),
                 max_ms=round(max(gaps), 3), rms_ms=round(math.sqrt(statistics.mean((t - 1000 / 60)**2 for t in gaps)), 3),
                 low1_fps=low(100), low01_fps=low(1000), submit_p95_ms=round(lags[math.ceil(.95 * len(lags)) - 1], 3),
+                overlaps=len(overlaps), overlap_submit_ms=round(statistics.median(overlaps) * 1e-6, 3) if overlaps else None,
                 final_phase_locked=int(state["phase_locked"]), final_gpu_p95_ms=state["generation_p95_ms"],
                 final_repeats=state["repeated_frames"], sim_fifo_occupied=len(tail) or None,
                 sim_fifo_cycles=tail[-1] - tail[0] + 1 if tail else None)
@@ -74,7 +78,8 @@ def production(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kind", choices=["trace", "production"])
-    parser.add_argument("--cap", choices=(30, 40), type=int, help="summarize one cap in trace mode")
+    parser.add_argument("--cap", choices=("30", "40", "tail-30", "tail-40", "burst-30", "dip-26"),
+                        help="suffix of one deck-cap-* case in trace mode")
     parser.add_argument("entries", nargs="+", help="VERSION:RUN:DIR for traces, VERSION:JSON for production, in order")
     args = parser.parse_args()
     writer = None

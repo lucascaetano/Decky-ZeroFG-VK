@@ -61,6 +61,22 @@ CASES = [
        {"deck_60": 1, "predict_30": 1, "deck_real_cap": limit, "fps_cap": 24},
        {"ratio": 60 / limit, "target": 60, "fps": limit, "frames": limit * 8, "display": True,
         "mode": "predict", "least": 0.95}) for limit in (30, 40)),
+    # A short GPU pass can finish behind other work. 27 ms crosses the
+    # next 40 fps real, but remains well inside the two-refresh stall guard.
+    *((f"deck-cap-tail-{limit}", ["--fps", "0", "--present-id2"],
+       {"deck_60": 1, "predict_30": 1, "deck_real_cap": limit},
+       {"ratio": 60 / limit, "target": 60, "fps": limit, "frames": limit * 8, "display": True,
+        "mode": "predict", "least": 0.95, "tail_ms": 27}) for limit in (30, 40)),
+    ("deck-cap-burst-30", ["--fps", "0", "--present-id2"],
+     {"deck_60": 1, "predict_30": 1, "deck_real_cap": 30},
+     {"ratio": 2, "target": 60, "fps": 30, "frames": 240, "display": True,
+      "mode": "predict", "tail_ms": 27, "tail_burst": True, "least": 0.92}),
+    # No second extra to make up for missing inputs. With a source below
+    # the cap, 26+26 is the physical ceiling even on a 60 Hz display.
+    ("deck-cap-dip-26", ["--fps", "26", "--present-id2"],
+     {"deck_60": 1, "predict_30": 1, "deck_real_cap": 30},
+     {"ratio": 2, "target": 60, "fps": 26, "frames": 208, "display": True,
+      "mode": "predict", "tail_ms": 27, "least": 0.93, "output": 52}),
     ("deck-44-lcd", ["--fps", "44", "--present-id"], {"deck_60": 1, "predict_30": 1},
      {"ratio": 60 / 44, "target": 60, "fps": 44, "frames": 264, "display": True, "tail_ms": 19, "mode": "predict"}),
     ("deck-60-slot", ["--fps", "44", "--present-id"], {"deck_60": 1, "predict_30": 1},
@@ -494,6 +510,24 @@ def check_display(folder):
     return len(tail) / (tail[-1] - tail[0] + 1)
 
 
+def check_overlap(folder, minimum):
+    """The next real can arrive before the previous prediction finishes."""
+    with open(folder / "presents.csv", newline="") as file:
+        rows = [list(map(int, row)) for row in csv.reader(file)]
+    overlaps = []
+    for before, after in zip(rows, rows[1:]):
+        if before[2] or not before[6] or not after[2] or after[4] >= before[5]:
+            continue
+        if after[0] < before[3]:
+            return "real overtook the previous prediction"
+        if not after[5] and after[1] == after[4]:
+            overlaps.append(after[0] - before[3])
+    if len(overlaps) < minimum:
+        return f"only {len(overlaps)} ordered real handoffs across outstanding predictions"
+    if statistics.median(overlaps) > 2_000_000:
+        return "delayed the real after the older prediction returned"
+
+
 def summary(output):
     """The output with each kind of validation message once."""
     lines, seen = [], Counter()
@@ -598,6 +632,8 @@ def run(case, args, game):
             env["ZEROFG_FAKE_LOST"] = str(expect["lost"])
         if expect.get("tail_ms"):
             env["ZEROFG_FAKE_FENCE_MS"] = str(expect["tail_ms"])
+        if expect.get("tail_burst"):
+            env["ZEROFG_FAKE_FENCE_BURST"] = "1"
         if expect.get("block"):
             env["ZEROFG_FAKE_BLOCK"] = "1"
         if expect.get("slot"):
@@ -706,6 +742,9 @@ def run(case, args, game):
                     note += f", real submit p50 {timing['p50']:.1f} ms, p95 {timing['p95']:.1f} ms"
                     if timing["rates"]:
                         note += ", segments " + " ".join(timing["rates"])
+                if expect.get("tail_burst") or name == "deck-cap-tail-40":
+                    if problem := check_overlap(folder, 3 if expect.get("tail_burst") else 40):
+                        problems.append(problem)
                 if status.get("submit_p95_ms", 0) <= 0 or status["multiplier"] != 2:
                     problems.append(f"wrong telemetry: {status}")
                 if status.get("return_p95_ms", 0) < status.get("submit_p95_ms", 0):
@@ -718,7 +757,7 @@ def run(case, args, game):
                 # At 59 fps an entire report may fall between predictions.
                 if expect.get("mode") == "predict" and (not direct or (expect.get("fps", 60) <= 50 and not predictions)):
                     problems.append(f"no real-first activity: {status}")
-                if paced and abs(status["shown_fps"] - expect["target"]) > 4:
+                if paced and abs(status["shown_fps"] - expect.get("output", expect["target"])) > 4:
                     problems.append(f"missed output target: {status}")
                 if (expect.get("display") or "display_hz" in expect) and status.get("display_p95_ms", 0) <= 0:
                     problems.append(f"no presentation feedback: {status}")
@@ -796,7 +835,7 @@ def main():
     parser.add_argument("--icd", default="/usr/share/vulkan/icd.d/lvp_icd.json")
     parser.add_argument("--x11", action="store_true")
     parser.add_argument("--cap-size", choices=["480x270", "1152x720", "1280x800"], default="480x270",
-                        help="scene size for the two real-frame limiter cases only")
+                        help="scene size for deck-cap-* limiter cases only")
     parser.add_argument("--only", choices=["deck", "launcher", *(c[0] for c in CASES)])
     parser.add_argument("--time-scale", type=int, default=1, choices=range(1, 9),
                         help="wall seconds per simulated second on slow Vulkan drivers (test builds only)")

@@ -159,6 +159,17 @@ class DeckReportTest(unittest.TestCase):
             row = summarize_fixed.trace(root, 30)
             self.assertEqual((row["real"], row["predicted"], row["driver"]), (150, 150, 300))
             self.assertEqual((row["over25"], row["low01_fps"]), (0, 60))
+            self.assertEqual((row["overlaps"], row["overlap_submit_ms"]), (0, None))
+            # The real arrived 2 ms before the previous prediction's fence
+            # and was handed to the driver 3 ms after arrival.
+            test_lines = lines.copy()
+            at = 124 * 1_000_000_000 // 60
+            test_lines[123] = f"{at-500000},0,0,{at-450000},{at-33000000},{at-1000000},1,0\n"
+            test_lines[124] = f"{at},{at-3000000},1,{at},{at-3000000},0,0,0\n"
+            (root / "deck-cap-burst-30-presents.csv").write_text("".join(test_lines))
+            (root / "deck-cap-burst-30-status.json").write_text(json.dumps(state))
+            burst = summarize_fixed.trace(root, "burst-30")
+            self.assertEqual((burst["overlaps"], burst["overlap_submit_ms"]), (1, 3.0))
             self.assertIsNone(row["sim_fifo_cycles"])
             (root / "deck-cap-30-display.csv").write_text("100\n101\n103\n104\n106\n107\n")
             row = summarize_fixed.trace(root, 30)

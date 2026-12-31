@@ -1,3 +1,69 @@
+# ZeroFG .16 · resposta do quadro real com geração atrasada
+
+**Pré-lançamento para teste no Steam Deck a 60 Hz.** A referência é a tag `v0.6.0-deck.15` (`248ed80`). O objetivo é manter o quadro real responsivo quando o tempo de conclusão observado pela CPU excede o orçamento entre apresentações. A .16 ainda não foi medida no aparelho. Esta página contém as medições sintéticas. Os arquivos do receptor e os dados de pareamento permanecem fora do repositório.
+
+## O que muda na fila
+
+1. Com Real primeiro e teto de 30 ou 40, um quadro real pode chegar antes do término do extra anterior. Se apenas esse trabalho está pendente e o novo real não precisa de um extra nem de espera programada, o pedido mantém sua posição na fila. O trabalhador libera o real assim que o trabalho anterior já passou para a fila de apresentação. O driver espera o semáforo da cópia, como no caminho direto. O jogo verifica a fence antes de reutilizar os recursos. Os extras continuam aguardando sua própria fence na CPU.
+2. A 40 reais, um atraso curto no segundo real do par pode levar a estimativa de ocupação além do ciclo seguinte. A .16 só ajusta a margem na decisão imediatamente posterior a esse real, com ritmo próximo de 40, fase confirmada e retorno em até 4,5 ms. A tolerância total fica limitada a um quarto de ciclo, cerca de 4,17 ms. A camada mantém as verificações de sobrecarga e a ordem dos envios.
+3. Para quedas a 25–26 reais, a previsão pode continuar até a média de 40 ms com limite fixo. Um par acima de 40 ms continua inelegível para previsão. A 26 reais, o máximo com um extra por par é 52 envios/s. Esse trecho usa extrapolação onde a .15 podia usar interpolação. Conferir contornos, partículas e oclusões no aparelho.
+
+## Comparação controlada
+
+[Dados das execuções Vulkan](validacao/atraso-60-v16.csv). Linux Debian 13 em QEMU/WHPX, 8 CPUs virtuais, Xvfb e Mesa lavapipe 25.0.7, usando a mesma cena e o mesmo monitor sintético dos dois lados. O QEMU registrou avisos de configuração de registrador. A influência nos tempos é desconhecida. Os testes gráficos foram serializados. A GPU é simulada por software, com variação de carga entre rodadas.
+
+O monitor de teste atrasa a notificação de conclusão até pelo menos 27 ms após o envio do trabalho. Em `burst-30`, adiciona 9 ms a cada 23ª submissão elegível da camada com fence. Os comandos Vulkan continuam executando e um trabalho que leve mais tempo ainda precisa terminar. A carga injetada reproduz uma condição de espera possível. As estatísticas agregadas do receptor não permitem reconstruir uma partida. O monitor atribui ciclos FIFO por horário de envio e não mede o que o Gamescope exibiu.
+
+Cada linha usa os envios no intervalo de 2 a 7 segundos simulados a partir da primeira apresentação. Um segundo simulado dura três segundos de relógio na rodada A de 480×270 e quatro nas rodadas B e C de 1280×800. As lacunas incluem o intervalo que termina no primeiro envio do recorte. O p95 mede a entrada do real na camada até a chamada de apresentação ao driver. `overlaps` conta reais que chegaram antes da conclusão da previsão imediatamente anterior. `overlap_submit_ms` é o tempo mediano até o envio desses reais. As colunas `final_*` descrevem a última janela da execução. A ocupação FIFO usa os dois terços finais do rastro.
+
+| Resolução | Limite e cenário | Envios/s .15 → .16 | P95 real em ms .15 → .16 | Lacunas >25 ms | Lacunas >33,33 ms |
+|---|---|---:|---:|---:|---:|
+| 480×270 (A) | 30, espera constante | 59,0 → 59,6 | 0,142 → 0,055 | 151 → 150 | 1 → 1 |
+| 480×270 (A) | 30, picos | 57,4 → 58,0 | 27,049 → 0,160 | 141 → 150 | 10 → 7 |
+| 480×270 (A) | 30, queda para 26 | 51,6 → 52,0 | 27,304 → 0,058 | 130 → 130 | 130 → 0 |
+| 480×270 (A) | 40, espera constante | 50,0 → 59,6 | 27,340 → 2,452 | 98 → 99 | 0 → 0 |
+| 1280×800 (B) | 30, picos | 57,8 → 52,2 | 27,044 → 0,468 | 145 → 151 | 12 → 19 |
+| 1280×800 (B) | 30, queda para 26 | 51,6 → 52,0 | 27,897 → 0,129 | 130 → 130 | 130 → 0 |
+| 1280×800 (B) | 40, espera constante | 50,0 → 59,6 | 28,157 → 3,175 | 98 → 99 | 0 → 0 |
+| 1280×800 (C) | 30, picos | 58,8 → 58,4 | 0,191 → 0,131 | 144 → 150 | 6 → 7 |
+
+**Queda para 26 com teto de 30.** Em 1280×800, ambas enviaram os 130 reais do recorte. A .15 enviou mais 128 interpolações. A .16 enviou 130 previsões. O p95 do tempo de envio do real caiu de 27,897 para 0,129 ms. As 130 lacunas acima de 33,33 ms desapareceram, mas as 130 acima de 25 ms continuaram. O maior intervalo da .16 foi de 28,609 ms.
+
+**Teto de 40.** Na rodada B, a .16 manteve 200 reais e entregou 98 previsões em cinco segundos. A .15 teve os mesmos 200 reais e 50 interpolações. A ocupação do FIFO simulado passou de 259/309 para 313/314. A cadência de envio continuou irregular. O desvio quadrático médio em relação a 16,67 ms aumentou de 10,579 para 11,883 ms. Os 59,6 envios/s da .16 não asseguram 60 imagens distintas por segundo na tela.
+
+**Teto de 30 com picos.** Na rodada B a .16 acionou a proteção de GPU durante a execução (17,76 ms de p95 de geração naquele momento). A taxa caiu para 52,2 envios/s. Na repetição em ordem inversa (C) não houve pausa e a diferença caiu para 0,4 envio/s a favor da .15. Nas duas rodadas os reais que chegaram com previsão pendente ficaram menos tempo na camada. Em C a mediana desses casos passou de 27,037 ms (6 casos) para 3,001 ms (5 casos). A amostra é pequena. O p95 de todos os reais pode nem incluir esses episódios. Não há evidência de ganho consistente de vazão a 30 com picos. Na rodada A a .15 também teve uma pausa de GPU em `tail-30` (35,89 ms). Os p95 finais no CSV cobrem apenas a última janela de cada processo.
+
+## Pacotes e controles
+
+[Resultados dos ZIPs de teste](validacao/producao-60-v16.csv). A biblioteca de produção rodou sem a espera injetada e sem dilatação do tempo. Em 1280×800, o renderizador por software saturou nas seis execuções. A mediana dos p95 de geração variou de 26,85 a 38,93 ms por execução. Ambas as versões pausaram a geração por custo de GPU. Nenhuma das 42 janelas de um segundo atingiu 58 envios úteis/s. A .15 fez 30,86 e 31,27 envios úteis/s nas duas execuções com teto de 30, e a .16 fez 30,85 nas duas. A 40, foram 40,85 e 40,87, respectivamente. Esses valores caracterizam o limite deste ambiente. Os custos e o comportamento do Steam Deck precisam ser medidos nele.
+
+O teste portátil usou `LP_NUM_THREADS=6` e `xvfb-run -a python3 medir.py --limite 30 --size 1280x800 --segundos 10`, substituindo 30 por 40 nos testes correspondentes. A coluna `order` numera as execuções de cada teto na ordem do teste. A sequência foi .15/30, .16/30, .16/40, .15/40, .16/30 e .15/30. Para extrair os dados, use `python3 bench/summarize_fixed.py production 15:arquivo1.json 16:arquivo2.json` com os caminhos em ordem cronológica. No controle portátil de 9 s a 480×270 e teto de 30, a .16 registrou 60,01 envios úteis/s e 6 de 6 janelas com pelo menos 58/s.
+
+- Sem atraso injetado, a biblioteca instrumentada da .16 a 480×270 e escala de tempo 3 enviou 299 quadros em 5 s simulados a 30 e 300 a 40. O ensaio determinístico do agendador conservou os resultados da .15 nas 48 linhas anteriores.
+- Passaram os testes unitários C++, 90 testes Python do plugin, 11 da camada e 26 testes Node, a verificação de tipos e o build. Seis cenários Vulkan passaram com validação de sincronização Khronos, abrangendo atrasos, picos, aquisição, reutilização, perda de previsão e recuperação.
+- O teste de integração do plugin extraído do ZIP cobriu previsão, interpolação, desligamento e limitação. Os arquivos foram conferidos por SHA-256 e o atualizador reconheceu uma resposta simulada para a .16 com o hash real do pacote. A instalação no Steam Deck e o retorno à .15 pelo ZIP ainda precisam de confirmação no aparelho.
+- O teste não inclui uma partida real, troca de resolução no aparelho, menu do Steam, contagem de descartes no Gamescope ou avaliação visual das previsões a 25–26 FPS. Nenhum shader foi alterado.
+
+## Como reproduzir
+
+Compile a biblioteca de teste de cada revisão com as mesmas dependências. Use a cena, o monitor de teste e o executor da .16 em ambas. Passe a cada execução um diretório separado para os rastros. No caso da .15, os testes novos podem retornar falha de propósito ao detectar a espera pela fence ou o modo de interpolação antigo. Confira também o código de saída do processo Vulkan e os dados da cena.
+
+```sh
+for ver in 15 16
+do
+  for caso in burst-30 dip-26 tail-40
+  do
+    xvfb-run -a python3 layer/tests/run.py "v$ver" --x11 --only "deck-cap-$caso" \
+      --time-scale 4 --cap-size 1280x800 --keep "hd$ver"
+  done
+done
+python3 bench/summarize_fixed.py trace --cap burst-30 15:B:hd15 16:B:hd16
+```
+
+Para a rodada A, use `--time-scale 3 --cap-size 480x270` e inclua `tail-30`. A rodada C inverte a ordem das versões para `burst-30`. Para validar a sincronização, use `--validation` seguido do diretório do manifesto Khronos.
+
+**No Steam Deck**, compare primeiro as versões a 1280×800 no mesmo trecho a 30 reais, antes de mudar para 1152×720. Mantenha o limitador do Steam e do jogo desligados, Real primeiro e 60 FPS dinâmicos ligados. Separe as sessões. Além dos FPS úteis, compare as lacunas, as pausas, a qualidade dos movimentos e as distribuições do tempo de envio do real. O receptor mede janelas amostradas. Para confirmar a exibição de cada extra e a latência do botão até a tela ainda é necessária medição externa.
+
 # ZeroFG .15 · limites de 30 e 40 reais a 60 Hz
 
 **Versão candidata a teste no aparelho.** Comparei a tag `v0.6.0-deck.14` (`83dcea4`) com a .15 nas mesmas cenas. O [plano de otimização](PLANO-0.6.0-deck.15.md) registra a auditoria, as referências e as decisões sobre fila e latência. O receptor local tinha zero amostras. Não havia uma captura do Trails para analisar. Nenhuma medição abaixo vem de um Steam Deck.

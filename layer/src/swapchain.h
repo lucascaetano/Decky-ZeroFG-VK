@@ -90,8 +90,8 @@ class Swapchain {
     VkImage image = VK_NULL_HANDLE;
     VkSemaphore present_ready = VK_NULL_HANDLE;  // reused only once the image is acquired again
   };
-  // Only the game thread changes this. Direct copies and cancelled predictions
-  // have no worker to observe their fence before the slot is reused.
+  // Only the game thread changes this. The game checks the fence on reuse
+  // for direct/ordered copies and cancelled predictions.
   enum class FenceOwner { kNone, kGame, kWorker };
   struct Slot {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -112,6 +112,7 @@ class Swapchain {
     VkFence fence = VK_NULL_HANDLE;
     VkQueryPool timestamps = VK_NULL_HANDLE;
     bool fills = false, reduced_flow = false, short_search = false;
+    bool ordered_real = false;  // copy only, queued behind a single older fill
     zerofg::DeckSearch search;
     bool stable = false;
     uint64_t span_ns = 0;

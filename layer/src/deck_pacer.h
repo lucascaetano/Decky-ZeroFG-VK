@@ -445,10 +445,11 @@ class DeckPacer {
     const uint64_t previous = issued_;
     issued_ = now;
     const bool dynamic = allow_prediction && period_ <= 17000000;
-    // At a 30 fps ceiling, 27 fps can still supply a safe pair. Avoid
-    // switching to interpolation and holding the real on a mild dip.
+    // Stay real-first down to 25 fps on a fixed profile. An interpolation
+    // would also defer the real until the end of a potentially long queue.
+    // The per-pair Usable() guard still rejects any input over 40 ms.
     const bool fixed = dynamic && cap_ && fixed_samples_ >= 3;
-    const uint64_t slow_limit = fixed ? 38000000u : predicting_ ? 36500000u : 35000000u;
+    const uint64_t slow_limit = fixed ? 40000000u : predicting_ ? 36500000u : 35000000u;
     const bool prefer_real = dynamic && mean_ <= slow_limit;
     if (!have_previous || !previous || now <= previous || now - previous > kMaxPairNs) {
       alternating_ = 0;
@@ -614,7 +615,15 @@ class DeckPacer {
       // Consume this clock slot either way. Never repay a dropped prediction.
       const uint64_t after_real = std::max(now, fifo_free_) + panel_;
       const uint64_t next_input = now + std::clamp(forecast, period_, 2 * period_);
-      const uint64_t margin = panel_ == period_ && mean_ > period_ + 2000000 && !phase_locked() ? 1000000 : 2000000;
+      uint64_t margin = panel_ == period_ && mean_ > period_ + 2000000 && !phase_locked() ? 1000000 : 2000000;
+      // The second real of a 3:2 pair may have entered while the first
+      // prediction was still being retired. Its ordered handoff can shift
+      // the FIFO estimate across the following pair boundary. Absorb at
+      // most 1/4 tick in total, only for a short, observed handoff and a
+      // locked display. Never move the real clock or forgive a drain.
+      if (fractional && phase_locked() && !blocked_ && ordered_issue_ == previous &&
+          last_return_ && last_return_ <= 4500000)
+        margin = std::min(period_ / 4, margin + last_return_);
       if (std::max(after_real, now + delay) > next_input + margin)
         return {0, now, true, 0, true};
       // When the game needs nearly every other tick, the prediction shares
@@ -716,9 +725,10 @@ class DeckPacer {
   // Presentation can block in a compositor or external limiter even when GPU
   // completion is fast and present_wait is unavailable. Time real jobs through
   // the driver return. Three breaches of the two-tick budget warrant a pause.
-  void Returned(uint64_t issue, uint64_t returned) {
+  void Returned(uint64_t issue, uint64_t returned, bool ordered = false) {
     if (mode_ != Mode::kFill || returned <= issue || returned < retry_) return;
     last_return_ = returned - issue;
+    ordered_issue_ = ordered ? issue : 0;
     if (returned - issue <= 2 * period_ + 4000000) blocked_ = 0;
     else if (++blocked_ >= 3) Pause(returned, Pressure::kDisplay);
   }
@@ -998,7 +1008,7 @@ class DeckPacer {
   uint64_t older_ticks_ = 0, tick_history_ = 0;
   unsigned tick_count_ = 0, alternating_ = 0;
   uint64_t last_ = 0, sum_ = 0, mean_ = 0, period_ = 0;
-  uint64_t issued_ = 0, cursor_ = 0, last_fill_ = 0, cost_ = kInitialCostNs;
+  uint64_t issued_ = 0, ordered_issue_ = 0, cursor_ = 0, last_fill_ = 0, cost_ = kInitialCostNs;
   uint64_t panel_ = 0, fifo_free_ = 0, last_return_ = 0;
   std::array<uint64_t, 6> slack_{};
   size_t slack_index_ = 0;
