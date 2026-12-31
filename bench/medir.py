@@ -19,12 +19,48 @@ LAYER = "VK_LAYER_ZEROFG_frame_generation_decktest"
 VARIABLE_RATES = (37, 44, 52, 34, 30, 47, 55, 59, 60, 39, 30, 41)
 
 
+def cadence(samples):
+    rows = [s["cadence"] for s in samples if s.get("cadence", {}).get("game_ms")]
+    if not rows:
+        return None
+    def total(key):
+        return sum(r.get(key, 0) for r in rows)
+
+    def peak(key):
+        return max((r[key] for r in rows if r.get(key)), default=None)
+
+    eligible = [r for r in rows if 900 <= r["game_ms"] <= 1100]
+    hits = sum(59 * r["game_ms"] <= 1000 * r["useful"] <= 61 * r["game_ms"] for r in eligible)
+    ms = total("game_ms")
+    return {
+        "envios_uteis_fps": round(1000 * total("useful") / ms, 2),
+        "exibicao_fps": None,  # real-only confirmations cannot establish synthetic scanout
+        "janelas_de_1s": len(eligible), "janelas_59_a_61": hits,
+        "percentual_59_a_61": round(100 * hits / len(eligible), 2) if eligible else None,
+        "lacunas_25_por_min": round(60000 * total("over25") / ms, 2),
+        "lacunas_33_por_min": round(60000 * total("over33") / ms, 2),
+        "maior_sequencia": peak("run") or 0, "maior_lacuna_us": peak("max_gap_us"),
+        "maior_p95_us": peak("gap_p95_us"), "maior_p99_us": peak("gap_p99_us"),
+        "pausa_ms": total("busy_ms"), "preparo_ms": total("build_ms"),
+        "primeiro_extra_ms": peak("first_extra_ms"), "recuperacao_ms": peak("recovery_ms"),
+        "recuperacoes": total("recoveries"),
+        "decisoes": {k: total(k) for k in ("planned", "attempted", "sent", "repeats", "lost_image",
+                                          "lost_queue", "lost_driver", "lost_history", "intentional", "no_extra",
+                                          "busy_reals", "gpu_reals", "warming", "two", "three", "four", "cold")},
+    }
+
+
 def summarize(samples, fps=30):
     """Each sample is a roughly one-second window. Never claim a global frame p95."""
     if not samples:
         raise ValueError("A camada não enviou amostras válidas. Confira a sessão gráfica e o driver Vulkan.")
     # Skip the first two reports (initialization and pipeline compilation).
-    steady = samples[2:] if len(samples) >= 4 else samples
+    def playing(s):
+        return not (s.get("menu_suspended") or s.get("cadence", {}).get("menu_ms"))
+    warm = [s for s in samples[2:] if playing(s)]
+    steady = warm if len(samples) >= 4 else [s for s in samples if playing(s)]
+    if not steady:
+        raise ValueError("Nenhuma janela de jogo completa fora do menu.")
 
     def values(key):
         # A direct handoff really does have zero post-fence hold.
@@ -40,10 +76,12 @@ def summarize(samples, fps=30):
     pauses = [item.get("deck_pressure") or "unknown" for item in steady if item["deck_mode"] == "busy"]
     def matched(rate):
         return sum(abs(item["real_fps"] - rate) <= 1.5 and abs(item["shown_fps"] - 60) <= 2
-                   and item.get("submit_p95_ms", 0) > 0 for item in samples[2:])
+                   and item.get("submit_p95_ms", 0) > 0 for item in warm)
 
     return {
         "janelas": len(steady),
+        "cadencia": cadence(steady),
+        "menu_ms": sum(s.get("cadence", {}).get("menu_ms", 0) for s in samples),
         "modos": {name: modes.count(name) for name in sorted(set(modes))},
         "janelas_em_pausa": {reason: pauses.count(reason) for reason in sorted(set(pauses))},
         "janelas_fluxo_reduzido": sum(1 for item in steady if item.get("reduced_flow") and item["deck_mode"] in ("fill", "predict")),

@@ -1,16 +1,18 @@
 # ZeroFG para Steam Deck · 60 FPS dinâmicos
 
-**[Baixar o plugin para o Decky · v0.6.0-deck.12](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.12/Decky-ZeroFG-VK-v0.6.0-deck.12.zip)** · [Instalação](#como-instalar-no-steam-deck) · [Resultados dos testes](https://github.com/lucascaetano/Decky-ZeroFG-VK/blob/v0.6.0-deck.12/VALIDACAO.md) · [Notas e arquivos](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/tag/v0.6.0-deck.12)
+**[Baixar o plugin para o Decky · v0.6.0-deck.13](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.13/Decky-ZeroFG-VK-v0.6.0-deck.13.zip)** · [Instalação](#como-instalar-no-steam-deck) · [Resultados dos testes](https://github.com/lucascaetano/Decky-ZeroFG-VK/blob/v0.6.0-deck.13/VALIDACAO.md) · [Notas e arquivos](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/tag/v0.6.0-deck.13)
 
 Plugin experimental para Steam Deck LCD e OLED com SteamOS. Funciona com Vulkan de 64 bits, incluindo jogos que usam DXVK ou VKD3D-Proton. Baseado no [Decky-ZeroFG-VK de sherkovpt](https://github.com/sherkovpt/Decky-ZeroFG-VK/tree/869cdd18333cf9c3f59c25482f323eb2adcb665b) e no [ZeroFG 1.3.0](https://github.com/ZeroFGLabs/ZeroFG/tree/1e4b887c535d68d94051a9603026d04f60994e0b).
 
 **Real primeiro** acompanha o jogo entre **30 e 59 FPS reais**. Aceita mudanças de taxa durante a partida. Envia o quadro atual ao driver e só depois tenta prever o movimento, quando falta um quadro para a meta de 60 FPS. A 40 FPS, por exemplo, são cerca de 20 previsões por segundo. A 50, são 10. A 59, em média uma. Ao atingir 60 reais, o jogo segue em modo nativo.
 
-**Atualização para a .12**
+**Atualização para a .13**
 
-Feche o jogo e abra **… → Decky → ZeroFG · Deck → Avançado → Verificar agora**. Toque em **Atualizar para 0.6.0-deck.12** no alto do painel e confirme no Decky. Quem já usa a .7, .8, .9, .10 ou .11 pode fazer tudo pelo painel. Na .6 ou anterior, [instale o ZIP da .12](#como-instalar-no-steam-deck) uma vez. [Detalhes do atualizador](#como-atualizar-pelo-decky).
+Feche o jogo e abra **… → Decky → ZeroFG · Deck → Avançado → Verificar agora**. Toque em **Atualizar para 0.6.0-deck.13** no alto do painel e confirme no Decky. Quem já usa uma versão entre a .7 e a .12 pode fazer tudo pelo painel. Na .6 ou anterior, [instale o ZIP da .13](#como-instalar-no-steam-deck) uma vez. [Detalhes do atualizador](#como-atualizar-pelo-decky).
 
-A .12 mantém o [upscale automático](#upscale-automático), o alvo de 60 FPS e a preferência de fila por jogo. Com 30 FPS estáveis, a busca de movimento lê metade dos pontos na primeira etapa do refinamento fino quando o caminho rápido está disponível. A segunda etapa e a validação conferem a região inteira. Quando a cena muda de uma vez, o motor pode evitar a busca e usar a imagem real mais recente.
+A .13 prioriza a estabilidade a **60 Hz**. Em quedas bruscas do FPS real, aproveita o ritmo já confirmado pelo compositor quando o histórico ainda é válido. Um pico leve de GPU com fila livre permite testar a volta da geração mais cedo. Se a tentativa falhar, a proteção volta a valer. A busca de movimento considera o tempo restante depois de enviar o real, o custo recente na GPU e a continuidade do par de imagens.
+
+O [upscale automático](#upscale-automático) continua opcional. O perfil e a preferência de fila de cada jogo são preservados. O ajuste de custo vale para a sessão atual. O plugin não muda o TDP, não força uma resolução nova durante a partida e não limita o jogo a 30 FPS. **Menos de 80 ms do botão à tela é uma meta sem confirmação física.** Abaixo de 30 reais, com até um extra por real, o ZeroFG sozinho não chega a 60.
 
 A composição confere o movimento nas bordas e preserva detalhes fixos como legendas. Com o menu Steam em foco, o plugin pode suspender as previsões até a volta ao jogo, mantendo a configuração do FSR. Veja a [pesquisa](PESQUISA-FRAMEGEN-11.md) e os [testes da versão](VALIDACAO.md).
 
@@ -31,22 +33,22 @@ Feche os jogos. Se já usa o Decky-ZeroFG-VK original, anote ou salve seus ajust
 ### 1. Baixe o plugin
 
 1. No Deck, abra **Steam → Energia → Mudar para o modo Desktop**.
-2. No navegador, [baixe Decky-ZeroFG-VK-v0.6.0-deck.12.zip](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.12/Decky-ZeroFG-VK-v0.6.0-deck.12.zip). Deixe o ZIP em **Downloads**, sem extrair. Os arquivos `Source code`, `ZeroFG-Receptor-PC` e `DeckFG-Teste` não servem para instalar o plugin.
+2. No navegador, [baixe Decky-ZeroFG-VK-v0.6.0-deck.13.zip](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.13/Decky-ZeroFG-VK-v0.6.0-deck.13.zip). Deixe o ZIP em **Downloads**, sem extrair. Os arquivos `Source code`, `ZeroFG-Receptor-PC` e `DeckFG-Teste` não servem para instalar o plugin.
 3. Se o Decky já estiver instalado, siga para a etapa 2. Caso contrário, baixe o [instalador oficial do Decky Loader](https://github.com/SteamDeckHomebrew/decky-installer/releases/latest/download/decky_installer.desktop). Se o navegador acrescentar `.download`, remova esse sufixo. Mova `decky_installer.desktop` para a área de trabalho, abra-o e escolha a versão estável (**Latest Release**). [Instruções do Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader#-installation).
 
-Para conferir o download, salve também [SHA256SUMS.txt](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.12/SHA256SUMS.txt) na mesma pasta. Abra o terminal nessa pasta e execute `LC_ALL=C sha256sum --ignore-missing -c SHA256SUMS.txt`. Confira se o nome do ZIP do plugin aparece com `OK`. Caso a soma seja diferente, descarte o arquivo e baixe-o novamente. Essa verificação é opcional.
+Para conferir o download, salve também [SHA256SUMS.txt](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.13/SHA256SUMS.txt) na mesma pasta. Abra o terminal nessa pasta e execute `LC_ALL=C sha256sum --ignore-missing -c SHA256SUMS.txt`. Confira se o nome do ZIP do plugin aparece com `OK`. Caso a soma seja diferente, descarte o arquivo e baixe-o novamente. Essa verificação é opcional.
 
 ### 2. Instale pelo Decky
 
 1. Volte ao **Modo Jogo**. Aperte o botão **…** à direita da tela, abra o ícone de tomada do **Decky** e selecione a engrenagem.
 2. Em **Geral**, ative **Modo desenvolvedor** (*Developer mode*) nas configurações do próprio Decky.
-3. Abra **Desenvolvedor → Instalar Plugin a partir de um arquivo ZIP** (*Developer → Install Plugin from ZIP File*). Selecione `/home/deck/Downloads/Decky-ZeroFG-VK-v0.6.0-deck.12.zip` e confirme.
+3. Abra **Desenvolvedor → Instalar Plugin a partir de um arquivo ZIP** (*Developer → Install Plugin from ZIP File*). Selecione `/home/deck/Downloads/Decky-ZeroFG-VK-v0.6.0-deck.13.zip` e confirme.
 4. Quando **ZeroFG · Deck** aparecer na lista, você já pode desligar o modo desenvolvedor.
 
 Se preferir instalar pela opção **Instalar Plugin a partir da URL**, cole o endereço direto abaixo.
 
 ```text
-https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.12/Decky-ZeroFG-VK-v0.6.0-deck.12.zip
+https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.13/Decky-ZeroFG-VK-v0.6.0-deck.13.zip
 ```
 
 ### 3. Ative para um jogo
@@ -60,7 +62,7 @@ A geração começa desligada em uma instalação nova. Perfis manuais antigos e
 
 ## Como atualizar pelo Decky
 
-1. Se você ainda usa a .6 ou anterior, siga a [instalação por ZIP](#como-instalar-no-steam-deck) da .12. Os atalhos de versões antigas continuam apontando para seus próprios pacotes.
+1. Se você ainda usa a .6 ou anterior, siga a [instalação por ZIP](#como-instalar-no-steam-deck) da .13. Os atalhos de versões antigas continuam apontando para seus próprios pacotes.
 2. Com o jogo fechado, abra **… → Decky → ZeroFG · Deck → Avançado**. Deixe **Procurar atualizações** ligado. A busca vem ativa por padrão e respeita uma preferência antiga de desativação. Para consultar imediatamente, toque em **Verificar agora**.
 3. Quando aparecer uma versão nova, toque em **Atualizar para …** no alto do painel do ZeroFG. Confirme na janela do Decky e aguarde o plugin recarregar. Se houver um jogo aberto, feche-o primeiro. Não abra outro jogo durante a instalação.
 4. Confira a versão em **Avançado**, abaixo de **Reparar instalação**. Se o instalador não abrir ou a instalação falhar, use o ZIP da [página de versões](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases) pelo menu de desenvolvedor. Se necessário, reinstale a última versão que funcionava.
@@ -71,7 +73,7 @@ A busca considera os 30 lançamentos públicos mais recentes de [lucascaetano/De
 
 ## Trails in the Sky 2nd Chapter (remake) com FPS variáveis
 
-1. Feche o jogo e [atualize para a .12 pelo Decky](#como-atualizar-pelo-decky). O atalho `deckfg7` ainda baixa a .7. O controle **Real primeiro** aproveita a preferência já salva em **Resposta rápida a 30 FPS**.
+1. Feche o jogo e [atualize para a .13 pelo Decky](#como-atualizar-pelo-decky). O atalho `deckfg7` ainda baixa a .7. O controle **Real primeiro** aproveita a preferência já salva em **Resposta rápida a 30 FPS**.
 2. Deixe o FPS do jogo livre e desligue o limitador do Steam. Ligue **Gerar quadros**, **60 FPS dinâmicos** e **Real primeiro**. Confira o **Perfil para este jogo**. Não precisa travar em 30 ou 44 FPS.
 3. Abra **Mostrar FPS no jogo → Detalhes** e caminhe entre duas áreas de pesos diferentes. O primeiro número acompanha o jogo. A 37 FPS, o ZeroFG tenta acrescentar 23 quadros por segundo. A 48, tenta acrescentar 12. O painel pode continuar em **Real primeiro** mesmo quando quase todos os quadros vêm do jogo. Ao chegar a 60 FPS reais, confira se aparece **Nativo**.
 4. Se aparecer **Movimento simplificado**, o ZeroFG reduziu a resolução da estimativa de movimento para aliviar a GPU. Os quadros do jogo continuam na resolução escolhida. Pode haver mais rastros em detalhes pequenos. Se o custo ainda estiver um pouco alto, o plugin pode pular um quadro gerado para preservar o próximo quadro real.
@@ -89,7 +91,7 @@ Os testes usam cenas sintéticas com taxas fixas e variáveis. A confirmação n
 
 ### Teste opcional antes de instalar
 
-[Baixe o teste portátil](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.12/DeckFG-Teste-v0.6.0-deck.12.zip) e extraia esse ZIP separado no modo Desktop. Abra um terminal dentro de `DeckFG-Teste` e execute `python3 medir.py --variar` para simular mudanças entre 30 e 60 FPS na mesma partida. Para comparar quatro rodadas com e sem **Real primeiro**, use `python3 medir.py --comparar 44` ou substitua 44 por uma taxa de 30 a 59. Use a tela em 60 Hz. A [cena sintética](bench/LEIA-ME.md) usa a mesma biblioteca do plugin e grava o resultado localmente.
+[Baixe o teste portátil](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.13/DeckFG-Teste-v0.6.0-deck.13.zip) e extraia esse ZIP separado no modo Desktop. Abra um terminal dentro de `DeckFG-Teste` e execute `python3 medir.py --variar` para simular mudanças entre 30 e 60 FPS na mesma partida. Para comparar quatro rodadas com e sem **Real primeiro**, use `python3 medir.py --comparar 44` ou substitua 44 por uma taxa de 30 a 59. Use a tela em 60 Hz. A [cena sintética](bench/LEIA-ME.md) usa a mesma biblioteca do plugin e grava o resultado localmente.
 
 ## Ajuste recomendado
 
@@ -145,7 +147,7 @@ O ajuste usa os [controles do Steam expostos pelo Decky](https://github.com/Stea
 
 O plugin solicita o filtro só quando a largura **e** a altura ficam abaixo de 1280×800. Em 1280×720, por exemplo, a largura já ocupa a tela. O objetivo é recuperar nitidez em relação à ampliação linear. A imagem nativa pode preservar mais detalhes. Se o jogo já entrega a imagem ampliada para 1280×800, evite empilhar filtros.
 
-O controle usa a consulta de frequência que o plugin já realiza em segundo plano. Nenhum novo shader é executado pela camada Vulkan. O FSR do compositor ainda usa GPU. Se a camada detectar sobrecarga, o plugin retira o FSR que ativou e espera ao menos 15 segundos sem novo aviso antes de tentar novamente. Os testes de desempenho não incluem o custo do FSR no Deck.
+O controle usa a consulta de frequência em segundo plano, sem outro shader na camada Vulkan. O FSR do compositor ainda usa GPU. Se o ZeroFG já ativou o FSR, uma falta pontual de imagem ou um aviso curto de fila não desligam o filtro. Se o alerta persistir por 2 segundos, ou em caso de sobrecarga de GPU ou bloqueio de apresentação, o plugin retira o filtro que ativou e espera ao menos 15 segundos sem novo aviso para tentar novamente. A preferência manual tem prioridade. Os testes de desempenho não incluem o custo do FSR no Deck.
 
 O plugin só troca o filtro linear. Se o Steam já usa outro, mantém sua escolha. Quando o jogo fecha, perde o foco gráfico, volta à resolução nativa ou a opção é desligada, o ZeroFG tenta restaurar o filtro que alterou. Uma alteração manual detectada tem prioridade. Se o plugin ou a sessão encerrar à força, confira o filtro no Steam. O recurso depende das [propriedades de controle do Gamescope](https://github.com/ValveSoftware/gamescope/blob/master/src/steamcompmgr.cpp). Se estiver indisponível, escolha o FSR diretamente no Steam.
 
@@ -153,13 +155,13 @@ O plugin só troca o filtro linear. Se o Steam já usa outro, mantém sua escolh
 
 O PC busca os resumos no Deck pela sua rede local. A coleta vem desligada e exige pareamento e ativação separada em cada jogo. O ZeroFG não envia esses dados ao GitHub ou ao ChatGPT.
 
-1. Coloque o Deck e o PC na mesma rede privada de confiança. No PC, se o receptor ainda não estiver instalado, extraia o [ZIP do receptor](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.12/ZeroFG-Receptor-PC-v0.6.0-deck.12.zip) e siga o [guia para Windows](receiver/LEIA-ME.md). O plugin não instala programas no PC.
+1. Coloque o Deck e o PC na mesma rede privada de confiança. No PC, se o receptor ainda não estiver instalado, extraia o [ZIP do receptor](https://github.com/lucascaetano/Decky-ZeroFG-VK/releases/download/v0.6.0-deck.13/ZeroFG-Receptor-PC-v0.6.0-deck.13.zip) e siga o [guia para Windows](receiver/LEIA-ME.md). O plugin não instala programas no PC.
 2. No Deck, toque em **… → Decky → ZeroFG · Deck → Avançado → Parear PC**. No computador, abra **Parear ZeroFG** se já tiver o atalho ou execute `python -I -B client.py pair` na pasta extraída. Digite ali o IP que aparece no Deck. O pedido expira em três minutos.
 3. Confira todos os grupos do código nas duas telas. Toque em **Os códigos são iguais** somente se coincidirem. Em caso de diferença, cancele. Aguarde a confirmação no PC. Mantenha o receptor em execução ou use a inicialização automática se já estiver configurada.
 4. Abra o Trails e ligue **Avançado → Relatórios deste jogo**. No primeiro teste, ative apenas no Trails para facilitar a análise. O pareamento sozinho não liga a coleta.
 5. Jogue por alguns minutos. O Deck fecha cada relatório com 150 amostras válidas (cerca de cinco minutos), quando deixa de receber dados ou ao mudar de jogo. O PC consulta o Deck a cada 45 segundos. Veja os contadores no painel e abra **Resultados ZeroFG** ou `dados/resumo.json` no PC. Para comparar o efeito de um ajuste, faça uma partida por configuração, mantendo o mesmo percurso.
 
-A .12 separa cópias por erro de previsões concluídas. Compara a espera pela imagem seguinte após previsões no prazo e atrasadas, agrupadas por faixa de FPS. O receptor .12 salva esses [detalhes](receiver/LEIA-ME.md). O receptor .11 recebe as métricas da .11 e o receptor .10 recebe o resumo básico. A atualização pelo Decky só atualiza o plugin.
+O [receptor .13](receiver/LEIA-ME.md) separa envios úteis, cópias por falha, lacunas, pausas, recuperação e custo de GPU por faixa de FPS. Janelas que incluem o menu ficam fora das estatísticas da partida. A exibição dos extras continua desconhecida quando só há confirmações dos reais. Os receptores .10 a .12 podem receber o subconjunto que já conhecem. A atualização pelo Decky só atualiza o plugin.
 
 O plugin aproveita o status da camada durante o jogo, normalmente a cada dois segundos. Inclui FPS reais e enviados, tempos internos, pausas, descartes observados, consumo quando disponível, resolução, frequência e estados do FSR e de filas. Separa as amostras de 28 a menos de 33 FPS. Cada relatório tem um número aleatório para evitar duplicatas e a versão do plugin. O identificador do jogo fica no Deck para controlar o consentimento. Nomes, conta Steam, comandos, capturas, arquivos de configuração, caminhos e registros brutos ficam fora dos relatórios. O diagnóstico manual anterior é separado e contém mais informações.
 

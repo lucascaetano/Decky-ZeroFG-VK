@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <string>
+#include "deck_cadence.h"
 
 namespace zfgl {
 
@@ -76,6 +77,7 @@ struct StatusInfo {
   uint32_t late_pairs = 0, late_waits = 0, ontime_pairs = 0, ontime_waits = 0;
   float late_submit = 0, ontime_submit = 0, queue_end = 0, repeat_driver = 0, repeat_gpu = 0;
   bool menu = false;
+  DeckWindow cadence;
   uint32_t direct_reals = 0, predicted_frames = 0;  // successful real-first handoffs in this reporting interval
   bool phase_locked = false;  // stable display feedback on the 60 Hz grid
   float layer_p95_ms = 0;    // present entry through pacing, before status reporting

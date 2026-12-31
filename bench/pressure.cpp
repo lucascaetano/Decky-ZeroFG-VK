@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Additional 60 Hz stress cases. No game input, scanout measurement or Deck timings.
+#include <deck_cadence.h>
 #include <deck_pacer.h>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <vector>
 
@@ -84,7 +86,190 @@ static void Replay(unsigned gpu_ms, unsigned scenario, bool enabled) {
               forecasts, risk, late, matched);
 }
 
-int main() {
+// Deterministic sensitivity test, not a Deck benchmark. Supply the same input,
+// construction times and per-grid GPU work to both builds. No credit for a
+// shorter search unless an actual cost difference is supplied by the model.
+// 10 seconds including two seconds at 8 ms; the full engine is already warm.
+// Measure from the first overloaded real (or the first step of the FPS ramp).
+namespace {
+constexpr uint64_t ms = 1000000, sec = 1000 * ms;
+constexpr uint64_t start = sec, load = start + 2 * sec, end = start + 10 * sec;
+enum class Fault { kNone, kRefuse, kNoMemory, kQueue, kDriver, kRamp };
+struct Case {
+  const char* name;
+  unsigned frames, full_ms, small_ms, build_ms;
+  Fault fault = Fault::kNone;
+};
+
+// Time from an external change in load, independent of when the pacer resumes.
+// Keep measuring through subsequent pauses. The in-game DeckCadence clock
+// instead starts each time a pause ends, since it cannot know the true load.
+struct Recovery {
+  uint64_t origin;
+  int first = -1, healthy = -1;
+  unsigned count = 0, streak = 0, windows = 0;
+  void Sent(uint64_t at, bool extra) {
+    if (at < origin) return;
+    if (extra && first < 0) first = int((at - origin) / ms);
+    while (at >= origin + (windows + 1) * 250 * ms) {
+      ++windows;
+      streak = count >= 14 ? streak + 1 : 0;
+      if (streak == 3 && healthy < 0) healthy = int(windows * 250);
+      count = 0;
+    }
+    ++count;
+  }
+};
+
+// Model the Vulkan layer's two asynchronous paths. A speculative build keeps
+// the current grid alive. A build started during a GPU pause may keep passing
+// through reals after the pause. Neither may install an incompatible engine.
+struct Grid {
+  bool small = false, tried = false, warming = false;
+  uint64_t ready = 0, retry = 0;
+  unsigned builds = 0, warming_reals = 0;
+  bool Update(const Case& c, uint64_t now, bool fill, bool gpu, bool pending,
+              DeckQuality& quality, bool& previous) {
+    const bool prepare = (fill && quality.PrepareSmall(now)) || (ready && gpu);
+    if (!ready && !tried && now >= retry && (prepare || gpu)) {
+      ++builds;
+      warming = tried = !prepare;
+      ready = now + c.build_ms * ms;
+      retry = now + 5 * sec;
+    }
+    if (!ready) return fill;
+    if (now < ready || pending || (warming && !fill)) {
+      warming_reals += warming && fill;
+      return fill && !warming;
+    }
+    ready = 0;
+    if (c.fault == Fault::kNoMemory || c.fault == Fault::kRefuse) retry = now + 30 * sec;
+    else if (warming || prepare) {
+      small = tried = true;
+      previous = false;
+      quality = {};
+    }
+    return fill;
+  }
+};
+
+void Recover(const Case& c) {
+#ifdef ZFGL_DECK12_PACING
+  constexpr unsigned policy = 12;
+#else
+  constexpr unsigned policy = 13;
+#endif
+  const bool ramp = c.fault == Fault::kRamp;
+  // Change rates exactly at second boundaries. At 26 fps interpolation is
+  // allowed, but even a perfect doubling would only make 52 submissions/s.
+  const unsigned rates[] = {59, 30, 26, 30, 59};
+  const uint64_t normal = ramp ? load + 4 * sec : load + c.frames * sec / 30;
+  Recovery recovery{normal};
+  DeckCadence cadence;
+  DeckPacer clock;
+  DeckQuality quality;
+  Grid grid;
+  uint64_t retired = 0, prior = 0;
+  bool previous = false;
+  unsigned reals = 0, extras = 0, reduced = 0, short_requests = 0;
+  for (unsigned s = 0; s < 10; ++s) {
+    const unsigned fps = ramp ? rates[s / 2] : 30;
+    for (unsigned i = 0; i < fps; ++i) {
+      const uint64_t now = start + s * sec + i * sec / fps;
+      const bool hot = now >= load && now < normal;
+      // A queued predecessor on entry prevents inserting a synthetic image.
+      // Assume that it retires 4 ms later, before the following real frame.
+      const bool queued = hot && c.fault == Fault::kQueue;
+      const bool pending = retired > now || queued;
+      const auto mode = clock.Observe(now, 60, true);
+      const bool busy = mode == DeckPacer::Mode::kBusy;
+      const bool gpu = clock.pressure() == DeckPacer::Pressure::kGpu;
+      if (now >= load) cadence.State(now, false, busy, gpu);
+      if (busy) quality.Pressure();
+      const bool active = grid.Update(c, now, mode == DeckPacer::Mode::kFill, gpu, pending, quality, previous);
+      const auto plan = active ? clock.Schedule(now, previous, pending, true) : DeckPacer::Plan{};
+      previous = active;
+
+      // FIFO submission only, no present_wait feedback. Model a 0.3 ms
+      // hand-off and a 0.1 ms return (19 ms in the driver stress case).
+      const auto send = [&](uint64_t at, bool extra) {
+        if (active) clock.Submitted(at);
+        if (at >= load && at < end) {
+          cadence.Sent(at, extra);
+          recovery.Sent(at, extra);
+          reals += !extra;
+          extras += extra;
+          reduced += extra && grid.small;
+        }
+      };
+      const uint64_t direct = std::max(retired, now + (queued ? 4 * ms : 300000));
+      const uint64_t work = hot ? (grid.small ? c.small_ms : c.full_ms) * ms : 8 * ms;
+      const bool interpolate = plan.generated_ns && !plan.ahead;
+      if (interpolate) {
+        const uint64_t done = direct + work;
+        clock.Complete(now, done, work, grid.small);
+        const uint64_t extra = std::max(done, plan.generated_ns);
+        send(extra, true);
+        retired = extra + 100000;
+      }
+      const uint64_t real = std::max({retired, direct, plan.real_ns});
+      send(real, false);
+      retired = real + (hot && c.fault == Fault::kDriver ? 19 * ms : 100000);
+      if (active) clock.Returned(now, retired);
+      if (plan.ahead > 0) {
+        const uint64_t due = DeckPacer::PredictionDeadline(now, real, plan.generated_ns);
+        if (retired >= due) {
+          clock.Miss(now, DeckPacer::Pressure::kDisplay);
+        } else {
+          const uint64_t done = retired + work;
+          // Search cost is held fixed to isolate the effect of the grid.
+          const auto steps = quality.Choose(plan.short_search, plan.stable, grid.small,
+                                            now - prior, due - retired, retired);
+          short_requests += now >= load && steps < 4;
+          quality.Sample(work, done - now, grid.small, done, work);
+          clock.Complete(now, done, work, grid.small);
+          const uint64_t extra = std::max(done, due);
+          send(extra, true);
+          retired = extra + 100000;
+        }
+      }
+      prior = now;
+    }
+  }
+  cadence.State(end, false, false, false);
+  const auto stats = cadence.Take();
+  std::printf("%s,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%d,%d\n",
+              c.name, policy, c.full_ms, c.small_ms, c.build_ms, grid.builds, c.build_ms * grid.builds,
+              grid.warming_reals, reals, extras, reduced, short_requests, stats.useful, stats.over25, stats.over33,
+              stats.gap_p95_us, stats.gap_p99_us, stats.busy_ms, recovery.first, recovery.healthy);
+}
+
+void RecoveryCases() {
+  std::puts("case,policy,full_ms,small_ms,build_ms,builds,total_build_ms,warming_reals,reals,extras,"
+            "small_extras,short_requests,useful,over25,over33,p95_us,p99_us,paused_ms,first_after_ms,healthy_after_ms");
+  constexpr Case cases[] = {
+      {"burst", 4, 18, 13, 20}, {"burst_slow_build", 4, 18, 13, 120},
+      {"partial", 30, 18, 17, 20}, {"no_gain", 4, 18, 18, 20},
+      {"refused", 4, 18, 13, 20, Fault::kRefuse}, {"no_memory", 4, 18, 13, 20, Fault::kNoMemory},
+      {"one_second", 30, 18, 13, 120}, {"one_second_no_gain", 30, 18, 18, 120},
+      {"sustained", 240, 20, 20, 120}, {"sustained_reduced", 240, 20, 14, 120},
+      {"sustained_partial", 240, 20, 17, 120}, {"long_build", 240, 20, 14, 1200},
+      {"queue", 30, 8, 8, 120, Fault::kQueue}, {"driver", 30, 8, 8, 120, Fault::kDriver},
+      {"59_30_26_30_59", 0, 8, 8, 120, Fault::kRamp},
+  };
+  for (const auto& c : cases) Recover(c);
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc == 2 && std::strcmp(argv[1], "--recovery") == 0) {
+    RecoveryCases();
+    return 0;
+  }
+  if (argc != 1) {
+    std::fprintf(stderr, "usage: pressure [--recovery]\n");
+    return 2;
+  }
   std::puts("case,gpu_ms,guard,real_fps,sent_fps,sim_real_p95_ms,empty,probes,recoveries,forecast,risk,late,matched");
   for (unsigned scenario = 0; scenario < 6; ++scenario)
     for (unsigned gpu : {8, 12, 16, 20})

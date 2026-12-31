@@ -63,6 +63,24 @@ def _diagnostics(rows, name):
             if counts[cohort + "_pairs"]:
                 seq[cohort + "_wait_pct"] = round(100 * counts[cohort + "_waits"] / counts[cohort + "_pairs"], 2)
         result["sequence"] = seq
+    cadence = [row["cadence"][name] for row in rows if name in row.get("cadence", {})]
+    if cadence:
+        maximum = ("run", "gap_p95_us", "gap_p99_us", "max_gap_us", "first_extra_ms", "recovery_ms")
+        c = {k: (max if k in maximum else sum)(r[k] for r in cadence) for k in cadence[0]}
+        if name == "all":
+            c["menu_ms"] = sum(row.get("menu_ms", 0) for row in rows)
+        if c["game_ms"]:
+            c["useful_fps"] = round(c["useful"] * 1000 / c["game_ms"], 2)
+            for key in ("over25", "over33"):
+                c[key + "_per_min"] = round(c[key] * 60000 / c["game_ms"], 2)
+        if c["eligible"]:
+            c["target_window_pct"] = round(100 * c["target"] / c["eligible"], 2)
+        for i in range(4):
+            n = c[f"gpu_count{i}"]
+            if n:
+                c[f"gpu_mean_ms{i}"] = round(c[f"gpu_total_us{i}"] / (1000 * n), 3)
+        c["display_fps"] = None
+        result["cadence"] = c
     return {"diagnostics": result}
 
 

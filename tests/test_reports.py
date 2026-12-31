@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "py_modules"))
 sys.path.insert(0, str(ROOT))
 from receiver import client
 from zerofg_vk import monitor
+from zerofg_vk.metrics import _CAD_RAW
 from zerofg_vk.transfer import LIMIT, encode, lan, legacy_report, read, persist, report_ok
 
 GAME = "4225980"
@@ -27,6 +28,11 @@ DETAILS = dict(phase_locked=True, poll_samples=120, finite_samples=0, infinite_s
                acquire_finite_p95_ms=0, acquire_infinite_p95_ms=7.5, queue_lock_p95_ms=0.001,
                synthetic_driver_p95_ms=1.25, synthetic_late_p95_ms=0, pyramid_p95_ms=1, search_p95_ms=3.5,
                compose_p95_ms=0.5, return_p95_ms=1.5, submit_p95_ms=0.15, hold_p95_ms=0, display_p95_ms=10)
+
+
+CADENCE = dict(dict.fromkeys(_CAD_RAW, 0), planned=31, attempted=30, sent=29, repeats=1, lost_history=1,
+               useful=60, gaps=60, over25=2, over33=1, gap_p95_us=19000, gap_p99_us=35000, max_gap_us=35000,
+               two=27, three=1, four=1, cold=1, gpu_count0=25, gpu_mean_us0=6500, game_ms=1000)
 
 
 class Reports(unittest.TestCase):
@@ -211,11 +217,49 @@ class Reports(unittest.TestCase):
             copy["data"]["sequence"]["28to33"]["counts"][key] = value
             self.assertFalse(report_ok(copy))
 
+    def test_cadence_bounded_and_compatible(self):
+        self.offline()
+        self.m.game = GAME
+        self.m.version = "0.6.0-deck.13"
+        for menu in (True, False):
+            mixed = dict(STATUS, menu_suspended=menu, cadence=dict(CADENCE, menu_ms=502))
+            self.assertFalse(self.m.window.add(mixed, {}, "", 60, None))
+        for fps in (27, 30, 37, 42, 55, 60):
+            self.m.game = GAME
+            status = dict(STATUS, **DETAILS, cadence=CADENCE, real_fps=fps, late_pairs=6, late_waits=3,
+                          ontime_pairs=20, ontime_waits=2, queue_end_samples=0, repeated_frames=1,
+                          direct_rgba_frames=20, medium_frames=2, short_frames=10, queue_end_p95_ms=0,
+                          late_submit_p95_ms=2.5, ontime_submit_p95_ms=0.6,
+                          repeat_driver_p95_ms=1.2, repeat_gpu_p95_ms=0.1)
+            self.m.window.add(status, {}, "", 60, None)
+        self.sample(None)
+        item = self.m.queue[0][1]
+        self.assertEqual(item["schema"], 4)
+        self.assertNotIn("NOT FOR TRANSFER", json.dumps(item))
+        self.assertLess(len(encode({"proof": self.m.proof, "items": [item]})), LIMIT)
+        for schema in (1, 2, 3, 4):
+            msg = legacy_report(item, schema)
+            self.assertTrue(report_ok(msg))
+            self.assertEqual(msg["schema"], schema)
+            self.assertEqual("cadence" in msg["data"], schema == 4)
+            client.accept(self.pc, self.m.proof, {"proof": self.m.proof, "items": [msg]})
+        v = client.summarize(self.pc)["versions"][self.m.version]
+        c = v["diagnostics"]["cadence"]
+        self.assertEqual((c["windows"], c["menu_ms"], c["useful_fps"], c["target_window_pct"]), (6, 1004, 60, 100))
+        self.assertEqual((c["over25_per_min"], c["gap_p99_us"], c["gpu_mean_ms0"]), (120, 35000, 6.5))
+        self.assertIsNone(c["display_fps"])
+        self.assertEqual(v["by_fps"]["28to33"]["diagnostics"]["cadence"]["two"], 27)
+        for key, value in (("planned", 4), ("over33", 15), ("useful", True), ("private", "name"),
+                           ("windows", -1), ("eligible", 9), ("gpu_total_us1", 4)):
+            copy = json.loads(encode(item))
+            copy["data"]["cadence"]["28to33"][key] = value
+            self.assertFalse(report_ok(copy))
+
     def test_retry_pull_on_old_deck_only(self):
         config = {"ip": "192.168.0.1", "proof": "a" * 64}
-        with patch.object(client, "exchange", side_effect=[EOFError(), EOFError(), 2]) as request:
+        with patch.object(client, "exchange", side_effect=[EOFError(), EOFError(), EOFError(), 2]) as request:
             self.assertEqual(client.pull(self.pc, None, config), 2)
-            self.assertEqual([args[0][2] for args in request.call_args_list], ["pull3", "pull2", "pull"])
+            self.assertEqual([args[0][2] for args in request.call_args_list], ["pull4", "pull3", "pull2", "pull"])
         with patch.object(client, "exchange", side_effect=ValueError()) as request:
             with self.assertRaises(ValueError):
                 client.pull(self.pc, None, config)
@@ -267,18 +311,18 @@ class Reports(unittest.TestCase):
             self.assertEqual(json.loads(contents)["schema"], 2)
             for private in (GAME, "NOT FOR TRANSFER", "PRIVATE", "/home/steam", "private options", self.m.proof):
                 self.assertNotIn(private, contents)
-            # Both earlier clients can inspect the next report without
-            # acknowledging it. Only the .12 client requests the extra data.
-            self.m.version = "0.6.0-deck.12"
+            # Check all three earlier projections before the .13 collector acknowledges.
+            self.m.version = "0.6.0-deck.13"
             self.stamp.write_text("new window")
             self.m.stamp = None
-            extra = dict(DETAILS, late_pairs=4, late_waits=1, ontime_pairs=23, ontime_waits=0,
+            extra = dict(DETAILS, cadence=CADENCE, late_pairs=4, late_waits=1, ontime_pairs=23, ontime_waits=0,
                          late_submit_p95_ms=1.2, ontime_submit_p95_ms=0.2, short_frames=26,
                          medium_frames=0, direct_rgba_frames=0, repeated_frames=0, queue_end_samples=0)
             with patch.object(monitor, "MAX_SAMPLES", 1), patch.dict(STATUS, extra):
                 self.sample()
             item = self.m.queue[0][1]
-            self.assertEqual(item["schema"], 3)
+            self.assertEqual(item["schema"], 4)
+            self.assertEqual(client.exchange(ctx, address, "pull3")["items"], [legacy_report(item, 3)])
             self.assertEqual(client.exchange(ctx, address, "pull2")["items"], [legacy_report(item, 2)])
             self.assertEqual(client.exchange(ctx, address, "pull")["items"], [legacy_report(item)])
             self.assertEqual(client.pull(self.pc, ctx, config), 1)

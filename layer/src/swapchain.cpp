@@ -228,8 +228,10 @@ Swapchain::EngineBuild Swapchain::CreateEngine(bool compat, uint32_t contexts, b
   info.vulkan.get_instance_proc_addr = NextGetInstanceProcAddr;
   info.mode = zerofg::Mode::kReallyZero;
   info.enable_prediction = deck;
+  const uint64_t begin = NowNs();
 #ifdef ZFGL_DUMP
   if (std::getenv("ZEROFG_TEST_NO_PREDICTION")) info.enable_prediction = false;
+  if (reduced_flow && std::getenv("ZEROFG_TEST_REFUSE_GRID")) return {};
 #endif
   info.reduce_flow = reduced_flow;
   DeckCache cache;
@@ -252,6 +254,7 @@ Swapchain::EngineBuild Swapchain::CreateEngine(bool compat, uint32_t contexts, b
     }
     build.engine.reset();
   }
+  build.duration_ns = NowNs() - begin;
   return build;
 }
 
@@ -264,6 +267,11 @@ bool Swapchain::ActivateEngine(EngineBuild build) {
   engine_ = std::move(build.engine);
   backend_ = build.backend;
   reduced_flow_ = build.reduced_flow;
+  if (deck_enabled_) {
+    std::lock_guard lock(pace_mutex_);
+    cadence_.window.build_ms += uint32_t(build.duration_ns / 1000000);
+    quality_ = {};
+  }
   if (reduced_flow_) Log("deck: reduced motion grid active, output stays %ux%u", extent_.width, extent_.height);
   StartThreads();
   Log("ready: %ux%u format %d%s, %zu images, backend %s, vsync feedback %s, %.0f ms%s", extent_.width, extent_.height,
@@ -318,7 +326,7 @@ void Swapchain::BuildDeckEngine(bool reduced_flow) {
   builder_ = std::thread([this, compat = engine_compat_, contexts = context_count_, reduced_flow,
                           prior = std::move(engine_), backend = backend_]() mutable {
     prepared_ = CreateEngine(compat, contexts, true, reduced_flow);
-    if (!prepared_.engine && prior) {
+    if (prior && (!prepared_.engine || (prior->CanPredict() && !prepared_.engine->CanPredict()))) {
       Log("deck: could not reduce the motion grid, retaining the previous engine");
       prepared_ = {std::move(prior), zerofg::Status::kSuccess, backend, false};
     }
@@ -327,12 +335,13 @@ void Swapchain::BuildDeckEngine(bool reduced_flow) {
   });
 }
 
-// Promotion is speculative. Keep using the working reduced engine during
-// compilation. Swap only between pairs with no GPU work still referencing it.
-void Swapchain::TryRestoreGrid(uint64_t now, bool eligible) {
+// Speculative in either direction. Keep serving the live engine, and
+// change grids only between completed jobs. Retire the old grid off-thread.
+void Swapchain::TryGrid(uint64_t now, bool restore, bool reduce, bool compatible) {
   if (restoration_.joinable()) {
     if (!restore_ready_.load()) return;
-    eligible = eligible && restoring_ && restored_.engine && restored_.engine->CanPredict();
+    const bool eligible = restoring_ && compatible && (preparing_small_ ? reduce : restore) &&
+                          restored_.engine && restored_.engine->CanPredict();
     if (eligible) {
       {
         std::unique_lock lock(job_mutex_, std::try_to_lock);
@@ -345,17 +354,25 @@ void Swapchain::TryRestoreGrid(uint64_t now, bool eligible) {
     restoration_.join();
     if (!restoring_) return;
     restoring_ = false;
+    {
+      std::lock_guard lock(pace_mutex_);
+      cadence_.window.build_ms += uint32_t(restored_.duration_ns / 1000000);
+    }
+    if (preparing_small_ && (!restored_.engine || !restored_.engine->CanPredict()))
+      smaller_after_ns_ = now + 30000000000ull;
+    const bool smaller = std::exchange(preparing_small_, false);
     auto old = std::move(restored_.engine);
     if (eligible && old) {
       engine_.swap(old);
       backend_ = restored_.backend;
-      reduced_flow_ = tried_reduced_flow_ = false;
+      reduced_flow_ = tried_reduced_flow_ = smaller;
       next_context_ = 0;
       ForgetPair();
       std::lock_guard lock(pace_mutex_);
       quality_ = {};
       budget_ = {};
-      Log("deck: full motion grid restored");
+      if (smaller) Log("deck: reduced motion grid active, output stays %ux%u", extent_.width, extent_.height);
+      else Log("deck: full motion grid restored");
     }
     if (old) {
       restore_ready_ = false;
@@ -366,12 +383,15 @@ void Swapchain::TryRestoreGrid(uint64_t now, bool eligible) {
     }
     return;
   }
-  if (!eligible || now < restore_after_ns_) return;
-  restore_after_ns_ = now + 60000000000ull;
+  if (!compatible || (!reduce && !restore)) return;
+  if (now < (reduce ? smaller_after_ns_ : restore_after_ns_)) return;
+  preparing_small_ = reduce;
+  if (reduce) smaller_after_ns_ = now + 5000000000ull;
+  else restore_after_ns_ = now + 60000000000ull;
   restoring_ = true;
   restore_ready_ = false;
-  restoration_ = std::thread([this, compat = engine_compat_, contexts = context_count_] {
-    restored_ = CreateEngine(compat, contexts, true, false);
+  restoration_ = std::thread([this, compat = engine_compat_, contexts = context_count_, reduce] {
+    restored_ = CreateEngine(compat, contexts, true, reduce);
     restore_ready_ = true;
   });
 }
@@ -379,8 +399,8 @@ void Swapchain::TryRestoreGrid(uint64_t now, bool eligible) {
 void Swapchain::DestroyResources() {
   if (restoration_.joinable()) restoration_.join();
   restored_ = {};
-  restoring_ = false;
-  restore_after_ns_ = 0;
+  restoring_ = preparing_small_ = false;
+  smaller_after_ns_ = restore_after_ns_ = 0;
   if (builder_.joinable()) builder_.join();
   prepared_ = {};
   backend_ = "none";
@@ -461,6 +481,7 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
   const bool deck = wanted && settings.deck_60;
   const bool automatic = wanted && !deck && settings.automatic;
   const bool menu = deck && settings.menu_until_ns > arrived && settings.menu_until_ns - arrived <= 2000000000;
+  const bool was_deck = deck_enabled_;
   if (deck != deck_enabled_ || menu != menu_) {
     menu_ = menu;
     Flush();
@@ -471,6 +492,7 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
     pair_skipped_ = 0;
     tuner_ = {};
     std::lock_guard<std::mutex> lock(pace_mutex_);
+    if (deck != was_deck) cadence_ = {};
     deck_ = {};
     budget_ = {};
     sequence_ = {};
@@ -482,7 +504,10 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
   }
   probing_ = false;
   bool reduce_flow = false, pace_fills = false, restore = false;
+  bool compatible = false, prepare = false;
   if (menu) {
+    std::lock_guard lock(pace_mutex_);
+    cadence_.State(arrived, true, false, false);
     settings.multiplier = 1;
     settings.fps_cap = 0;
   } else if (deck) {
@@ -492,9 +517,11 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
     // Try the extended range during warm-up. If the optional prediction
     // pipeline failed to build, preserve the original native cutoff.
     const bool matching = engine_ && queue_ == &queue && slot_count_ == kDeckSlots && settings.compat == engine_compat_;
+    compatible = matching && !builder_.joinable();
     const bool real_first = settings.predict_30 && (!matching || engine_->CanPredict());
     sequence_.Begin(arrived);
     const auto mode = deck_.Observe(arrived, settings.refresh_hz, real_first);
+    cadence_.State(arrived, false, mode == DeckPacer::Mode::kBusy, deck_.pressure() == DeckPacer::Pressure::kGpu);
     if (mode == DeckPacer::Mode::kBusy) quality_.Pressure();
     restore = matching && reduced_flow_ && mode == DeckPacer::Mode::kFill && quality_.Ready();
     pace_fills = real_first && settings.refresh_hz >= 59 && settings.refresh_hz <= 60 &&
@@ -502,8 +529,12 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
     if (budget_.Observe(arrived, pace_fills)) ++samples_.recovery_hits;
     // ReallyZero already uses its coarsest grid above 1600 px. Never
     // trade detail for a late fence, unavailable image or compositor stall.
-    reduce_flow = deck_.pressure() == DeckPacer::Pressure::kGpu && !tried_reduced_flow_ &&
-                  extent_.width <= 1600 && matching && !builder_.joinable();
+    const bool can_reduce = !tried_reduced_flow_ && extent_.width <= 1600 && compatible;
+    reduce_flow = can_reduce && deck_.pressure() == DeckPacer::Pressure::kGpu &&
+                  !restoration_.joinable() && arrived >= smaller_after_ns_;
+    prepare = can_reduce && real_first && settings.refresh_hz >= 59 && settings.refresh_hz <= 60 &&
+              ((mode == DeckPacer::Mode::kFill && quality_.PrepareSmall(arrived)) ||
+               (preparing_small_ && deck_.pressure() == DeckPacer::Pressure::kGpu));
     settings.automatic = true;
     settings.multiplier = mode == DeckPacer::Mode::kFill ? 2 : 1;
     settings.fps_cap = DeckPacer::Target(settings.refresh_hz);
@@ -515,9 +546,12 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
       settings.fps_cap = probing_ ? 0 : tuner_.mode().cap;
     }
   }
-  if (restore || restoration_.joinable()) TryRestoreGrid(arrived, restore);
+  if (prepare || restore || restoration_.joinable()) TryGrid(arrived, restore, prepare, compatible);
   const bool generate = wanted && settings.Active() && EnsureEngine(queue, settings);
-  if (deck && builder_.joinable()) settings.multiplier = 1;
+  if (deck && builder_.joinable()) {
+    settings.multiplier = 1;
+    if (!menu) { std::lock_guard lock(pace_mutex_); ++cadence_.window.warming; }
+  }
   const bool native = (deck || automatic) && !settings.Active();
   if (generate && !deck) ApplyFpsCap(settings.fps_cap);
   const uint64_t now = deck ? arrived : NowNs();
@@ -662,15 +696,15 @@ VkResult Swapchain::Passthrough(Queue& queue, const VkPresentInfoKHR& info, bool
 #endif
   }
   VkResult result;
-#ifdef ZFGL_DUMP
   uint64_t sent = 0;
-#endif
   {
     std::scoped_lock lock(swapchain_mutex_, queue.mutex);
-#ifdef ZFGL_DUMP
-    sent = NowNs();
-#endif
+    if (deck_enabled_) sent = NowNs();
     result = device_.QueuePresentKHR(queue.handle, &present);
+  }
+  if (deck_enabled_ && result >= 0 && !menu_) {
+    std::lock_guard lock(pace_mutex_);
+    cadence_.Sent(sent, false);
   }
 #ifdef ZFGL_DUMP
   if (deck_enabled_) {
@@ -713,6 +747,7 @@ zerofg::InlinePacer::Plan Swapchain::PlanPair(const Settings& settings, uint64_t
       single_real = pending_ == 1 && !pending_fills_;
     }
     std::lock_guard<std::mutex> lock(pace_mutex_);
+    deck_.BeginPlan();
     auto times = deck_.Schedule(now, have_previous_, !idle, settings.predict_30 && engine_->CanPredict(), single_real);
     if (times.ahead > 0 && idle && budget_.Probe()) {
       // Schedule has consumed this slot. Keep the immediate, fenced real
@@ -720,9 +755,19 @@ zerofg::InlinePacer::Plan Swapchain::PlanPair(const Settings& settings, uint64_t
       times = {0, now, true, 0, true};
       ++samples_.recovery_probes;
     }
+    if (!have_previous_ || job.span_ns > DeckPacer::kMaxPairNs) {
+      cadence_.window.Finish(DeckWindow::Outcome::kHistory, false);
+    } else if (times.skipped) {
+      const auto miss = deck_.LastMiss();
+      cadence_.window.Finish(miss == DeckPacer::Pressure::kQueue ? DeckWindow::Outcome::kQueue :
+                             miss == DeckPacer::Pressure::kImage ? DeckWindow::Outcome::kImage :
+                             miss == DeckPacer::Pressure::kDisplay ? DeckWindow::Outcome::kDriver :
+                             DeckWindow::Outcome::kIntentional, false);
+    } else if (!times.generated_ns) ++cadence_.window.no_extra;
     job.ahead = times.ahead;
     job.short_search = times.short_search && !reduced_flow_;
-    job.iterations = quality_.Iterations(job.short_search, times.stable, reduced_flow_);
+    job.stable = times.stable;
+    job.search.requested = quality_.Iterations(job.short_search, times.stable, reduced_flow_);
     direct = times.direct;
     zerofg::InlinePacer::Plan plan;
     if (times.generated_ns) plan.outputs[plan.count++] = {times.generated_ns, 0.5f, false};
@@ -760,10 +805,12 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
     next_slot_ = 0;
   }
   if (have_previous_ && now - last_real_ns_ > kBreakNs) ForgetPair();
+  const uint64_t span = last_real_ns_ && now > last_real_ns_ ? now - last_real_ns_ : 0;
   last_real_ns_ = now;
 
   const uint64_t period = settings.refresh_hz > 0 && !probing_ ? uint64_t(1e9 / double(settings.refresh_hz)) : 0;
   Job job;
+  job.span_ns = span;
   bool direct = false, idle = false;
   auto plan = PlanPair(settings, now, period, job, direct, idle);
   latency_ns_ = plan.latency_ns;
@@ -792,6 +839,7 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
       {
         std::lock_guard<std::mutex> lock(pace_mutex_);
         deck_.Miss(now, DeckPacer::Pressure::kQueue);
+        if (plan.count > 1) cadence_.window.Finish(DeckWindow::Outcome::kQueue, false);
       }
       if (job.ahead > 0) ++skipped_count_;
       ++busy_slots_;
@@ -801,6 +849,10 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
       return Passthrough(queue, info);
     }
     if (ready != VK_SUCCESS) {
+      if (settings.deck_60 && plan.count > 1) {
+        std::lock_guard lock(pace_mutex_);
+        cadence_.window.Finish(DeckWindow::Outcome::kQueue, false);
+      }
       Fail("the GPU did not finish in time");
       retired_ = true;
       return Passthrough(queue, info);
@@ -838,6 +890,10 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
     return device_.QueueSubmit(queue.handle, 1, &submit, fence);
   };
   const auto failed = [&](VkResult result) {
+    if (settings.deck_60 && plan.count > 1 && (job.fills || (predict && !job.prediction_start_ns))) {
+      std::lock_guard lock(pace_mutex_);
+      cadence_.window.Finish(DeckWindow::Outcome::kDriver, job.fills);
+    }
     Fail("the submission failed (" + std::to_string(int(result)) + ")");
     retired_ = true;
     if (info.pResults) info.pResults[0] = result;
@@ -877,6 +933,10 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
       return shown;
     }
     if (shown < 0) {
+      if (job.deck_60) {
+        std::lock_guard lock(pace_mutex_);
+        cadence_.window.Finish(DeckWindow::Outcome::kDriver, false);
+      }
       // Destruction drains the copy. Do not acquire on a retired swapchain.
       if (info.pResults) info.pResults[0] = shown;
       return shown;
@@ -895,7 +955,19 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
     if (predict) {
       job.prediction_start_ns = NowNs();
       std::unique_lock<std::mutex> lock(pace_mutex_, std::try_to_lock);
-      if (lock.owns_lock()) job.risk = budget_.Forecast(job.prediction_start_ns, plan.outputs[i].present_ns);
+      if (lock.owns_lock()) {
+        const uint64_t due = plan.outputs[i].present_ns;
+        job.risk = budget_.Forecast(job.prediction_start_ns, due);
+        if (settings.refresh_hz >= 59 && settings.refresh_hz <= 60 && due > job.prediction_start_ns) {
+          job.search.requested = quality_.Choose(job.short_search, job.stable, reduced_flow_,
+                                                 job.span_ns, due - job.prediction_start_ns, job.prediction_start_ns);
+#ifndef ZFGL_DECK12_PACING
+          job.search.allow_spaced = job.stable && quality_.PressureLikely(job.prediction_start_ns) &&
+                                    job.span_ns >= 16800000 &&
+                                    job.span_ns <= 30500000 && !reduced_flow_;
+#endif
+        }
+      }
     }
     const bool late = predict && NowNs() >= plan.outputs[i].present_ns;
     const VkResult result = late ? VK_NOT_READY : TryAcquire(slot.acquired[job.count], &image, !settings.deck_60);
@@ -908,6 +980,8 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
       if (settings.deck_60) {
         std::lock_guard<std::mutex> lock(pace_mutex_);
         deck_.Miss(now, late ? DeckPacer::Pressure::kDisplay : DeckPacer::Pressure::kImage);
+        cadence_.window.Finish(late || result < 0 ? DeckWindow::Outcome::kDriver :
+                               DeckWindow::Outcome::kImage, !late);
         latency_ns_ = 0;
       }
       break;
@@ -1074,7 +1148,7 @@ void Swapchain::RecordOutputs(Slot& slot, Job& job, const std::array<float, kMax
       if (job.ahead > 0 && std::getenv("ZEROFG_TEST_REPEAT")) return zerofg::Status::kUnsupported;
 #endif
       if (job.ahead > 0)
-        return engine_->Predict(cmd, next_context_, a, b, job.ahead, out, job.iterations,
+        return engine_->Predict(cmd, next_context_, a, b, job.ahead, out, job.search,
                                 job.profile_stages ? job.timestamps : VK_NULL_HANDLE, device_.CmdWriteTimestamp);
       return engine_->Interpolate(cmd, next_context_, a, b, phases[i], out);
     };
@@ -1207,6 +1281,7 @@ void Swapchain::ReportStatus(const Settings& settings, uint64_t now, const char*
     if (deck_enabled_) {
       std::lock_guard<std::mutex> lock(pace_mutex_);
       ClearDeckSamples();
+      cadence_.Take();
     }
     return;
   }
@@ -1285,6 +1360,7 @@ void Swapchain::ReportStatus(const Settings& settings, uint64_t now, const char*
       status.repeat_driver = samples_.repeat_driver.TakeP95Ms();
       status.repeat_gpu = samples_.repeat_gpu.TakeP95Ms();
       status.menu = menu_;
+      status.cadence = cadence_.Take();
       status.late_pairs = std::exchange(samples_.next.late.pairs, 0);
       status.late_waits = std::exchange(samples_.next.late.waits, 0);
       status.late_submit = samples_.next.late.submit.TakeP95Ms();
@@ -1385,6 +1461,10 @@ void Swapchain::FenceLoop() {
     const VkResult result = wait(job.fence);
     if (result != VK_SUCCESS) {
       NoteResult(result);
+      if (job.deck_60 && job.fills) {
+        std::lock_guard lock(pace_mutex_);
+        cadence_.window.Finish(DeckWindow::Outcome::kQueue, true);
+      }
       job.count = 0;
     } else {
       job.done_ns = NowNs();
@@ -1424,7 +1504,10 @@ void Swapchain::FenceLoop() {
         if (job.prediction_start_ns) {
           budget_.Completed(job.prediction_start_ns, job.done_ns);
           sequence_.Done(job.issue_ns, job.done_ns > job.outputs[0].show_ns);
-          quality_.Sample(gpu_ns, job.done_ns - job.issue_ns, job.reduced_flow);
+          const bool continuous = job.search.continuous;
+          cadence_.Work(gpu_ns, job.reduced_flow, continuous);
+          quality_.Sample(gpu_ns, job.done_ns - job.issue_ns, job.reduced_flow, job.done_ns,
+                          job.done_ns - job.prediction_start_ns);
           if (job.risk != DeckBudget::Risk::kUnknown) {
             const bool risk = job.risk == DeckBudget::Risk::kLate;
             const bool late = job.done_ns > job.outputs[0].show_ns;
@@ -1528,12 +1611,21 @@ uint64_t Swapchain::PresentJob(const Job& job) {
 #ifdef ZFGL_DUMP
     WriteTrace(job, output, started, ended, result);
 #endif
-    if (result < 0) continue;
+    if (result < 0) {
+      if (job.deck_60 && !output.real) {
+        std::lock_guard lock(pace_mutex_);
+        cadence_.window.Finish(DeckWindow::Outcome::kDriver, true);
+      }
+      continue;
+    }
     ++shown_count_;
     ++presented_;
     if (job.deck_60) {
       std::lock_guard<std::mutex> lock(pace_mutex_);
       deck_.Submitted(started);
+      if (!output.real) cadence_.window.Finish(output.repeated ? DeckWindow::Outcome::kRepeat :
+                                               DeckWindow::Outcome::kSent, true);
+      if (!output.repeated) cadence_.Sent(started, !output.real);
       samples_.queue_lock.Add(started - queued);
       ++samples_.queue_samples;
       if (queue_end) { samples_.queue_end.Add(queue_end); ++samples_.timed; }
@@ -1556,8 +1648,12 @@ uint64_t Swapchain::PresentJob(const Job& job) {
         sequence_.Sent(job.issue_ns, started, samples_.next);
       } else if (job.ahead > 0 && !output.repeated) {
         samples_.rgba += output.direct_rgba;
-        samples_.medium += job.iterations == 3;
-        samples_.short_levels += job.iterations == 2;
+        samples_.medium += job.search.requested == 3;
+        samples_.short_levels += job.search.requested == 2;
+        cadence_.window.two += job.search.recorded == 2;
+        cadence_.window.three += job.search.recorded == 3;
+        cadence_.window.four += job.search.recorded == 4;
+        cadence_.window.cold += !job.search.continuous;
         ++predicted_frames_;
       }
     }

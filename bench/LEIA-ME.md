@@ -54,3 +54,9 @@ Para comparar a resposta de um título real, consulte a seção de métricas do 
 Na versão .5, `janelas_com_fase_estavel` conta quantas janelas após o aquecimento terminaram com **Real primeiro** e confirmações de apresentação estáveis a 60 Hz. Zero é esperado em 90 Hz ou sem confirmações regulares. Esse contador não mede o atraso do controle.
 
 Para a versão .6, use tela a 60 Hz e rode `python3 medir.py --variar`. Em `camada_mediana_p95_ms`, cada amostra mede o tempo que o jogo passa na camada até terminar o controle de ritmo. O resumo é a mediana dos p95 das janelas. `reais_sem_copia_por_fila` soma as vezes em que o jogo enviou um quadro original diretamente porque a cópia anterior ainda usava o recurso. Se o painel de FPS do ZeroFG sumir por um único quadro, pode ter sido esse desvio. Nenhuma dessas medidas inclui a resposta física da tela.
+
+## Cadência na .13
+
+No JSON, `resumo.cadencia` separa envios úteis de cópias por erro. O percentual na meta conta janelas de 900 a 1.100 ms entre 59 e 61 envios úteis/s depois do aquecimento. Uma janela com menu é excluída inteira. `menu_ms` registra o tempo de menu amostrado. Os percentis são máximos por janela. A maior sequência conta lacunas consecutivas acima de 25 ms.
+
+O primeiro extra e a recuperação partem da saída de uma pausa. Recuperar exige três intervalos consecutivos de 250 ms com ao menos 14 envios úteis em cada. Um campo nulo indica falta de observação. A confirmação dos reais é insuficiente para determinar a exibição dos extras ou a latência dos controles.

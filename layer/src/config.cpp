@@ -179,7 +179,7 @@ bool BiggerWindowElsewhere(uint32_t width, uint32_t height) {
   if (!file) return false;
   struct stat st{};
   timespec now{};
-  char text[4096];
+  char text[8192];
   const bool ok = fstat(fileno(file), &st) == 0 && clock_gettime(CLOCK_REALTIME, &now) == 0;
   text[fread(text, 1, sizeof(text) - 1, file)] = 0;
   fclose(file);
@@ -225,7 +225,7 @@ void WriteStatus(const StatusInfo& info) {
           "\"late_pairs\":%u,\"late_waits\":%u,\"late_submit_p95_ms\":%.3f,"
           "\"ontime_pairs\":%u,\"ontime_waits\":%u,\"ontime_submit_p95_ms\":%.3f,"
           "\"repeat_driver_p95_ms\":%.3f,\"repeat_gpu_p95_ms\":%.3f,"
-          "\"backend\":\"%s\",\"pid\":%d,\"time\":%lld}\n",
+          "\"backend\":\"%s\",\"pid\":%d,\"time\":%lld,",
           info.state, JsonEscape(info.reason).c_str(), info.width, info.height, info.multiplier, double(info.real_fps),
           double(info.shown_fps), double(info.fps_cap), info.automatic ? "true" : "false", double(info.refresh_hz),
           info.measured ? "true" : "false", double(info.latency_ms), double(info.gpu_ms), info.skipped,
@@ -248,6 +248,27 @@ void WriteStatus(const StatusInfo& info) {
           info.late_pairs, info.late_waits, info.late_submit,
           info.ontime_pairs, info.ontime_waits, info.ontime_submit, info.repeat_driver, info.repeat_gpu,
           info.backend, int(getpid()), static_cast<long long>(time(nullptr)));
+  const auto& c = info.cadence;
+  fprintf(file, "\"cadence\":{"
+          "\"planned\":%u,\"attempted\":%u,\"sent\":%u,\"repeats\":%u,"
+          "\"lost_image\":%u,\"lost_queue\":%u,\"lost_driver\":%u,\"lost_history\":%u,"
+          "\"intentional\":%u,\"no_extra\":%u,\"busy_reals\":%u,\"gpu_reals\":%u,"
+          "\"warming\":%u,\"useful\":%u,\"gaps\":%u,\"over25\":%u,"
+          "\"over33\":%u,\"run\":%u,\"gap_p95_us\":%u,\"gap_p99_us\":%u,"
+          "\"max_gap_us\":%u,\"menu_ms\":%u,\"busy_ms\":%u,\"game_ms\":%u,"
+          "\"build_ms\":%u,\"first_extra_ms\":%u,\"recovery_ms\":%u,\"recoveries\":%u,"
+          "\"two\":%u,\"three\":%u,\"four\":%u,\"cold\":%u,"
+          "\"gpu_count0\":%u,\"gpu_mean_us0\":%u,\"gpu_count1\":%u,\"gpu_mean_us1\":%u,"
+          "\"gpu_count2\":%u,\"gpu_mean_us2\":%u,\"gpu_count3\":%u,\"gpu_mean_us3\":%u}",
+          c.planned, c.attempted, c.sent, c.repeats, c.lost_image,
+          c.lost_queue, c.lost_driver, c.lost_history, c.intentional, c.no_extra,
+          c.busy_reals, c.gpu_reals, c.warming, c.useful, c.gaps,
+          c.over25, c.over33, c.run, c.gap_p95_us, c.gap_p99_us,
+          c.max_gap_us, c.menu_ms, c.busy_ms, c.game_ms, c.build_ms,
+          c.first_extra_ms, c.recovery_ms, c.recoveries, c.two, c.three,
+          c.four, c.cold, c.gpu_count[0], c.gpu_mean_us[0], c.gpu_count[1],
+          c.gpu_mean_us[1], c.gpu_count[2], c.gpu_mean_us[2], c.gpu_count[3], c.gpu_mean_us[3]);
+  fputs("}\n", file);
   const bool ok = fclose(file) == 0;
   if (!ok || rename(temporary.c_str(), path.c_str()) != 0) unlink(temporary.c_str());
 }

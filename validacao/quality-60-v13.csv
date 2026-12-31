@@ -1,0 +1,11 @@
+version,region,pairs,mean_abs_error,max_pair_mean_abs_error
+deck.12,stroke,21,0.0000,0.0000
+deck.12,strand,20,0.7140,1.0556
+deck.12,edge,20,1.8612,2.5701
+deck.12,revealed,20,4.7028,6.2348
+deck.12,cut,1,0.0000,0.0000
+deck.13,stroke,21,0.0000,0.0000
+deck.13,strand,20,0.7165,1.0750
+deck.13,edge,20,1.8683,2.6098
+deck.13,revealed,20,4.7002,6.3523
+deck.13,cut,1,0.0000,0.0000

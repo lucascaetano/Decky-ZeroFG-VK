@@ -114,13 +114,53 @@ class DeckQuality {
   uint32_t Iterations(bool near30, bool stable, bool reduced) const {
     return reduced ? 4 : near30 ? 2 : stable && medium_ ? 3 : 4;
   }
-  void Sample(uint64_t gpu, uint64_t elapsed, bool reduced) {
+  // Measured per swapchain (game session, format, extent, device). This is
+  // the time left AFTER presenting the real. No work on the critical path.
+  uint32_t Choose(bool near30, bool stable, bool reduced, uint64_t span, uint64_t left, uint64_t now) const {
+    const uint32_t base = Iterations(near30, stable, reduced);
+#ifndef ZFGL_DECK12_PACING
+    if (reduced || near30 || !stable || !span || !left || !PressureLikely(now)) return base;
+    if (recent_ + 500000 < left) return base;
+    // Two steps require continuity (confirmed again inside the engine).
+    // A spaced pair can only move from four to three.
+    return span >= 25640000 && span <= 30500000 ? 2 : 3;
+#else
+    (void)span;
+    (void)left;
+    (void)now;
+    return base;
+#endif
+  }
+  bool PressureLikely(uint64_t now) const {
+    return recent_ && last_cost_ && now >= last_cost_ && now - last_cost_ <= 500000000 &&
+           std::popcount(hot_mask_) >= 2;
+  }
+  bool PrepareSmall(uint64_t now) const {
+#ifdef ZFGL_DECK12_PACING
+    (void)now;
+    return false;
+#else
+    return last_cost_ && now >= last_cost_ && now - last_cost_ < 250000000 &&
+           std::popcount(grid_mask_) >= 2;
+#endif
+  }
+  void Sample(uint64_t gpu, uint64_t elapsed, bool reduced, uint64_t now = 0, uint64_t cost = 0) {
     if (!gpu) return;
     if (reduced) {
       if (gpu > 6000000 || elapsed > 13500000) spare_ = 0;
       else if (spare_ < 240) ++spare_;
       return;
     }
+    // Ignore missing timestamps, stale estimates and isolated CPU stalls.
+    if (now && last_cost_ && (now <= last_cost_ || now - last_cost_ > 500000000)) {
+      hot_mask_ = grid_mask_ = 0;
+      recent_ = 0;
+    }
+    last_cost_ = now;
+    hot_mask_ = ((hot_mask_ << 1) | unsigned(gpu >= 11500000)) & 7;
+    grid_mask_ = ((grid_mask_ << 1) | unsigned(gpu >= 16000000 && gpu < 19500000 && gpu <= elapsed &&
+                                           elapsed < 30000000)) & 7;
+    if (cost && cost <= 50000000) recent_ = recent_ ? (2 * recent_ + cost) / 3 : cost;
     if (gpu >= 11500000) {
       good_ = 0;
       if (hot_ < 5) ++hot_;
@@ -134,6 +174,8 @@ class DeckQuality {
   bool Ready() const { return spare_ == 240; }
   void Pressure() { spare_ = 0; }
  private:
+  uint64_t recent_ = 0, last_cost_ = 0;
+  unsigned hot_mask_ = 0, grid_mask_ = 0;
   bool medium_ = false;
   unsigned spare_ = 0, hot_ = 0, good_ = 0;
 };
@@ -227,6 +269,9 @@ class DeckPacer {
     return elapsed >= 1 && elapsed <= 1e9 ? uint64_t(elapsed) : 0;
   }
 
+  // Reason of the last rejected slot, for accounting only.
+  Pressure LastMiss() const { return last_miss_; }
+  void BeginPlan() { last_miss_ = Pressure::kNone; }
   struct Plan {
     uint64_t generated_ns = 0;  // zero means no work for the interpolator
     uint64_t real_ns = 0;       // zero means forward as soon as the fence signals
@@ -291,6 +336,17 @@ class DeckPacer {
       backoff_ = kRetryNs;
       return Change(Mode::kNative);
     }
+#ifndef ZFGL_DECK12_PACING
+    // One early retry after a mild transient at 60 Hz. Require real
+    // arrivals at a playable cadence. A recurring overload keeps backoff.
+    if (probe_left_ && now < retry_) {
+      if (!dynamic || panel_ != period_ || elapsed > 36000000 || elapsed < 13500000) probe_left_ = 0;
+      else if (--probe_left_ == 0) {
+        probe_until_ = retry_;
+        retry_ = now;
+      }
+    } else probe_left_ = 0;
+#endif
     if (now < retry_) return Change(Mode::kBusy);
     if (mean_ > (mode_ == Mode::kSlow ? 40000000u : 43000000u)) return Change(Mode::kSlow);
     const bool filling = mode_ == Mode::kFill;
@@ -370,7 +426,23 @@ class DeckPacer {
     const uint64_t forecast = predict && safe_motion ? Forecast() : mean_;
     const uint64_t extra = std::clamp(forecast, period_, 2 * period_) - period_;
     uint64_t next = cursor_ + period_;
-    if (predict && phase_locked() && mean_ + kTolerance < 2 * period_)
+    bool align = predict && phase_locked() && mean_ + kTolerance < 2 * period_;
+    bool hitch = span > mean_ + period_ / 2;
+#ifndef ZFGL_DECK12_PACING
+    if (align && safe_motion && panel_ == period_) {
+      // A single jump is not a new cadence yet. Do not slew the fill clock
+      // towards the previous cadence on that sample.
+      if (std::abs(int64_t(span) - int64_t(Recent(2))) > 4000000) align = false;
+      // After a sharp slowdown the eight-frame mean can still describe
+      // the faster scene for several frames. Avoid repeatedly losing a
+      // confirmed display clock on otherwise usable 30..59 fps pairs.
+      // Keep the backlog, drain and next-real FIFO checks below.
+      if (hitch && span <= 36000000 && std::all_of(intervals_.begin(), intervals_.end(), Usable) &&
+          (span > Recent(2) + 4000000 || span > Recent(3) + 4000000 || span > Recent(4) + 4000000))
+        hitch = false;
+    }
+#endif
+    if (align)
       next = phase_.Align(next, period_);
     // Keep the decision independent of changes in GPU time. At a fractional
     // ratio even a small cost change could swap two fills for two empty slots.
@@ -401,7 +473,7 @@ class DeckPacer {
       cursor_ = std::max(next, now > kTolerance ? now - kTolerance : now) + period_;
       return {0, now, true, 0, true};
     }
-    if (drain_ || (!predict && span < period_) || span > mean_ + period_ / 2) {
+    if (drain_ || (!predict && span < period_) || hitch) {
       drain_ = false;
       // An intentional gap, or jitter in the game, is not image starvation.
       return Miss(now, Pressure::kNone, predict);
@@ -453,7 +525,19 @@ class DeckPacer {
     ResetPhase();
     predicting_ = direct;
     // A swapchain with no spare image should not keep paying for history copies.
-    if (cause != Pressure::kNone && ++unavailable_ >= 6) Pause(now, cause);
+    last_miss_ = cause;
+    if (cause != Pressure::kNone) {
+      ++unavailable_;
+      if (cause != streak_cause_) { streak_cause_ = cause; streak_ = 0; }
+      ++streak_;
+#ifdef ZFGL_DECK12_PACING
+      if (unavailable_ >= 6) Pause(now, cause);
+#else
+      // Mixed failures remain bounded. A single missing image mixed with
+      // a slow present is not six consecutive misses of the same cause.
+      if (streak_ >= 6 || unavailable_ >= 8) Pause(now, streak_ >= 6 ? cause : Pressure::kQueue);
+#endif
+    }
     return {0, direct ? now : 0, true, 0, direct};
   }
 
@@ -512,7 +596,7 @@ class DeckPacer {
   // keep the conservative budget. Independently bound end-to-end backlog.
   void Complete(uint64_t issue, uint64_t done, uint64_t gpu_ns = 0, bool reduced_flow = false) {
     if (mode_ != Mode::kFill || done <= issue || issue < retry_) return;
-    unavailable_ = 0;
+    streak_ = unavailable_ = 0;
     const uint64_t elapsed = done - issue;
     const uint64_t work = gpu_ns ? gpu_ns : elapsed;
     cost_ = (3 * cost_ + std::min(work, period_ / 2)) / 4;
@@ -550,7 +634,10 @@ class DeckPacer {
       // short enough to notice a scene change. Stalls keep the full backoff.
       if (expensive_ >= 3 && !stuck && !drain_ && !queued_ && !blocked_ &&
           gpu_ns <= elapsed && work < 5 * period_ / 4) backoff_ = std::min(backoff_, 2 * kRetryNs);
-      Pause(done, expensive_ >= 3 ? Pressure::kGpu : Pressure::kQueue);
+      const bool mild = predicting_ && panel_ == period_ && expensive_ >= 3 &&
+                        !stuck && !drain_ && !queued_ && !blocked_ && gpu_ns <= elapsed &&
+                        gpu_ns < period_ * 117 / 100 && elapsed + 2500000 < std::min(mean_, latest);
+      Pause(done, expensive_ >= 3 ? Pressure::kGpu : Pressure::kQueue, mild);
     }
   }
 
@@ -617,6 +704,12 @@ class DeckPacer {
       for (int i = 1; i < 8; ++i) {
         if (std::abs(int64_t(Recent(i)) - int64_t(Recent(i + 1))) <= 4000000) continue;
         if (!phase_locked()) return ShortForecast();
+#ifndef ZFGL_DECK12_PACING
+        // Reserve less work immediately on a speedup. For a slowdown,
+        // expand the budget by at most one step until a second interval
+        // confirms it. This never changes the real frame's deadline.
+        if (i == 1) return std::min(Recent(1), mean_ + 4000000);
+#endif
         uint64_t sum = 0;
         for (int k = 1; k <= i; ++k) sum += Recent(k);
         return sum / i;
@@ -652,11 +745,30 @@ class DeckPacer {
 
   static bool Usable(uint64_t dt) { return dt >= 13500000 && dt <= 40000000; }
 
-  void Pause(uint64_t now, Pressure cause) {
+  void Pause(uint64_t now, Pressure cause, bool mild = false) {
     if (now < retry_) return;
     pressure_ = cause;
     retry_ = now + backoff_;
     backoff_ = std::min(8 * kRetryNs, 2 * backoff_);
+    probe_left_ = 0;
+#ifndef ZFGL_DECK12_PACING
+    if (mild && probe_until_ >= now + 500000000) {
+      // Repeated pressure on a failed probe: finish the original cooldown.
+      // Never shorten a hard failure or a queue/display pause.
+      retry_ = probe_until_;
+    } else if (mild && now >= next_probe_) {
+      // A probe is not a full cooldown. Charge the normal first pause
+      // only if it fails. Otherwise a one-second spike can cost two.
+      backoff_ = retry_ - now;
+      // Skip one fill for a small overrun, up to three for a larger one.
+      probe_left_ = mean_ >= 30000000 ? 2 : 4;
+      next_probe_ = now + 3000000000ull;
+    }
+    probe_until_ = 0;
+#else
+    (void)mild;
+#endif
+    streak_ = 0;
     slow_ = expensive_ = marginal_ = good_ = blocked_ = unavailable_ = 0;
   }
 
@@ -673,6 +785,7 @@ class DeckPacer {
       issued_ = cursor_ = last_fill_ = fifo_free_ = 0;
       ResetPhase();
       drain_ = false;
+      streak_ = 0;
       queued_ = blocked_ = slow_ = expensive_ = marginal_ = unavailable_ = 0;
     }
     return mode_;
@@ -690,6 +803,9 @@ class DeckPacer {
   std::array<uint64_t, 6> slack_{};
   size_t slack_index_ = 0;
   uint64_t advance_ = 0;
+  unsigned probe_left_ = 0, streak_ = 0;
+  Pressure last_miss_ = Pressure::kNone, streak_cause_ = Pressure::kNone;
+  uint64_t next_probe_ = 0, probe_until_ = 0;
   uint64_t retry_ = 0, backoff_ = kRetryNs;
   uint32_t slow_ = 0, expensive_ = 0, marginal_ = 0, good_ = 0, blocked_ = 0, unavailable_ = 0;
   uint64_t check_queue_ = 0, drain_backoff_ = kRetryNs / 2;

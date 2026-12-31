@@ -156,6 +156,7 @@ class AutoUpscale:
         self.panel = None
         self.manual = False
         self.retry = 0.0
+        self.soft_since = None
 
     def _set(self, display, atom, value):
         try:
@@ -175,6 +176,7 @@ class AutoUpscale:
                 return 0.0, ""
             if appid != self.game:
                 self.game, self.manual, self.retry = appid, False, 0.0
+                self.soft_since = None
             if not appid and not self.owned and not watch_menu:
                 return detect_refresh(self.run), ""
             return self._probe(appid, status)
@@ -240,7 +242,16 @@ class AutoUpscale:
         if type(width) is not int or type(height) is not int or not (0 < width < 1280 and 0 < height < 800):
             return "upscaleNative"
         now = time.monotonic()
-        if status.get("deck_pressure") or status.get("deck_mode") == "busy":
+        # A lost swapchain image or a short queue drain is not evidence
+        # that FSR stressed the GPU. Avoid two filter flips for one incident.
+        pressure = status.get("deck_pressure")
+        if self.owned and pressure in ("image", "queue") and now >= self.retry:
+            if self.soft_since is None:
+                self.soft_since = now
+            if now - self.soft_since < 2:
+                return ""
+        self.soft_since = None
+        if pressure or status.get("deck_mode") == "busy":
             self.retry = now + 15
         return "upscaleBusy" if now < self.retry else ""
 

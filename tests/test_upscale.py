@@ -101,10 +101,30 @@ class UpscaleTest(unittest.TestCase):
     def test_busy_cooldown_restores_and_retries(self):
         with mock.patch("zerofg_vk.upscale.time.monotonic", side_effect=[1, 2, 16, 17]):
             self.poll()
+            self.assertEqual(self.poll(deck_pressure="gpu"), "upscaleBusy")
+            self.assertEqual(self.values[FILTER], 0)
+            self.assertEqual(self.poll(), "upscaleBusy")
+            self.assertEqual(self.poll(), "upscaleSelected")
+
+    def test_preserve_fsr_through_isolated_queue_and_image_loss(self):
+        with mock.patch("zerofg_vk.upscale.time.monotonic", side_effect=[1, 3, 3.1, 5, 7, 9, 23, 24]):
+            self.poll()
+            self.assertEqual(self.poll(deck_pressure="queue"), "upscaleSelected")
+            self.assertEqual(self.poll(deck_pressure="queue"), "upscaleSelected")
+            self.assertEqual(self.poll(), "upscaleSelected")
+            self.assertEqual(self.poll(deck_pressure="image"), "upscaleSelected")
+            self.assertEqual(len(self.writes), 1)
             self.assertEqual(self.poll(deck_pressure="queue"), "upscaleBusy")
             self.assertEqual(self.values[FILTER], 0)
             self.assertEqual(self.poll(), "upscaleBusy")
             self.assertEqual(self.poll(), "upscaleSelected")
+
+    def test_preexisting_pressure_and_driver_stall(self):
+        self.assertEqual(self.poll(deck_pressure="queue"), "upscaleBusy")
+        self.assertFalse(self.writes)
+        self.scale.poll(None, {})
+        self.poll()
+        self.assertEqual(self.poll(deck_pressure="display"), "upscaleBusy")
 
     def test_legacy_filter_and_close(self):
         self.values.pop(FILTER)

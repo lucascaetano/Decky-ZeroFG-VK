@@ -112,7 +112,9 @@ class Swapchain {
     VkFence fence = VK_NULL_HANDLE;
     VkQueryPool timestamps = VK_NULL_HANDLE;
     bool fills = false, reduced_flow = false, short_search = false;
-    uint32_t iterations = 4;
+    zerofg::DeckSearch search;
+    bool stable = false;
+    uint64_t span_ns = 0;
     float ahead = 0;
     uint64_t issue_ns = 0, done_ns = 0;  // game present, observed fence (0 when handed directly to WSI)
     uint64_t prediction_start_ns = 0;
@@ -139,6 +141,7 @@ class Swapchain {
     zerofg::Status status = zerofg::Status::kUnsupported;
     const char* backend = "none";
     bool reduced_flow = false;
+    uint64_t duration_ns = 0;
   };
 
   bool EnsureEngine(Queue& queue, const Settings& settings);
@@ -191,11 +194,12 @@ class Swapchain {
   DeckTiming timing_;
   std::mutex timing_query_;
   bool direct_storage_ = false, menu_ = false;
-  void TryRestoreGrid(uint64_t now, bool eligible);
+  void TryGrid(uint64_t now, bool restore, bool reduce, bool compatible);
   std::thread restoration_;
   EngineBuild restored_;
   std::atomic<bool> restore_ready_{false};
-  bool restoring_ = false;
+  bool restoring_ = false, preparing_small_ = false;
+  uint64_t smaller_after_ns_ = 0;
   uint64_t restore_after_ns_ = 0;
   bool retired_ = false, failed_ = false, failed_compat_ = false, engine_compat_ = false;
   bool tried_reduced_flow_ = false, reduced_flow_ = false;
@@ -249,6 +253,7 @@ class Swapchain {
   DeckPacer deck_;
   DeckBudget budget_;
   DeckQuality quality_;
+  DeckCadence cadence_;  // pace_mutex_, survives ordinary status boundaries
   DeckSequence sequence_;
   unsigned stage_counter_ = 0;  // game thread
   struct Samples {

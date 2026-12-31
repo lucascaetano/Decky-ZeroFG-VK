@@ -32,10 +32,26 @@ class DeckPackageTest(unittest.TestCase):
         self.header[:7] = b"\x7fELF\x02\x01\x01"
         self.header[16:20] = b"\x03\x00\x3e\x00"
         self.lib.write_bytes(self.header + b"predict_30 deck_pressure reduced_flow generation_p95_ms completion_p95_ms "
-                             b"direct_reals predicted_frames phase_locked layer_p95_ms busy_slots")
+                             b"direct_reals predicted_frames phase_locked layer_p95_ms busy_slots "
+                             b"gap_p99_us gpu_count3 first_extra_ms lost_history")
         (self.root / "dist/index.js").write_bytes(
             b"predict_30 deck_pressure reduced_flow vkd3d_low_latency 30 to 59 fps "
             b"lucascaetano/Decky-ZeroFG-VK utilities/install_plugin decky-zerofg-vk-deck-updates-v1")
+
+    def test_useful_windows_omit_menu_and_repeats(self):
+        status = dict(deck_mode="predict", shown_fps=60, real_fps=30, skipped=0)
+        steady = dict(status, cadence=dict(useful=60, game_ms=1000, gap_p95_us=18000))
+        loss = dict(status, cadence=dict(useful=58, game_ms=1000, repeats=2, over25=3))
+        menu = dict(status, cadence=dict(useful=1, game_ms=300, menu_ms=700))
+        result = medir.summarize([status, status, menu, steady, loss])
+        self.assertEqual((result["janelas"], result["menu_ms"]), (2, 700))
+        c = result["cadencia"]
+        self.assertEqual((c["envios_uteis_fps"], c["percentual_59_a_61"], c["lacunas_25_por_min"]), (59, 50, 90))
+        self.assertIsNone(c["exibicao_fps"])
+        self.assertEqual(c["decisoes"]["repeats"], 2)
+        self.assertIsNone(medir.summarize([status])["cadencia"])
+        with self.assertRaises(ValueError):
+            medir.summarize([menu] * 5)
 
     def test_rejects_stale_panel_or_layer(self):
         panel = self.root / "dist/index.js"

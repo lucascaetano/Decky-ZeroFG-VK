@@ -29,6 +29,88 @@ static int g_failed = 0;
   } while (0)
 
 #include "test_timing.cpp"
+#include "deck_cadence.h"
+
+static void TestDeck13() {
+  constexpr uint64_t ms = 1000000, base = 1000 * ms;
+  DeckCadence c;
+  using End = DeckWindow::Outcome;
+  c.window.Finish(End::kSent, true);
+  c.window.Finish(End::kRepeat, true);
+  c.window.Finish(End::kHistory, false);
+  c.Work(8000000, false, true);
+  c.Work(6000000, false, true);
+  c.Work(5000000, true, false);
+  c.State(base, false, true, true);
+  c.Sent(base, false);
+  c.Sent(base + 34 * ms, false);
+  c.State(base + 60 * ms, false, false, false);
+  c.Sent(base + 60 * ms, false);
+  auto w = c.Take();
+  EXPECT(w.planned == 3 && w.attempted == 2 && w.sent == 1 && w.repeats == 1 &&
+         w.lost_history == 1 && w.useful == 3, "counted a repeat as a useful send");
+  EXPECT(w.over25 == 2 && w.over33 == 1 && w.run == 2 && w.gap_p95_us == 34000 &&
+         w.gap_p99_us == 34000 && w.busy_ms == 60, "wrong gap or pressure summary");
+  EXPECT(w.gpu_mean_us[0] == 7000 && w.gpu_count[0] == 2 && w.gpu_mean_us[3] == 5000,
+         "mixed dissimilar GPU costs");
+  for (int i = 1; i <= 46; ++i) {
+    auto t = base + 60 * ms + i * 16666667ull;
+    if (!(i % 2)) c.State(t, false, false, false);
+    c.Sent(t, i % 2);
+  }
+  c.State(base + 830 * ms, true, false, false);
+  c.Sent(base + 850 * ms, false);
+  c.State(base + 890 * ms, false, false, false);
+  c.Sent(base + 890 * ms, false);
+  w = c.Take();
+  c.State(base + 1090 * ms, false, false, false);
+  c.Sent(base + 1090 * ms, false);
+  auto hitch = c.Take();
+  EXPECT(hitch.game_ms == 200 && hitch.max_gap_us == 200000 && hitch.over33 == 1, "hidden hitch");
+  EXPECT(w.first_extra_ms == 16 && w.recovery_ms == 750 && w.recoveries == 1 &&
+         w.menu_ms == 60 && w.useful == 47 && w.gaps == 46 && !w.over25 &&
+         !w.gpu_count[0] && !w.busy_ms, "recovery, reset or menu exclusion failed");
+#ifndef ZFGL_DECK12_PACING
+  DeckQuality q;
+  q.Sample(17 * ms, 18 * ms, false, base, 18 * ms);
+  q.Sample(2 * ms, 19 * ms, false, base + 33 * ms, 18 * ms);
+  EXPECT(!q.PressureLikely(base + 55 * ms), "mistook CPU delay for GPU pressure");
+  q.Sample(17 * ms, 18 * ms, false, base + 66 * ms, 18 * ms);
+  auto t = base + 100 * ms;
+  EXPECT(q.PrepareSmall(t) && q.Choose(false, true, false, 27 * ms, 12 * ms, t) == 2 &&
+         q.Choose(false, true, false, 22 * ms, 12 * ms, t) == 3, "no early relief");
+  EXPECT(q.Choose(false, false, false, 27 * ms, 12 * ms, t) == 4 &&
+         q.Choose(false, true, false, 27 * ms, 21 * ms, t) == 4 &&
+         q.Choose(false, true, false, 27 * ms, 12 * ms, t + base) == 4 &&
+         !q.PrepareSmall(t + base), "shortened a healthy or stale pair");
+  DeckQuality severe;
+  for (int i = 0; i < 3; ++i) severe.Sample(20 * ms, 21 * ms, false, t + i * ms, 21 * ms);
+  EXPECT(!severe.PrepareSmall(t + 4 * ms), "speculative build during severe saturation");
+  using Mode = DeckPacer::Mode;
+  using Pressure = DeckPacer::Pressure;
+  for (unsigned cost : {18, 20}) {
+    DeckPacer p;
+    auto next = [&]() { return p.Observe(t += 33333333, 60, true); };
+    for (int i = 0; i < 32; ++i)
+      if (next() == Mode::kFill) p.Schedule(t, true, false, true);
+    for (int i = 0; i < 3; ++i) {
+      next();
+      auto plan = p.Schedule(t, true, false, true);
+      EXPECT(plan.ahead > 0, "missing real-first pair");
+      p.Complete(t, t + cost * ms + 500000, cost * ms);
+    }
+    EXPECT(next() == Mode::kBusy && p.pressure() == Pressure::kGpu, "ignored overload");
+    EXPECT(next() == (cost == 18 ? Mode::kFill : Mode::kBusy), "wrong GPU retry");
+  }
+  DeckPacer mixed;
+  for (int i = 0; i < 25; ++i) mixed.Observe(t += 33333333, 60, true);
+  for (int i = 0; i < 8; ++i) {
+    mixed.Miss(t, i % 2 ? Pressure::kQueue : Pressure::kImage);
+    EXPECT(mixed.Observe(t += 33333333, 60, true) == (i == 7 ? Mode::kBusy : Mode::kFill),
+           "unbounded or premature mixed pause at %d", i);
+  }
+#endif
+}
 
 static void TestDeck12() {
   DeckQuality q;
@@ -1146,6 +1228,7 @@ static void TestDeckBudget() {
 }
 
 int main() {
+  TestDeck13();
   TestDeckTiming();
   TestDeck12();
   TestDeckBudget();

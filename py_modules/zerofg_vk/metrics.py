@@ -120,6 +120,60 @@ class _Details:
                 "stats": {key: _stats(values) for key, values in self.values.items()}}
 
 
+# Status windows are sampled, not a continuous event stream. The maximum
+# window percentile is not the percentile of the entire session.
+_CAD_MAX = ("run", "gap_p95_us", "gap_p99_us", "max_gap_us", "first_extra_ms", "recovery_ms")
+_CAD_END = ("sent", "repeats", "lost_image", "lost_queue", "lost_driver", "lost_history", "intentional")
+_CAD_SUM = ("planned", "attempted", *_CAD_END, "no_extra", "busy_reals", "gpu_reals", "warming",
+            "useful", "gaps", "over25", "over33", "busy_ms", "game_ms", "build_ms", "recoveries",
+            "two", "three", "four", "cold", *(f"gpu_count{i}" for i in range(4)))
+_CAD_MEAN = tuple(f"gpu_mean_us{i}" for i in range(4))
+_CAD_TOTAL = tuple(f"gpu_total_us{i}" for i in range(4))
+_CAD_RAW = (*_CAD_MAX, *_CAD_SUM, *_CAD_MEAN, "menu_ms")
+_CAD_REPORT = (*_CAD_MAX, *_CAD_SUM, *_CAD_TOTAL, "windows", "eligible", "target")
+
+
+def _coherent_cadence(c):
+    return (c["planned"] == sum(c[k] for k in _CAD_END)
+            and c["attempted"] <= c["planned"] and c["busy_ms"] <= c["game_ms"]
+            and c["gpu_reals"] <= c["busy_reals"] and c["over33"] <= c["over25"] <= c["gaps"]
+            and c["gap_p95_us"] <= c["gap_p99_us"]
+            and c["two"] + c["three"] + c["four"] <= c["sent"] and c["cold"] <= c["sent"])
+
+
+def _add_cadence(row, c):
+    row.update({k: c[k] for k in _CAD_SUM})
+    for k in _CAD_MAX:
+        row[k] = max(row[k], c[k])
+    for i, key in enumerate(_CAD_TOTAL):
+        row[key] += c[_CAD_MEAN[i]] * c[f"gpu_count{i}"]
+    row["windows"] += 1
+    ms = c["game_ms"]
+    eligible = 900 <= ms <= 1100
+    row["eligible"] += eligible
+    row["target"] += eligible and 59 * ms <= c["useful"] * 1000 <= 61 * ms
+
+
+def _valid_cadence(rows, follow):
+    if type(rows) is not dict or "all" not in rows or not rows.keys() <= follow.keys():
+        return False
+    for name, row in rows.items():
+        if not _keys(row, _CAD_REPORT):
+            return False
+        n = row["windows"]
+        if not _count(n, follow[name]["counts"]["windows"]) or not n:
+            return False
+        if any(not _count(row[k], _MAX_COUNT * n) for k in _CAD_SUM + _CAD_MAX):
+            return False
+        if any(not _count(row[k], row[f"gpu_count{i}"] * _MAX_COUNT) for i, k in enumerate(_CAD_TOTAL)):
+            return False
+        if not (_count(row["eligible"], n) and _count(row["target"], row["eligible"]) and _coherent_cadence(row)):
+            return False
+    parts = [row for name, row in rows.items() if name != "all"]
+    return bool(parts) and all(value == (max if k in _CAD_MAX else sum)(r[k] for r in parts)
+                               for k, value in rows["all"].items())
+
+
 class Window:
     """Aggregate up to five minutes of two-second samples for one consenting game."""
 
@@ -132,11 +186,19 @@ class Window:
         self._bands = {}
         self._details = {}
         self._follow = {}
+        self._cadence = {}
+        self._menu_ms = 0
 
     def add(self, status, prefs, upscale, hz, watts):
         if (self.count >= MAX_SAMPLES or type(status) is not dict or type(prefs) is not dict
                 or status.get("fresh", True) is not True or status.get("state") not in _STATES):
             return False
+        c = status.get("cadence")
+        valid_c = _counts(c, _CAD_RAW, _MAX_COUNT) and _coherent_cadence(c)
+        if status.get("menu_suspended") is True or (valid_c and c["menu_ms"]):
+            if valid_c:
+                self._menu_ms = min(_MAX_COUNT, self._menu_ms + c["menu_ms"])
+            return False  # skip mixed windows as well
         real, shown = status.get("real_fps"), status.get("shown_fps")
         if not _number(real, _FPS) or not real or not _number(shown, _FPS):
             return False
@@ -157,6 +219,10 @@ class Window:
                     if group not in self._follow:
                         self._follow[group] = _Follow()
                     self._follow[group].add(status)
+                    if valid_c and c["game_ms"]:
+                        if group not in self._cadence:
+                            self._cadence[group] = Counter()
+                        _add_cadence(self._cadence[group], c)
         size = status.get("width"), status.get("height")
         resolution = _SIZES.get(size, "other") if all(type(x) is int for x in size) else "other"
         pressure = status.get("deck_pressure", "")
@@ -200,6 +266,9 @@ class Window:
             result["diagnostics"] = {key: details.summary() for key, details in self._details.items()}
         if self._follow:
             result["sequence"] = {k: v.summary() for k, v in self._follow.items()}
+        if self._cadence:
+            result["cadence"] = {k: dict(v) for k, v in self._cadence.items()}
+            result["menu_ms"] = self._menu_ms
         return result
 
 
@@ -282,7 +351,8 @@ def valid_summary(data):
     """Revalidate an untrusted JSON object before upload, including every nested key."""
     keys = ("samples", *_GROUPS, "on", "totals", "stats", "by_fps")
     if not (_keys(data, keys) or _keys(data, (*keys, "diagnostics"))
-            or _keys(data, (*keys, "diagnostics", "sequence"))):
+            or _keys(data, (*keys, "diagnostics", "sequence"))
+            or _keys(data, (*keys, "diagnostics", "sequence", "cadence", "menu_ms"))):
         return False
     n = data["samples"]
     if not _count(n, MAX_SAMPLES) or not n:
@@ -308,4 +378,6 @@ def valid_summary(data):
     return (all(sum(series[key]["n"] for series in bands.values()) == data["stats"][key]["n"]
                 for key in _BY_FPS)
             and ("diagnostics" not in data or _valid_details(data["diagnostics"], bands, n))
-            and ("sequence" not in data or _valid_follow(data["sequence"], data["diagnostics"])))
+            and ("sequence" not in data or _valid_follow(data["sequence"], data["diagnostics"]))
+            and ("cadence" not in data or (_count(data["menu_ms"], _MAX_COUNT)
+                                           and _valid_cadence(data["cadence"], data["sequence"]))))

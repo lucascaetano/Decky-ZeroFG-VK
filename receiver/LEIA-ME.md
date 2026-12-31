@@ -15,7 +15,18 @@ O PC consulta o endereço informado a cada 45 segundos. Com vários relatórios 
 
 ## Atualizar o receptor
 
-Pare o receptor conforme as instruções abaixo. Extraia os arquivos do ZIP do receptor .12 na mesma pasta, mantendo `dados` e os atalhos. Remova o arquivo de parada que criou e reinicie o receptor. A atualização pelo Decky é independente. O receptor .12 lê as versões anteriores. O receptor .11 ainda recebe as métricas que conhece e o da .10 continua recebendo o resumo básico. Um relatório já retirado pelo receptor antigo não volta à fila para ganhar os campos adicionais.
+Pare o receptor conforme as instruções abaixo. Extraia os arquivos do ZIP do receptor .13 na mesma pasta, mantendo `dados` e os atalhos. Remova o arquivo de parada que criou e reinicie o receptor. A atualização pelo Decky é independente. O receptor .13 lê as versões anteriores. Cada receptor .12 ou .11 ainda recebe as métricas que conhece e o da .10 continua recebendo o resumo básico. Um relatório já retirado pelo receptor antigo não volta à fila para ganhar os campos adicionais.
+
+## Cadência da .13
+
+O PC tenta `pull4` e aceita as projeções anteriores quando o Deck não reconhece a operação. Os relatórios continuam opcionais por jogo, com o mesmo pareamento. O formato 4 acrescenta `diagnostics.cadence` ao resumo por versão e faixa de FPS. Um menu detectado exclui a janela inteira. `menu_ms` soma somente a duração observada do menu, no resumo por versão.
+
+- `useful_fps` usa o tempo de jogo amostrado e exclui cópias por erro. `target_window_pct` conta janelas de 900 a 1.100 ms com 59 a 61 envios úteis/s. `display_fps` permanece nulo sem provas de exibição dos extras.
+- `planned` soma os desfechos de cada extra. `sent` indica envio concluído, `repeats` indica cópia e `lost_*` separa as perdas. `busy_ms` mede a pausa. `first_extra_ms` e `recovery_ms` medem a partir da saída da pausa até o primeiro extra e até três intervalos seguidos de 250 ms com ao menos 14 envios úteis cada. Zero indica ausência de observação conclusiva.
+- `over25_per_min` e `over33_per_min` contam intervalos maiores que 25 e 33,33 ms por minuto amostrado. `run` é a maior sequência observada acima de 25 ms. `gap_p95_us` e `gap_p99_us` são os maiores percentis de uma janela, em microssegundos.
+- `two`, `three` e `four` contam limites efetivos de busca gravados pelo motor. As médias `gpu_mean_ms0` a `gpu_mean_ms3` correspondem a grade completa com par contínuo, completa sem continuidade, reduzida com par contínuo e reduzida sem continuidade. Só aparecem com amostras de GPU.
+
+O PC recebe amostras periódicas. Uma recuperação pode ocorrer fora das janelas coletadas. Para uma sequência contínua, use o teste portátil.
 
 ## Sequências da .12
 
