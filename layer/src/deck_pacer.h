@@ -14,16 +14,28 @@ namespace zfgl {
 // delivers an extra frame is free to submit while the game sleeps.
 class RealFrameClock {
  public:
-  uint64_t Deadline(uint64_t now, double cap) {
+  // (25 + 1.15) / (2 * (25 - 1.15)) < 0.55, the engine's motion bound.
+  static constexpr uint64_t kEarly = 1150000;
+
+  uint64_t Deadline(uint64_t now, double cap, uint64_t advance = 0) {
     const uint64_t period = cap > 0 ? uint64_t(1e9 / cap) : 0;
     if (period != period_) {
       period_ = period;
-      next_ = 0;
+      next_ = borrowed_ = 0;
     }
     if (!period) return 0;
-    if (next_ > now && next_ - now <= period) {
+    // The game can return in less time than we advanced it. In that
+    // case the next grid point is legitimately > one period away.
+    const uint64_t max_wait = period + borrowed_;
+    borrowed_ = 0;
+    if (next_ > now && next_ - now <= max_wait) {
       const uint64_t deadline = next_;
       next_ += period;
+      // Borrow only existing sleep. Never move the underlying clock.
+      if (cap == 40 && advance && advance <= kEarly && deadline > now + advance) {
+        borrowed_ = advance;
+        return deadline - advance;
+      }
       return deadline;
     }
     // Absorb small wake-up errors, but never repay a stall with a burst.
@@ -33,7 +45,7 @@ class RealFrameClock {
   }
 
  private:
-  uint64_t period_ = 0, next_ = 0;
+  uint64_t period_ = 0, next_ = 0, borrowed_ = 0;
 };
 
 // One reporting interval of real frames. Sampling and summarizing never allocate.
@@ -142,18 +154,28 @@ class DeckQuality {
   }
   // Measured per swapchain (game session, format, extent, device). This is
   // the time left AFTER presenting the real. No work on the critical path.
-  uint32_t Choose(bool near30, bool stable, bool reduced, uint64_t span, uint64_t left, uint64_t now) const {
+  uint32_t Choose(bool near30, bool stable, bool reduced, uint64_t span, uint64_t left, uint64_t now,
+                  bool fixed40 = false) const {
     const uint32_t base = Iterations(near30, stable, reduced);
 #ifndef ZFGL_DECK12_PACING
-    if (reduced || near30 || !stable || !span || !left || !PressureLikely(now)) return base;
-    if (recent_ + 500000 < left) return base;
+    if (reduced || near30 || !stable || !span || !left) return base;
     // Two steps require continuity (confirmed again inside the engine).
     // A spaced pair can only move from four to three.
-    return span >= 25640000 && span <= 30500000 ? 2 : 3;
+    if (PressureLikely(now) && recent_ + 500000 >= left)
+      return span >= 25640000 && span <= 30500000 ? 2 : 3;
+    // Fractional fills can have only 12-13 ms. Two GPU-heavy passes
+    // and a measured residual close to that deadline justify one less
+    // fine iteration. Never infer GPU pressure from a CPU wake alone.
+    if (fixed40 && span >= 22000000 && span <= 28000000 && left <= 14000000 &&
+        last_cost_ && now >= last_cost_ && now - last_cost_ <= 250000000 &&
+        std::popcount(tight_mask_) >= 2 && recent_ + 1500000 >= left)
+      return 3;
+    return base;
 #else
     (void)span;
     (void)left;
     (void)now;
+    (void)fixed40;
     return base;
 #endif
   }
@@ -179,10 +201,11 @@ class DeckQuality {
     }
     // Ignore missing timestamps, stale estimates and isolated CPU stalls.
     if (now && last_cost_ && (now <= last_cost_ || now - last_cost_ > 500000000)) {
-      hot_mask_ = grid_mask_ = 0;
+      hot_mask_ = grid_mask_ = tight_mask_ = 0;
       recent_ = 0;
     }
     last_cost_ = now;
+    tight_mask_ = ((tight_mask_ << 1) | unsigned(gpu >= 10000000 && gpu <= cost && cost <= 50000000)) & 7;
     hot_mask_ = ((hot_mask_ << 1) | unsigned(gpu >= 11500000)) & 7;
     grid_mask_ = ((grid_mask_ << 1) | unsigned(gpu >= 16000000 && gpu < 19500000 && gpu <= elapsed &&
                                            elapsed < 30000000)) & 7;
@@ -201,7 +224,7 @@ class DeckQuality {
   void Pressure() { spare_ = 0; }
  private:
   uint64_t recent_ = 0, last_cost_ = 0;
-  unsigned hot_mask_ = 0, grid_mask_ = 0;
+  unsigned hot_mask_ = 0, grid_mask_ = 0, tight_mask_ = 0;
   bool medium_ = false;
   unsigned spare_ = 0, hot_ = 0, good_ = 0;
 };
@@ -306,6 +329,7 @@ class DeckPacer {
     bool direct = false;        // real only: signal the copy and present it without a host wait
     bool short_search = false;  // limit fine refinement on consecutive 30 -> 60 pairs
     bool stable = false;
+    uint64_t advance = 0;       // optional early return on a real-only 40 fps slot
   };
 
   Mode mode() const { return mode_; }
@@ -316,17 +340,27 @@ class DeckPacer {
 
   // Observe the game at entry to present, before any work or wait imposed by the layer.
   // A short moving window and separate entry/exit thresholds reject one-off spikes.
-  Mode Observe(uint64_t now, double hz, bool real_first = false) {
+  Mode Observe(uint64_t now, double hz, bool real_first = false, unsigned cap = 0) {
     const uint64_t period = uint64_t(std::llround(1e9 / Target(hz)));
     const uint64_t panel = hz > kTargetFps ? uint64_t(std::llround(1e9 / hz)) : period;
+    const unsigned fixed = real_first && hz >= 59 && hz <= 60 && (cap == 30 || cap == 40) ? cap : 0;
     if (!last_ || now <= last_ || now - last_ > kStallNs ||
         std::max(period, period_) - std::min(period, period_) > period / 100) {
       *this = DeckPacer{};
       period_ = period;
       panel_ = panel;
+      cap_ = fixed;
       last_ = now;
       return mode_;
     }
+    if (fixed != cap_) {
+      leaving_cap_ = cap_ && !fixed && real_first ? 8 : 0;
+      cap_ = fixed;
+      fixed_samples_ = alternating_ = 0;
+      // The old ratio no longer predicts fill slots. Keep the actual
+      // FIFO occupancy, display feedback and all pressure cooldowns.
+      cursor_ = now;
+    } else if (fixed && fixed_samples_ < 8) ++fixed_samples_;
     if (phase_.anchor && now > phase_.anchor + 4 * period) phase_ = {now};
     if (panel != panel_) {
       phase_ = {now};
@@ -375,6 +409,13 @@ class DeckPacer {
     } else probe_left_ = 0;
 #endif
     if (now < retry_) return Change(Mode::kBusy);
+    if (leaving_cap_) {
+      --leaving_cap_;
+      // A fast game can double its submission rate immediately when
+      // uncapped. Do not spend the old eight-sample mean on more fills.
+      if (elapsed < period_ * 9 / 10 || (mode_ == Mode::kNative && elapsed <= native_limit))
+        return Change(Mode::kNative);
+    }
     if (mean_ > (mode_ == Mode::kSlow ? 40000000u : 43000000u)) return Change(Mode::kSlow);
     const bool filling = mode_ == Mode::kFill;
     // At 59 fps there is just one spare tick per second. Leave a dead band
@@ -404,7 +445,10 @@ class DeckPacer {
     const uint64_t previous = issued_;
     issued_ = now;
     const bool dynamic = allow_prediction && period_ <= 17000000;
-    const uint64_t slow_limit = predicting_ ? 36500000u : 35000000u;
+    // At a 30 fps ceiling, 27 fps can still supply a safe pair. Avoid
+    // switching to interpolation and holding the real on a mild dip.
+    const bool fixed = dynamic && cap_ && fixed_samples_ >= 3;
+    const uint64_t slow_limit = fixed ? 38000000u : predicting_ ? 36500000u : 35000000u;
     const bool prefer_real = dynamic && mean_ <= slow_limit;
     if (!have_previous || !previous || now <= previous || now - previous > kMaxPairNs) {
       alternating_ = 0;
@@ -432,6 +476,12 @@ class DeckPacer {
         ++samples;
       }
       safe_motion = samples >= 7 && sum / samples <= slow_limit;
+      // A long load followed by a fast catch-up can poison two of
+      // eight samples. Rebuild on two fresh pairs, never across the gap.
+      if (!safe_motion && fixed && samples >= 5 && samples < 7 && !blocked_ && !backlog &&
+          span >= 23000000 && span <= slow_limit && Recent(2) >= 23000000 && Recent(2) <= slow_limit &&
+          std::abs(int64_t(span) - int64_t(Recent(2))) <= 2500000)
+        safe_motion = true;
     }
     // A bad motion sample disqualifies the prediction, not the real.
     // Switching to interpolation on every short/long pair could reintroduce
@@ -459,7 +509,15 @@ class DeckPacer {
     // generated image. A little tolerance keeps 29.97/30 and 59.94/60 from oscillating.
     uint64_t ticks = predict && safe_motion ? TickForecast() : 0;
     if (!ticks && alternating) ticks = room ? 2 * period_ : period_;
-    const uint64_t forecast = ticks ? ticks : (predict && safe_motion ? Forecast() : mean_);
+    // Lock only on observed cadence. At 35 fps the 40 fps profile
+    // still needs 25 predictions per second, not one every other real.
+    const bool capped = fixed && predict && safe_motion && !ticks && panel_ == period_;
+    const bool twice = capped && cap_ == 30 && span >= 30000000 && mean_ + kTolerance >= 2 * period_ &&
+                       Recent(2) >= 30000000 && Recent(3) >= 30000000;
+    const bool fractional = capped && cap_ == 40 && mean_ >= 24500000 && mean_ <= 25500000 &&
+                            Near40(span) && Near40(Recent(2)) && Near40(Recent(3));
+    const uint64_t forecast = ticks ? ticks : twice ? 2 * period_ : fractional ? 25000000 :
+                              (predict && safe_motion ? Forecast() : mean_);
     const uint64_t extra = std::clamp(forecast, period_, 2 * period_) - period_;
     uint64_t next = cursor_ + period_;
     bool align = predict && phase_locked() && mean_ + kTolerance < 2 * period_;
@@ -478,7 +536,7 @@ class DeckPacer {
         hitch = false;
     }
 #endif
-    if (ticks) {
+    if (ticks || twice) {
       // The current real occupies the first tick. Reserve only the second
       // when the next interval has room. Never pay back a missed slot.
       next = now;
@@ -492,7 +550,12 @@ class DeckPacer {
       cursor_ = std::min(next, now + period_);
       // No extra tick is due. Real-only slots use the same low-latency
       // handoff as pairs, but cannot overtake a previously submitted job.
-      if (predict) return backlog ? Plan{} : Plan{0, now, false, 0, true};
+      if (predict) {
+        if (backlog) return {};
+        const bool early = fractional && phase_locked() && !drain_ && !blocked_ && !queued_ && last_return_ &&
+                           last_return_ <= 4500000 && fifo_free_ <= now + period_;
+        return {0, now, false, 0, true, false, false, early ? RealFrameClock::kEarly : 0};
+      }
       return {0, std::max(now, cursor_ + cost_ - advance_)};
     }
     // At 44 fps the preceding real-only copy can still be on the GPU when
@@ -532,7 +595,19 @@ class DeckPacer {
       // interval only when it is similar, never across a hitch or a cut.
       const uint64_t prior = intervals_[(index_ + intervals_.size() - 2) % intervals_.size()];
       const bool steady = Usable(prior) && std::max(prior, span) - std::min(prior, span) <= 2500000;
-      const uint64_t delay = std::min(period_, steady ? (span + prior) / 4 : span / 2);
+      const uint64_t motion = std::min(period_, steady ? (span + prior) / 4 : span / 2);
+      uint64_t delay = motion;
+      if (fixed && ticks == 2 * period_) {
+        // The confirmed long gap follows the *short* input. Move the
+        // send into that gap without extrapolating twice as far.
+        delay = period_;
+      } else if (twice && steady && span <= 35500000 && prior <= 35500000) {
+        const int64_t drift = int64_t(span + prior + Recent(3) + Recent(4)) - 8 * int64_t(period_);
+        delay = period_ - std::clamp<int64_t>(drift / 2, 0, 900000);
+      } else if (fractional) {
+        // Two legs occupy 50 ms. Split only the leg with an extra.
+        delay = (50000000 - span) / 2;
+      }
       // A burst can leave the FIFO several refreshes behind even with
       // instant GPU completion. Reserve the real first, then check whether
       // an extra would push the next real beyond a full refresh of debt.
@@ -548,7 +623,21 @@ class DeckPacer {
       const auto near_30 = [](uint64_t dt) { return dt >= 30000000 && dt <= 36000000; };
       const bool continuous = panel_ == period_ && period_ <= 17000000 &&
                               steady && near_30(span) && near_30(prior) && near_30(Recent(3));
-      return {now + delay, now, false, float(delay) / float(span), false, continuous,
+      // A small late wake changes the submit time, not the displacement
+      // between the two real images. Keep the midpoint for a measured
+      // uniform cadence. At 40 with phase feedback the two legs can be
+      // deliberately unequal, so preserve their actual motion horizon.
+      const auto uniform = [this, span, prior](uint64_t target) {
+        const auto near = [target](uint64_t dt) {
+          return dt + kTolerance >= target && dt <= target + kTolerance;
+        };
+        return near(span) && near(prior) && near(Recent(3));
+      };
+      const bool midpoint = (twice && uniform(2 * period_)) ||
+                            (fractional && !phase_locked() && uniform(25000000));
+      const uint64_t horizon = (fixed && ticks) || twice ? motion : delay;
+      const float ahead = midpoint ? 0.5f : std::min(0.55f, float(horizon) / float(span));
+      return {now + delay, now, false, ahead, false, continuous,
               panel_ == period_ && steady && Usable(Recent(3))};
     }
     // A warm-up spike can leave e.g. 40 -> 60 permanently half a tick behind.
@@ -659,7 +748,8 @@ class DeckPacer {
       queued_ = 0;
       drain_ = true;
     }
-    const bool spare = (reduced_room || (room && !drain_ && !queued_ && mean_ <= 3 * period_ / 2)) &&
+    const uint64_t isolated_limit = 3 * period_ / 2 + (cap_ == 40 ? 250000 : 0);
+    const bool spare = (reduced_room || (room && !drain_ && !queued_ && mean_ <= isolated_limit)) &&
         last_fill_ && issue > last_fill_ && issue - last_fill_ >= 2 * period_;
     last_fill_ = issue;
     if (!stuck && (work < period_ || spare)) {
@@ -734,6 +824,8 @@ class DeckPacer {
   uint64_t Recent(size_t age) const {
     return intervals_[(index_ + intervals_.size() - age) % intervals_.size()];
   }
+
+  static bool Near40(uint64_t dt) { return dt >= 22000000 && dt <= 28000000; }
 
   // Least-squares slope of the last eight usable intervals. Centred
   // indices doubled are -7,-5,...,+7. Dividing by 84 recovers ns/frame.
@@ -898,6 +990,7 @@ class DeckPacer {
 
   static constexpr uint64_t kRetryNs = 1000000000;
   static constexpr uint64_t kTolerance = 750000;
+  unsigned cap_ = 0, fixed_samples_ = 0, leaving_cap_ = 0;
   Mode mode_ = Mode::kNative;
   Pressure pressure_ = Pressure::kNone;
   std::array<uint64_t, 8> intervals_{};

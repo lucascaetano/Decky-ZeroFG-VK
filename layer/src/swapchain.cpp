@@ -455,7 +455,7 @@ void Swapchain::Retire() {
 }
 
 void Swapchain::ApplyFpsCap(double cap) {
-  if (const uint64_t deadline = real_clock_.Deadline(cap > 0 ? NowNs() : 0, cap))
+  if (const uint64_t deadline = real_clock_.Deadline(cap > 0 ? NowNs() : 0, cap, return_advance_ns_))
     SleepUntilNs(deadline);
 }
 
@@ -514,7 +514,7 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
     compatible = matching && !builder_.joinable();
     const bool real_first = settings.predict_30 && (!matching || engine_->CanPredict());
     sequence_.Begin(arrived);
-    const auto mode = deck_.Observe(arrived, settings.refresh_hz, real_first);
+    const auto mode = deck_.Observe(arrived, settings.refresh_hz, real_first, settings.deck_real_cap);
     cadence_.State(arrived, false, mode == DeckPacer::Mode::kBusy, deck_.pressure() == DeckPacer::Pressure::kGpu);
     if (mode == DeckPacer::Mode::kBusy) quality_.Pressure();
     restore = matching && reduced_flow_ && mode == DeckPacer::Mode::kFill && quality_.Ready();
@@ -547,6 +547,7 @@ VkResult Swapchain::Present(Queue& queue, const VkPresentInfoKHR& info) {
     if (!menu) { std::lock_guard lock(pace_mutex_); ++cadence_.window.warming; }
   }
   const bool native = (deck || automatic) && !settings.Active();
+  return_advance_ns_ = 0;
   if (generate && !deck) ApplyFpsCap(settings.fps_cap);
   const uint64_t now = deck ? arrived : NowNs();
   ++real_count_;
@@ -667,6 +668,7 @@ void Swapchain::ObserveTrim(uint64_t actual_ns) {
 }
 
 VkResult Swapchain::Passthrough(Queue& queue, const VkPresentInfoKHR& info, bool overlay) {
+  return_advance_ns_ = 0;
   Flush();
   if (have_previous_) ForgetPair();
   ++shown_count_;
@@ -743,6 +745,7 @@ zerofg::InlinePacer::Plan Swapchain::PlanPair(const Settings& settings, uint64_t
     std::lock_guard<std::mutex> lock(pace_mutex_);
     deck_.BeginPlan();
     auto times = deck_.Schedule(now, have_previous_, !idle, settings.predict_30 && engine_->CanPredict(), single_real);
+    return_advance_ns_ = times.advance;
     if (times.ahead > 0 && idle && budget_.Probe()) {
       // Schedule has consumed this slot. Keep the immediate, fenced real
       // path and do not charge a deliberate probe to the fault counters.
@@ -953,10 +956,13 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
         const uint64_t due = plan.outputs[i].present_ns;
         job.risk = budget_.Forecast(job.prediction_start_ns, due);
         if (settings.refresh_hz >= 59 && settings.refresh_hz <= 60 && due > job.prediction_start_ns) {
+          const bool fixed40 = settings.deck_real_cap == 40;
           job.search.requested = quality_.Choose(job.short_search, job.stable, reduced_flow_,
-                                                 job.span_ns, due - job.prediction_start_ns, job.prediction_start_ns);
+                                                 job.span_ns, due - job.prediction_start_ns, job.prediction_start_ns,
+                                                 fixed40);
 #ifndef ZFGL_DECK12_PACING
-          job.search.allow_spaced = job.stable && quality_.PressureLikely(job.prediction_start_ns) &&
+          const bool pressure = quality_.PressureLikely(job.prediction_start_ns);
+          job.search.allow_spaced = job.stable && (pressure || (fixed40 && job.search.requested == 3)) &&
                                     job.span_ns >= 16800000 &&
                                     job.span_ns <= 30500000 && !reduced_flow_;
 #endif

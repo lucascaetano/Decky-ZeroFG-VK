@@ -31,11 +31,14 @@ def cadence(samples):
 
     eligible = [r for r in rows if 900 <= r["game_ms"] <= 1100]
     hits = sum(59 * r["game_ms"] <= 1000 * r["useful"] <= 61 * r["game_ms"] for r in eligible)
+    at_least_58 = sum(1000 * r["useful"] >= 58 * r["game_ms"] for r in eligible)
     ms = total("game_ms")
     return {
         "envios_uteis_fps": round(1000 * total("useful") / ms, 2),
         "exibicao_fps": None,  # real-only confirmations cannot establish synthetic scanout
         "janelas_de_1s": len(eligible), "janelas_59_a_61": hits,
+        "janelas_minimo_58": at_least_58,
+        "percentual_minimo_58": round(100 * at_least_58 / len(eligible), 2) if eligible else None,
         "percentual_59_a_61": round(100 * hits / len(eligible), 2) if eligible else None,
         "lacunas_25_por_min": round(60000 * total("over25") / ms, 2),
         "lacunas_33_por_min": round(60000 * total("over33") / ms, 2),
@@ -141,7 +144,10 @@ def compare_30(runs):
     return compare_runs(runs, 30)
 
 
-def scene_args(fps, seconds):
+def scene_args(fps, seconds, cap=0):
+    if cap:
+        # No competing sleep in the scene. Only the layer paces the game.
+        return ["--frames", str(cap * seconds), "--fps", "0"]
     if isinstance(fps, int):
         return ["--frames", str(fps * seconds), "--fps", str(fps)]
     # The scene uses equal frame counts per segment. A single process keeps
@@ -150,16 +156,17 @@ def scene_args(fps, seconds):
     return ["--frames", str(per_segment * len(fps)), "--fps", ",".join(map(str, fps)), "--vary"]
 
 
-def measure(scene, work, fps, hz, size, seconds, predict):
+def measure(scene, work, fps, hz, size, seconds, predict, cap=0):
     # A separate explicit layer name and private status file. No changes to
     # installed manifests, game profiles, shell configuration or Steam.
     config = work / "scene.conf"
     status = work / "status.json"
-    config.write_text(f"enabled=1\ndeck_60=1\npredict_30={int(predict)}\nrefresh_hz={hz}\noverlay=0\n", encoding="ascii")
+    config.write_text(f"enabled=1\ndeck_60=1\npredict_30={int(predict)}\nrefresh_hz={hz}\noverlay=0\n"
+                      f"deck_real_cap={cap}\n", encoding="ascii")
     env = {k: v for k, v in os.environ.items() if not k.startswith("ZEROFG_")}
     env.update(VK_LAYER_PATH=str(ROOT / "camada"), VK_INSTANCE_LAYERS=LAYER,
                ZEROFG_CONFIG=str(config), ZEROFG_STATUS=str(status))
-    args = [str(scene), "--x11", "--size", size, *scene_args(fps, seconds)]
+    args = [str(scene), "--x11", "--size", size, *scene_args(fps, seconds, cap)]
     samples = []
     last = None
     with (work / "scene.log").open("w+b") as log:
@@ -178,6 +185,8 @@ def measure(scene, work, fps, hz, size, seconds, predict):
                                 raise ValueError(sample.get("reason") or "O perfil de 60 FPS não está ativo.")
                             if sample["state"] == "unsupported":
                                 raise ValueError(sample["reason"])
+                            if cap and sample.get("fps_cap") != cap:
+                                raise ValueError("O limite solicitado não foi aplicado pela camada.")
                             samples.append(sample)
                             last = key
                             if not isinstance(fps, int):
@@ -202,7 +211,8 @@ def measure(scene, work, fps, hz, size, seconds, predict):
             log.seek(0)
             detail = log.read().decode("utf-8", "replace").strip()[-600:]
             raise RuntimeError(f"A cena não concluiu a medição (código {process.returncode}).\n{detail}")
-    return {"entrada_fps": fps, "previsao": predict, "resumo": summarize(samples, fps), "amostras": samples}
+    return {"entrada_fps": None if cap else fps, "limite_reais": cap, "previsao": predict,
+            "resumo": summarize(samples, fps), "amostras": samples}
 
 
 def main():
@@ -218,11 +228,14 @@ def main():
                       help="atalho para --comparar 30")
     mode.add_argument("--variar", action="store_true",
                       help="alterna entre 30 e 60 FPS na mesma cena, mostrando as mudanças de modo")
+    mode.add_argument("--limite", type=int, choices=(30, 40), help="testa o teto do ZeroFG com a cena sem limite")
     parser.add_argument("--segundos", type=int, choices=range(6, 61), metavar="N",
                         help="de 6 a 60 segundos por taxa (padrão 9) ou pela sequência inteira com --variar (padrão 36)")
-    parser.add_argument("--size", choices=["1280x800", "1280x720", "960x600", "480x270"], default="1280x800")
+    parser.add_argument("--size", choices=["1280x800", "1280x720", "1152x720", "960x600", "480x270"], default="1280x800")
     args = parser.parse_args()
     seconds = args.segundos or (36 if args.variar else 9)
+    if args.limite and args.hz != 60:
+        parser.error("O teste do limitador requer 60 Hz.")
     if args.comparar and args.hz < 60:
         parser.error("A comparação com a meta de 60 FPS precisa de uma tela a pelo menos 60 Hz.")
     if sys.platform != "linux" or platform.machine() != "x86_64" or not os.environ.get("DISPLAY"):
@@ -241,15 +254,18 @@ def main():
             cases = [(VARIABLE_RATES, True)]
         elif args.comparar:
             cases = [(args.comparar, enabled) for enabled in (False, True, True, False)]
+        elif args.limite:
+            cases = [(args.limite, True)]
         else:
             cases = [(fps, True) for fps in args.fps]
         for i, (fps, predict) in enumerate(cases):
             state = "ligado" if predict else "desligado"
             rates = " → ".join(map(str, fps)) if args.variar else str(fps)
-            print(f"[{i + 1}/{len(cases)}] Cena a {rates} FPS, Real primeiro {state}", flush=True)
+            source = f"Cena livre com teto de {rates}" if args.limite else f"Cena a {rates}"
+            print(f"[{i + 1}/{len(cases)}] {source} FPS, Real primeiro {state}", flush=True)
             work = path / str(i)
             work.mkdir()
-            result = measure(scene, work, fps, args.hz, args.size, seconds, predict)
+            result = measure(scene, work, fps, args.hz, args.size, seconds, predict, args.limite or 0)
             runs.append(result)
             data = result["resumo"]
             send = data["envio_mediana_p95_ms"]
@@ -257,6 +273,9 @@ def main():
             modes = ", ".join(f"{count} {mode}" for mode, count in data["modos"].items())
             print(f"  Medianas de {data['reais_fps']} → {data['enviados_fps']} FPS | envio p95 típico {delay} | {modes}")
             print(f"  {data['reais_diretos']} reais enviados direto e {data['previsoes_enviadas']} previsões enviadas")
+            if args.limite and (c := data["cadencia"]):
+                print(f"  {c['envios_uteis_fps']} envios úteis/s · {c['janelas_minimo_58']}/{c['janelas_de_1s']} "
+                      f"janelas com pelo menos 58/s · {c['lacunas_25_por_min']} lacunas >25 ms/min")
             if data["retorno_mediana_p95_ms"] is not None:
                 print(f"  Retorno do driver p95 típico {data['retorno_mediana_p95_ms']:.2f} ms")
             if data["geracao_gpu_mediana_p95_ms"] is not None:

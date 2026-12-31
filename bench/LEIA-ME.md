@@ -8,6 +8,12 @@ A cena usa a mesma biblioteca Linux do plugin. A camada é carregada somente no 
 3. Execute `python3 medir.py --comparar 44`. Escolha qualquer taxa de 30 a 59 no lugar de 44. Deixe a janela visível. São quatro rodadas de 9 segundos com **Real primeiro** na ordem **desligado → ligado → ligado → desligado**. O perfil de 60 FPS dinâmicos fica ativo nas quatro rodadas. Para interromper, use Ctrl+C no terminal.
 4. Leia o resumo no terminal. O arquivo `resultado-deck-*.json` fica ao lado do script, com as amostras de cada execução. Para remover o teste, basta apagar a pasta extraída.
 
+## Limite do próprio ZeroFG a 60 Hz
+
+Use `python3 medir.py --limite 30 --size 1152x720 --segundos 60` e depois troque 30 por 40. A cena roda sem controle de taxa próprio. O script configura o limite individual da camada, verifica o teto informado e registra os envios úteis, as janelas com pelo menos 58/s e as lacunas. A opção antiga `--fps 30` controla a fonte e mantém o ZeroFG em Livre. Para uma segunda resolução use `--size 1280x800`. A janela em 1152×720 não ativa o FSR do Gamescope.
+
+As janelas com duração de 900 a 1.100 ms entram na proporção de segundos com pelo menos 58 envios úteis/s, normalizados pela duração. O JSON preserva também as demais janelas, inclusive as duas iniciais. O resumo informa a taxa útil sobre todo o tempo de jogo observado após o aquecimento. Mantenha o menu fechado. Nenhum desses dados comprova a exibição no painel ou a latência dos controles.
+
 ## Comparação entre 30 e 59 FPS
 
 Use `python3 medir.py --comparar 30` ou o atalho anterior `python3 medir.py --comparar-30` para testar a 30 FPS. O resumo compara a interpolação convencional (`fill`) com o envio do quadro real seguido de previsão (`predict`). Cada rodada precisa ter pelo menos duas janelas após o aquecimento. Todas elas devem ficar a no máximo 1,5 FPS da taxa de entrada escolhida e entre 58 e 62 FPS de saída, com o modo esperado e amostras de envio. Cada rodada com Real primeiro precisa registrar envios diretos e pelo menos uma previsão. Se isso falhar, o script grava o relatório e indica **comparação inconclusiva**. Repita com a tela a 60 Hz, sem outros jogos em execução, ou tente `python3 medir.py --comparar 44 --size 960x600`.

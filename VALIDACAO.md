@@ -1,3 +1,178 @@
+# ZeroFG .15 · limites de 30 e 40 reais a 60 Hz
+
+**Versão candidata a teste no aparelho.** Comparei a tag `v0.6.0-deck.14` (`83dcea4`) com a .15 nas mesmas cenas. O [plano de otimização](PLANO-0.6.0-deck.15.md) registra a auditoria, as referências e as decisões sobre fila e latência. O receptor local tinha zero amostras. Não havia uma captura do Trails para analisar. Nenhuma medição abaixo vem de um Steam Deck.
+
+**O que os números contam.** O jogo entrega reais à camada. Um extra pode ser uma previsão feita depois do real ou uma interpolação que o antecede. Um plano pode ser cancelado antes do envio. As chamadas de apresentação são envios ao driver. A taxa útil exclui repetições sinalizadas. A API pode confirmar reais em alguns ambientes, sem informar o destino de cada extra. Descartes pelo Gamescope, quadros distintos efetivamente exibidos e tempo do botão à tela são desconhecidos. `submit_p95_ms` mede da entrada na camada ao envio do real. `layer_p95_ms` também inclui a espera do limitador.
+
+## Comparação do agendador
+
+[Resultados de todas as condições](validacao/fixo-60-v15.csv) · [Código do ensaio](bench/fixed.cpp). A tabela usa confirmações contínuas simuladas, na ordem **.14 → .15**. Cada par de colunas conta 16 fases de tela, 6 s de aquecimento e 60 s úteis por fase. O percentual usa todas as 960 janelas de um segundo, incluindo as com travadas. Os valores são determinísticos e não constituem amostras independentes de 960 partidas.
+
+| Cenário | Envios/s | Segundos com ≥58/s | Lacunas >25 ms/min | Lacunas >33,33 ms/min |
+|---|---:|---:|---:|---:|
+| 30 fixos | 60 → 60 | 960 → 960 | 0 → 0 | 0 → 0 |
+| 40 fixos | 59,999 → 60 | 960 → 960 | 620,31 → 58,31 | 0 → 0 |
+| 27–30 | 56,862 → 57,233 | 479 → 480 | 22,25 → 0 | 19,50 → 0 |
+| 33–40 | 59,974 → 59,972 | 960 → 960 | 696,06 → 695,50 | 0 → 0 |
+| 13/37 ms | 60 → 60 | 960 → 960 | 1.200 → 0 | 0 → 0 |
+| 30/40 a cada nove reais | 59,447 → 59,442 | 960 → 960 | 337,12 → 337,44 | 37,31 → 37,94 |
+| GPU cara a 30 | 57,148 → 57,148 | 854 → 854 | 171,12 → 171,12 | 84,44 → 84,44 |
+| GPU cara a 40 | 59,872 → 59,996 | 950 → 960 | 622,06 → 40,38 | 0 → 0 |
+| Travadas de 50, 75 e 100 ms a 30 | 58,117 → 59,033 | 752 → 784 | 95,25 → 40,25 | 51 → 24,75 |
+| Troca Livre / 30 / 40 | 59,875 → 59,617 | 850 → 848 | 257,06 → 77,81 | 17,56 → 17,50 |
+| Renderização equivalente a 27–32 antes do teto de 30 | 57,274 → 57,476 | 544 → 538 | 16,56 → 3,88 | 9,88 → 0,88 |
+| Renderização equivalente a 38–44 antes do teto de 40 | 59,975 → 59,976 | 960 → 960 | 861,56 → 808,81 | 0 → 0 |
+
+| Cenário | Desvio RMS de 16,67 ms | 1% low (FPS) | 0,1% low (FPS) | P95 do real até o ciclo FIFO simulado |
+|---|---:|---:|---:|---:|
+| 30 | 0,396 → 0,352 ms | 56,02 → 56,46 | 55,34 → 55,89 | 21,23 → 21,18 ms |
+| 40 | 5,924 → 5,175 ms | 38,32 → 39,07 | 37,98 → 38,35 | 20,45 → 20,07 ms |
+| 27–30 | 2,809 → 1,590 ms | 28,80 → 47,31 | 22,24 → 46,47 | 41,05 → 19,84 ms |
+| 13/37 ms | 9,731 → 2,983 ms | 31,63 → 46,91 | 31,27 → 46,42 | 23,26 → 23,26 ms |
+| Travadas | 4,144 → 3,548 ms | 21,79 → 22,04 | 11,99 → 11,99 | 20,20 → 20,19 ms |
+
+Os lows usam o inverso do intervalo médio dos piores 1% e 0,1% dos envios, arredondando a quantidade para cima. O RMS usa todos os intervalos, inclusive os curtos. A queda no número de intervalos acima de 25 ms a 40 tem um efeito de limiar importante. Mudar de 25,1 para 24,9 ms já retira uma ocorrência. O desvio RMS caiu 12,6% e o 1% low continua perto de 39. **60 envios/s a 40 reais não equivalem a intervalos uniformes.**
+
+- **30 reais.** A .15 conserva 30 previsões/s. A 27–30, a .14 mandou 28,600 reais, 19,535 previsões e 8,727 interpolações por segundo. A .15 mandou 28,617 reais e 28,617 previsões, sem intercalação que segurasse o real. As retenções planejadas caíram de 8.378 para zero. Com apenas um extra por par, 27 reais permitem até 54 envios/s. O teto de 30 mantém a proteção em três estouros consecutivos do orçamento de GPU.
+- **40 reais.** Foram 20 previsões/s. Com a entrada a 35 ou 38, ambas preservaram 25 e 21,995 previsões/s respectivamente. A variante que adiantava o retorno sem conhecer a fase piorava o p95 FIFO de 27,538 para 28,647 ms e foi descartada. A primeira implementação com fase deixava uma fonte muito rápida escapar do teto e chegar a 45 reais. O relógio corrigido conserva o prazo do par de 50 ms. O teste de regressão cobre 400 retornos rápidos e o caso `fast40` manteve 40 reais.
+- **Dependência da fase.** Com confirmações contínuas, as lacunas acima de 25 ms a 40 caíram 90,6%. Com confirmações intermitentes passaram de 616,75 para 241,81/min e os envios caíram de 59,983 para 59,970/s. Sem confirmações passaram de 614,12 para 609,50/min. A antecipação de até 1,15 ms fica desabilitada nessa condição.
+- **Mudanças de regime.** Na troca de teto, o p95 FIFO simulado caiu de 92,72 para 48,21 ms. Houve perda de 0,258 envio/s e mais ciclos FIFO vazios, de 102 para 370. A alternância rápida entre 30 e 40 também piorou um pouco. Após travadas, 784/960 segundos atingiram 58 envios, longe da meta de 99%. Com carga de 27–32, as lacunas diminuíram mas seis janelas a menos chegaram a 58.
+- **Trails.** No teste com custo de renderização variável entre 38 e 44 antes do limitador, a saída da .15 combinou 38,408 reais e 21,568 extras/s. O replay não reproduziu os 43–46 envios observados no jogo. Isso não exclui bloqueio do compositor, custos do jogo ou indisponibilidade de imagens.
+
+### Hipóteses e limites do modelo
+
+O ensaio executa os cabeçalhos de cada versão. O relógio limita a próxima iteração depois da chamada de apresentação em 30, 40, `fast40`, carga de GPU, travadas, troca de teto e `render*`. Em `render*`, varia o custo antes da entrada na camada, com ruído de ±0,6 ms. Os demais casos injetam tempos de chegada já definidos. O modelo usa fila ordenada, corte de 3,5 ms, custo de geração entre 5 e 8 ms, ruído de despertar até 0,2 ms e a mesma sequência de números pseudoaleatórios por fase. As rajadas de GPU usam 24 entradas de 15 ms e 12 de 18 ms a cada 300 entradas. Os custos impostos não diminuem quando o shader ou a grade mudam. A simulação não modela a competição completa com o jogo nem a sincronização interna do driver.
+
+No CSV, `feedback` vale 0 sem confirmação, 1 com confirmação ou 2 com interrupções de 45 em 150 entradas. `fifo_empty` conta ciclos simulados vazios. A 30 fixos houve zero na .14 e um na .15. `latest_replaced_real` e `latest_replaced_extra` simulam uma política alternativa que mantém apenas o envio mais recente disponível no corte. A 40 com confirmação, os extras substituídos caíram de 1.941 para 1.305, mas a 30 os reais substituídos aumentaram de 35 para 110. Esses valores não são descartes medidos e não podem ser subtraídos da saída FIFO.
+
+## Vulkan em Linux, no PC
+
+Debian 13 virtualizado, 8 CPUs virtuais, X11/Xvfb, lavapipe Mesa 25.0.7 e LLVM 19.1.7. O próprio processador executa a carga de GPU. Os testes gráficos foram serializados. O QEMU registrou avisos do WHPX sobre interrupção e configuração de registrador. O efeito nos tempos é desconhecido. A máquina virtual encerrou normalmente. O mesmo compilador Zig 0.16.0, alvo Linux x86-64 glibc 2.31, glslang 16.7.0 e dependências do projeto foram usados nas duas versões. A cena de produção é a mesma, sem relógio de teste. O ensaio portátil usa o mesmo `medir.py` da .15 dos dois lados, com a taxa da cena livre e apenas o limite da camada.
+
+### Bibliotecas de produção sem confirmação de fase
+
+[Rodadas individuais](validacao/producao-60-v15.csv). São médias das medianas de taxa real por rodada e taxas úteis calculadas pelo tempo observado. A duração solicitada define a quantidade de reais da cena. O cálculo descarta as duas primeiras leituras e inclui as pausas de proteção. A comparação usa a média aritmética das taxas úteis por execução. O denominador da meta considera janelas de 900–1.100 ms normalizadas por sua duração. Não houve repetição registrada.
+
+| Resolução e duração | Teto | Reais/s | Úteis/s | Janelas ≥58 | Lacunas >25 ms/min | Lacunas >33,33 ms/min |
+|---|---:|---:|---:|---:|---:|---:|
+| 480×270, duas de 9 s | 30 | 30,0 → 30,0 | 55,34 → 52,51 | 8/12 → 8/12 | 280,25 → 474,86 | 132,73 → 237,43 |
+| 480×270, duas de 9 s | 40 | 40,0 → 40,0 | 59,86 → 60,07 | 12/12 → 12/12 | 350,76 → 631,16 | 9,88 → 0,00 |
+| 1152×720, duas de 16 s | 30 | 30,0 → 30,0 | 30,81 → 31,15 | 0/26 → 0/26 | 1752,98 → 1739,07 | 901,44 → 878,63 |
+| 1152×720, duas de 16 s | 40 | 40,0 → 40,0 | 41,95 → 42,30 | 0/26 → 0/26 | 1131,35 → 1088,84 | 6,82 → 6,84 |
+
+**Sob saturação a 1152×720, nenhuma das duas versões atingiu 58 úteis/s em qualquer janela avaliada.** As duas conservaram as medianas de 30 e 40 reais. O custo típico da geração ultrapassou um ciclo de tela e a proteção deixou passar a maior parte dos reais sem gerar extras. Não atribuo ganho às pequenas diferenças entre versões nessa condição. A 480×270 houve regressão de 2,83 envios úteis/s a 30. A 40 a taxa útil se manteve perto de 60, mas houve mais lacunas acima de 25 ms e menos acima de 33,33 ms.
+
+| Teto e versão em 1152×720 | Decisões de extra | Extras enviados | Sem histórico | Perdidos por fila | Omitidos intencionalmente | Reais sob proteção de GPU |
+|---|---:|---:|---:|---:|---:|---:|
+| 30, .14 | 29 | 21 | 7 | 1 | 0 | 764 |
+| 30, .15 | 40 | 30 | 10 | 0 | 0 | 751 |
+| 40, .14 | 72 | 51 | 4 | 2 | 15 | 921 |
+| 40, .15 | 88 | 60 | 4 | 1 | 23 | 884 |
+
+Não houve perda classificada como imagem indisponível ou recusa do driver nesses recortes. O total de extras enviados corresponde às previsões registradas. As perdas de oportunidades antes do envio não medem descarte pelo Gamescope. Os contadores `real_direct` cobrem apenas o caminho de envio direto com histórico, sem os reais que passaram durante a pausa.
+
+A 1152×720 a ordem foi .14, .15, .15, .14 e a 480×270 foi .15, .14, .14, .15. Em cada resolução inverti a ordem dos tetos na segunda metade. O custo oscilou ao longo dos testes. Antes da correção final do horizonte de movimento, duas séries em 1152×720 a 30 passaram de 45,82 para 37,86 úteis/s e de 31,15 para 31,14. O desempenho dessa máquina virtual não permite prever a taxa no Deck. Não alterei a proteção de três estouros para forçar os 60.
+
+[Consumo no ambiente de teste](validacao/custo-60-v15.csv) nas mesmas rodadas, usando `wait4` para o processo do teste portátil e seus filhos. A utilização de CPU é o tempo de CPU dividido pelo tempo de parede, expresso em núcleos. RSS é o maior pico residente observado nos processos. Os tempos de geração e envio são médias dos p95 medianos de cada rodada. A última coluna soma janelas com grade de movimento reduzida em atividade.
+
+| Resolução | Teto | CPU em núcleos | Pico RSS (MiB) | Geração (ms) | Envio real (ms) | Grade reduzida |
+|---|---:|---:|---:|---:|---:|---:|
+| 480×270 | 30 | 1,38 → 1,07 | 155,2 → 154,3 | 15,45 → 18,74 | 0,210 → 0,185 | 1 → 3 |
+| 480×270 | 40 | 1,12 → 0,86 | 146,6 → 154,3 | 16,07 → 12,61 | 0,200 → 0,165 | 0 → 6 |
+| 1152×720 | 30 | 0,30 → 0,31 | 195,3 → 195,3 | 25,58 → 22,53 | 1,030 → 0,405 | 2 → 3 |
+| 1152×720 | 40 | 0,44 → 0,44 | 187,4 → 194,9 | 24,84 → 24,13 | 0,660 → 0,425 | 2 → 4 |
+
+A CPU inclui a renderização por software e o script. Uma queda de uso durante uma pausa de proteção não demonstra ganho de eficiência. O custo em RDNA 2, o consumo de energia e a memória gráfica continuam desconhecidos.
+
+**Teste de isolamento.** A variante com mudança na composição substituía índice linear e divisão por coordenadas locais e encerrava o cálculo se as cores fossem iguais. Nas duas rodadas de 20 s a 30 em 1152×720 a média caiu de 39,01 na .14 para 32,71 nessa variante. Em [seis rodadas de 16 s](validacao/composicao-60-v15.csv), comparei controle, agendador novo com composição original e agendador novo com composição experimental, e repeti em ordem inversa. Com o agendador novo, a média foi de 43,20 com o shader original e 35,77 com o experimental. O controle ficou em 44,42. As colunas de busca e composição usam a mediana dos p95 disponíveis com a grade reduzida, incluindo aquecimento. A variação foi grande. Retirei a alteração do shader e refiz os pacotes e os testes finais. O orçamento de busca por par permanece na camada.
+
+### Rastros de apresentação com monitor simulado
+
+[Chamadas ao driver](validacao/vulkan-60-v15.csv). Biblioteca com instrumentação, 480×270 nas rodadas A e B, 1152×720 em HD e HD2, 8 segundos simulados por caso. Nessas quatro rodadas, cada segundo simulado dura três segundos de parede. O recorte vai do segundo 2 inclusive ao 7 exclusivo a partir do primeiro envio. Cada intervalo pertence à janela onde termina. A coluna `final_*` usa o último relatório. Em cinco segundos, o 0,1% low representa um único intervalo. A cena e o monitor de teste conferem a ordem real/extra e a validade dos prazos independentemente dos contadores da camada.
+
+| Rodada | Teto | Reais + previstos .14 → .15 | Lacunas >25 ms .14 → .15 | Máximo .14 → .15 |
+|---|---:|---:|---:|---:|
+| A | 30 | 144 + 130 → 150 + 149 | 15 → 1 | 247,048 → 33,329 ms |
+| B | 30 | 150 + 150 → 150 + 150 | 0 → 0 | 16,761 → 16,791 ms |
+| A | 40 | 200 + 100 → 199 + 100 | 44 → 7 | 25,194 → 25,073 ms |
+| B | 40 | 200 + 100 → 200 + 100 | 60 → 0 | 25,170 → 23,952 ms |
+| HD | 30 | 150 + 150 → 150 + 149 | 0 → 1 | 17,371 → 33,354 ms |
+| HD2 | 30 | 150 + 150 → 150 + 150 | 0 → 0 | 17,451 → 17,236 ms |
+| HD | 40 | 200 + 100 → 200 + 100 | 51 → 5 | 25,552 → 25,087 ms |
+
+Na rodada A da .14 a 30 houve uma pausa de 247 ms durante a preparação do ambiente. Mantive a medição e não atribuo essa diferença à .15. Na B houve 150 reais e 150 extras em ambas. Em HD faltou um extra a 30 na candidata. Em HD2, o desvio RMS caiu de 0,176 para 0,064 ms. A 40, o padrão de melhora com fase estável aparece nas duas resoluções. Os p95 de envio dos reais nessas medições ficaram entre 0,051 e 0,167 ms simulados.
+
+O monitor FIFO atribuiu um envio a cada ciclo nos dois terços finais de cada sequência, recorte diferente dos cinco segundos usados na tabela. As colunas `sim_fifo_occupied` e `sim_fifo_cycles` só descrevem o monitor simulado. As execuções finais da .15 foram repetidas depois das da .14 com o mesmo cenário e configuração, sem intercalar a ordem neste teste de depuração. Uma variante intermediária da .15 a 30 em HD teve 269 envios e 292/323 ciclos ocupados, enquanto a repetição teve 300 envios e 312/313 ciclos. A carga do ambiente afeta inclusive esses testes.
+
+**Sincronização.** Em 2× com a camada de validação Khronos 1.4.370 e validação de sincronização, passaram os limites de 30 e 40 e a aquisição nas duas versões. Na .15 passaram também HUD, recuperação a 30 e indisponibilidade de um trabalho em voo. A versão 1.4.309 do Debian excedeu 48 s em ambos os limites na .14 e na variante da .15 com shader experimental. No teste de aquisição dessa variante, acusou `WRITE_AFTER_PRESENT` numa execução e passou na repetição. A .14 passou na aquisição. A [correção de rastreamento de apresentações no validador](https://github.com/KhronosGroup/Vulkan-ValidationLayers/pull/13248) é relevante para a investigação. A causa exata do alerta e dos tempos excedidos não foi isolada. A versão nova foi carregada só no processo de teste. Nenhuma proteção de sincronização foi removida.
+
+### Foco, mudanças e compatibilidade
+
+[Transições completas](validacao/trocas-60-v15.csv) com [script de troca](bench/switch.py). A fonte de 90 FPS em 480×270 passou por seis etapas de seis segundos, no mesmo processo para cada biblioteca de produção. As medianas das quatro leituras a partir de 2 s em cada etapa foram as seguintes.
+
+| Etapa | .14 reais → envios/s | .15 reais → envios/s |
+|---|---:|---:|
+| Livre | 60 → 60 | 60 → 60 |
+| Limite de 40 | 40 → 60 | 40 → 59,75 |
+| Sinal do menu | 40 → 40 | 40 → 40 |
+| Retomada | 40 → 60 | 40 → 60 |
+| Limite de 30 | 30 → 60 | 30 → 60 |
+| Livre | 60 → 60 | 60 → 60 |
+
+A transição de volta a Livre na .15 incluiu uma leitura mista de 38,5 reais e 60,3 envios/s. Nenhum extra foi gerado nas leituras estáveis de menu. O teste injeta o mesmo sinal de suspensão da camada. A interface real do Steam e o filtro FSR do Gamescope não estavam presentes. Os 16 testes do controlador de escala com ambiente simulado abrangem ativação, desativação, foco, filtro manual, pressão e retomada. Não há medição do custo do upscale nesta comparação.
+
+## Qualidade de imagem
+
+[Erros absolutos por região](validacao/qualidade-60-v15.csv) em 640×360, relógio 6×, pares de entrada com pixels idênticos entre versões. Com uma previsão a cada dois reais e uma cena de 36 quadros, os dois primeiros ensaios a 40 selecionaram paridades opostas. Nenhum par móvel coincidiu. Para corrigir esse viés, acrescentei um quadro parado depois do corte apenas na cena de teste a 40, alternando a paridade a cada volta. A janela de 30 usa o ciclo original. O comparador rejeita pares repetidos ou sem correspondência. A referência analítica avança meio passo do movimento, 16,67 ms a 30 e 12,5 ms a 40. Ela não avalia a posição ideal em cada variação do prazo.
+
+| Teto | Região | Erro médio por canal .14 → .15 | Pior média de um par .14 → .15 |
+|---|---|---:|---:|
+| 30 | Fios | 0,7196 → 0,7144 | 1,0528 → 1,0556 |
+| 30 | Contorno | 1,8674 → 1,8465 | 2,6098 → 2,5720 |
+| 30 | Fundo revelado | 4,7053 → 4,6909 | 6,2348 → 6,1856 |
+| 40 | Fios | 0,7167 → 0,7169 | 1,3139 → 1,3056 |
+| 40 | Contorno | 1,8311 → 1,8380 | 2,5890 → 2,6004 |
+| 40 | Fundo revelado | 4,6949 → 4,7019 | 6,3333 → 6,3674 |
+
+Cada teto usa 20 pares móveis e um corte por execução. Comparei três capturas finais da .15 com o mesmo conjunto de controle da .14 para cada teto. As três deram os mesmos resultados a quatro casas decimais. O traço fixo e o corte tiveram erro zero. A pior alta no máximo de contorno ou fundo foi de 0,54% no fundo a 40. Todos ficaram dentro dos 5% usados como tolerância no projeto. A cena não comprova qualidade no Trails, em FSR, com pressão persistente ou nos intervalos desiguais em que há ajuste de fase.
+
+**Alteração rejeitada.** Quando a compensação de atraso do relógio também mudava o avanço de movimento a 30 reais, o erro no pior contorno subiu de 2,6098 para 2,9413 no primeiro par de ensaios. Em outras duas passagens, passou de 2,8163 para 2,9811 e de 2,5852 para 2,6932. A 40 sem confirmação também houve uma passagem de 2,5890 para 2,9867. Na versão final, três intervalos dentro de ±0,75 ms do alvo preservam o meio passo a 30 e a 40 sem fase conhecida. A 40 com fase conhecida o agendador ainda considera as duas partes desiguais dos 50 ms. O replay de cadência produziu as mesmas 96 linhas antes e depois da correção de movimento.
+
+## Verificações de regressão e atualização
+
+- Unidades C++ das duas versões aprovadas. Os ensaios anteriores sem limite individual produziram os mesmos resultados nas 588 condições de cadência, 48 de pressão, 15 de recuperação e 840 linhas dos modos normal, detalhado, janelas e estresse do replay. Foram 1.491 linhas de controle por versão, incluindo variações do mesmo teste.
+- No Linux passaram 87 testes Python do plugin e 10 da camada na .14, 90 do plugin e 11 da camada na .15. No painel da candidata passaram 25 testes Node, a checagem TypeScript e o build. O ensaio instalado a 44 FPS alternou previsão, interpolação e previsão, desativou a camada e conferiu o teto manual.
+- Os dois leitores, o da .14 e o do ZIP do receptor, aceitaram os resumos de quatro grupos de 46 janelas de produção pelo formato existente. O teste usou amostras sintéticas, sem parear equipamentos ou enviar dados pela rede local.
+- Empacotamento repetido com SHA-256 idênticos. O ZIP do plugin e o portátil incluem a mesma biblioteca ELF de produção, sem relógio de teste ou captura de imagens. Na execução a partir do ZIP foram 30 reais, 60,01 úteis/s e quatro de quatro janelas a 480×270 no limite de 30. O atualizador da .14 reconheceu a versão, o nome do arquivo, a URL esperada e o digest real em uma resposta simulada. Instalação, atualização, retorno à .14 e nova atualização em um diretório pessoal descartável conservaram perfis de 30 e 40, escolhas diferentes de upscale e preferências DXVK e VKD3D. A confirmação ao vivo no Decky depende de uma publicação autorizada.
+
+## Como repetir
+
+Use a [compilação do projeto](README.md) para cada revisão e o mesmo código de medição da .15 nas duas. Aponte `REV` para a árvore de fontes que se deseja medir. Use uma pasta diferente para cada saída. Em cada teste de produção extraia a cena e a biblioteca correspondentes. Para o controle, use a cópia de `medir.py` da .15 com a biblioteca da .14.
+
+```sh
+c++ -std=c++20 -O2 -I"$REV/layer/src" bench/fixed.cpp -o "$TMPDIR/fixed"
+"$TMPDIR/fixed"
+python3 bench/switch.py v14 v15
+python3 v15/medir.py --limite 30 --size 1152x720 --segundos 16
+python3 v15/medir.py --limite 40 --size 1152x720 --segundos 16
+for cap in 30 40
+do
+  python3 "$REV/layer/tests/run.py" "$REV/build/test" --x11 --time-scale 3 --only "deck-cap-$cap" --keep "traces-$VERSION"
+done
+python3 bench/summarize_fixed.py trace 14:A:traces-14 15:A:traces-15
+python3 bench/summarize_fixed.py production "14:$JSON14" "15:$JSON15"
+```
+
+Para compilar o replay, defina `TMPDIR` como diretório temporário gravável. Em `--keep`, defina `VERSION` como 14 ou 15. Para o teste a 1152×720, a .15 aceita `--cap-size 1152x720`. Na .14 alterei apenas o argumento `--size` da cena de 480×270 para 1152×720 em uma cópia temporária do executor. Defina `JSON14` e `JSON15` com os caminhos dos arquivos. Passe a `production` cada nome de JSON precedido pela revisão na ordem em que rodou. Nos casos de validação use `--time-scale 2 --validation DIRETORIO`. A análise de imagem usa `bench/reference.py --prepare` com a opção `--odd-cycle` apenas a 40, cena instrumentada em vez do executável normal, `ZEROFG_DUMP_PAIR=1` e `--score` de um diretório com `--match` do outro, nos dois sentidos.
+
+## O que falta confirmar no Deck
+
+1. SteamOS, Gamescope e painel a 60 Hz, saída 1280×800 e jogo 1152×720. Desligar limites do Steam e do jogo. Ativar 60 FPS dinâmicos e Real primeiro. Repetir a mesma rota e câmera em ordem .14, .15, .15, .14, em condições térmicas comparáveis, com os tetos de 30 e 40. Separar pelo menos 60 s após o aquecimento em cada etapa. Repetir com o upscale automático desligado e ligado e verificar qual filtro ficou ativo. Incluir menu real, transições e área pesada. Conferir DXVK e VKD3D-Proton separadamente.
+2. No diagnóstico local do Trails comparar reais, `planned`, `attempted`, `sent`, `repeats`, `lost_history`, `lost_image`, `lost_queue`, `lost_driver`, `gpu_reals` e tempo em pausa. Poucas decisões apontam para o ritmo de chegada ou pausa. Muitas perdas na aquisição pedem análise da swapchain. Conferir `generation_p95_ms`, `completion_p95_ms`, `return_p95_ms` e `phase_locked` antes de atribuir o problema à GPU. Medir custo do FSR, CPU, memória e energia no aparelho.
+3. Comparar a sequência entregue com uma captura externa de movimento ou rastros de composição que identifiquem a imagem exibida. Medir o botão e a tela juntos a 240 quadros/s ou mais, pelo menos 50 ações por condição, e divulgar mediana e p95. A meta de menos de 80 ms continua em aberto. Conferir ainda textos, cabelo, partículas, inversões e cortes de câmera.
+
+---
+
 # ZeroFG .14 · Steam Deck a 60 Hz
 
 **O que foi verificado.** Os jogos e o monitor dos testes são sintéticos. `real_fps` conta os quadros do jogo. `shown_fps` conta os envios ao driver, que podem incluir previsões. O compositor pode descartar um envio. O teste não mede fótons, o botão físico nem o tempo de resposta da tela. As taxas observadas no Trails motivaram os testes, mas não há um traço dos tempos de quadro dessa partida.

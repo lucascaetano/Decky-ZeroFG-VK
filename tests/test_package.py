@@ -11,7 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts import package  # noqa: E402
-from bench import medir  # noqa: E402
+from bench import medir, reference, summarize_fixed  # noqa: E402
 
 
 class DeckPackageTest(unittest.TestCase):
@@ -144,6 +144,45 @@ class DeckPackageTest(unittest.TestCase):
 
 
 class DeckReportTest(unittest.TestCase):
+    def test_trace_counts_real_and_prediction_once_and_rejects_duplicates(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "deck-cap-30-presents.csv"
+            state = dict(phase_locked=True, generation_p95_ms=6, repeated_frames=0)
+            (root / "deck-cap-30-status.json").write_text(json.dumps(state))
+            lines = []
+            for i in range(421):
+                now = i * 1_000_000_000 // 60
+                issue = (i // 2) * 1_000_000_000 // 30
+                lines.append(f"{now},0,{1-i%2},{now},{issue},0,1,0\n")
+            path.write_text("".join(lines))
+            row = summarize_fixed.trace(root, 30)
+            self.assertEqual((row["real"], row["predicted"], row["driver"]), (150, 150, 300))
+            self.assertEqual((row["over25"], row["low01_fps"]), (0, 60))
+            self.assertIsNone(row["sim_fifo_cycles"])
+            (root / "deck-cap-30-display.csv").write_text("100\n101\n103\n104\n106\n107\n")
+            row = summarize_fixed.trace(root, 30)
+            self.assertEqual((row["sim_fifo_occupied"], row["sim_fifo_cycles"]), (4, 5))
+            lines[124] = lines[122]
+            path.write_text("".join(lines))
+            with self.assertRaisesRegex(ValueError, "repeated real"):
+                summarize_fixed.trace(root, 30)
+
+    def test_odd_reference_changes_only_motion_cycle(self):
+        source = (Path(__file__).parents[1] / "layer/tests/test_game.cpp").read_text(encoding="utf-8")
+        even, odd = reference.instrument(source), reference.instrument(source, odd_cycle=True)
+        self.assertNotEqual(even, odd)
+        self.assertEqual(odd.replace("int(frame % 37)", "int(frame % 36)"), even)
+
+    def test_fixed_limit_uses_one_clock_and_counts_useful_sends(self):
+        for cap in (30, 40):
+            self.assertEqual(medir.scene_args(cap, 12, cap), ["--frames", str(cap * 12), "--fps", "0"])
+        rows = [dict(cadence=dict(game_ms=ms, useful=useful)) for ms, useful in
+                ((1000, 58), (1000, 57), (1050, 60), (950, 56), (1200, 72))]
+        c = medir.cadence(rows)
+        self.assertEqual((c["janelas_de_1s"], c["janelas_minimo_58"], c["percentual_minimo_58"]), (4, 2, 50))
+        self.assertIsNone(c["exibicao_fps"])
+
     def test_variable_benchmark_keeps_the_same_swapchain(self):
         rates = medir.VARIABLE_RATES
         self.assertEqual((min(rates), max(rates)), (30, 60))

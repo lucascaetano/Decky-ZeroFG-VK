@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Optional holdout test for Real first. Feed only the two real images to Vulkan.
 Add thin strands to a temporary copy of the existing game and score its dumps
-against an analytic 16.67 ms reference. Never modify the packaged test scene.
+against a half-step reference. Never modify the packaged test scene.
 """
 import argparse
 from hashlib import sha256
@@ -15,9 +15,15 @@ STRANDS = """      if (motion_test && x >= box + 120 && x < box + 140 &&
 """
 
 
-def instrument(source):
+def instrument(source, odd_cycle=False):
     if source.count(MARK) != 1 or STRANDS in source:
         raise ValueError("Expected an unmodified layer/tests/test_game.cpp")
+    # One extra static frame after the cut changes which real pairs get
+    # predicted each lap at 40 -> 60, independent of the startup phase.
+    if odd_cycle:
+        if source.count("int(frame % 36)") != 1:
+            raise ValueError("Expected a 36-frame motion cycle")
+        source = source.replace("int(frame % 36)", "int(frame % 37)")
     return source.replace(MARK, STRANDS + MARK)
 
 
@@ -106,13 +112,16 @@ def score(folder, match=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prepare", type=Path, help="new temporary scene .cpp outside the source tree")
+    parser.add_argument("--odd-cycle", action="store_true", help="advance prediction parity each lap at 40 fps")
     parser.add_argument("--score", type=Path, help="folder with gen, source and previous PPM images")
     parser.add_argument("--match", type=Path, help="use only distinct input pairs also present here")
     args = parser.parse_args()
+    if args.odd_cycle and not args.prepare:
+        parser.error("--odd-cycle requires --prepare")
     if args.prepare:
         game = Path(__file__).resolve().parents[1] / "layer/tests/test_game.cpp"
         with args.prepare.open("x", encoding="utf-8") as output:
-            output.write(instrument(game.read_text(encoding="utf-8")))
+            output.write(instrument(game.read_text(encoding="utf-8"), args.odd_cycle))
     elif args.score:
         print("region,pairs,mean_abs_error,max_pair_mean_abs_error")
         score(args.score, args.match)

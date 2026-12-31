@@ -44,6 +44,19 @@ test("numeric Deck sequence, including new base versions, never upstream or dev"
   }
 });
 
+test("upgrades .14 to .15 only through the verified plugin ZIP and Decky confirmation", async () => {
+  const from = "0.6.0-deck.14", to = "0.6.0-deck.15";
+  const candidate = item(to);
+  candidate.assets.unshift({ ...candidate.assets[0], name: `DeckFG-Teste-v${to}.zip` });
+  data = [item(from), candidate];
+  const selected = await check(from);
+  assert.ok(selected && selected.version === to);
+  assert.equal(available(to), null);
+  assert.deepEqual(calls, []);
+  await install(selected, from, idle);
+  assert.deepEqual(calls, [["utilities/install_plugin", url(to), "Decky-ZeroFG-VK", to, SHA, 2]]);
+});
+
 test("selects the highest valid published Deck release, including prereleases, in any order", async () => {
   const v = "0.6.0-deck.10";
   data = [item(next), item(v), item("1.0.0"), item("0.6.0-deck.20", { digest: null }),

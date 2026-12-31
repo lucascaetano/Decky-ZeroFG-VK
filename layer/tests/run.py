@@ -325,7 +325,8 @@ def check_pacing(folder, target=None):
     return {"gap": statistics.median(gaps), "least": min(gaps), "late": sorted(late)[int(len(late) * 0.95)]}
 
 
-def check_deck_trace(folder, target, segments, output, lost, block=False, hitches=0, predict=False, fps=None, slot=False):
+def check_deck_trace(folder, target, segments, output, lost, block=False, hitches=0, predict=False, fps=None,
+                     slot=False, cap=0):
     """Independently check the contract at the actual vkQueuePresentKHR call boundary."""
     with open(folder / "presents.csv", newline="") as file:
         rows = [list(map(int, row)) for row in csv.reader(file)]
@@ -420,6 +421,20 @@ def check_deck_trace(folder, target, segments, output, lost, block=False, hitche
                     return "predicted from an unsafe input interval"
             smooth = 13_500_000 <= prior <= 40_000_000 and abs(prior - span) <= 2_500_000
             delay = min(period, (span + prior) // 4 if smooth else span // 2)
+            if target == 60 and cap and len(intervals) >= 8:
+                recent = [min(50_000_000, dt) for dt in intervals[-8:]]
+                mean = sum(recent) // 8
+                if (cap == 30 and mean + 750_000 >= 2 * period and min(recent[-3:]) >= 30_000_000
+                        and smooth and max(span, prior) <= 35_500_000):
+                    late = max(0, sum(recent[-4:]) - 8 * period)
+                    delay = period - min(900_000, late // 2)
+                elif (cap == 40 and 24_500_000 <= mean <= 25_500_000
+                      and all(22_000_000 <= dt <= 28_000_000 for dt in recent[-3:])):
+                    delay = (50_000_000 - span) // 2
+                elif cap == 40 and span < 17_000_000 and prior >= 33_000_000 and len(intervals) >= 41:
+                    if (all(10_000_000 <= dt < 17_000_000 for dt in intervals[-41::2])
+                            and all(33_000_000 <= dt <= 42_500_000 for dt in intervals[-40::2])):
+                        delay = period
             deadline = issued + delay + min(sent - issued, delay // 4)
             if rows[i + 1][4] != issued or rows[i + 1][1] != deadline:
                 return "wrong prediction deadline"
@@ -599,7 +614,9 @@ def run(case, args, game):
         if expect.get("display") or expect.get("lost") or "display_hz" in expect:
             layers.append("VK_LAYER_TEST_fake_display")
         env |= {"VK_LAYER_PATH": ":".join(paths), "VK_INSTANCE_LAYERS": ":".join(layers)}
-        command = [str(game), "--frames", str(expect.get("frames", args.frames)), "--size", "480x270", *options, *(["--x11"] if args.x11 else [])]
+        size = args.cap_size if name.startswith("deck-cap-") else "480x270"
+        command = [str(game), "--frames", str(expect.get("frames", args.frames)), "--size", size,
+                   *options, *(["--x11"] if args.x11 else [])]
         if expect.get("toggle"):
             done = run_toggle(command, env, folder, values, args.time_scale)
         else:
@@ -662,7 +679,7 @@ def run(case, args, game):
             if "target" in expect:
                 timing = check_deck_trace(folder, expect["target"], expect.get("segments"), output,
                                           expect.get("lost"), expect.get("block"), expect.get("hitches", 0),
-                                          can_predict, expect.get("fps"), expect.get("slot"))
+                                          can_predict, expect.get("fps"), expect.get("slot"), values.get("deck_real_cap"))
                 work, elapsed = status.get("generation_p95_ms", 0), status.get("completion_p95_ms", 0)
                 note += f", generation p95 {work:.1f} ms, completion p95 {elapsed:.1f} ms"
                 if status.get("deck_pressure") != "":
@@ -778,6 +795,8 @@ def main():
     parser.add_argument("--validation")
     parser.add_argument("--icd", default="/usr/share/vulkan/icd.d/lvp_icd.json")
     parser.add_argument("--x11", action="store_true")
+    parser.add_argument("--cap-size", choices=["480x270", "1152x720", "1280x800"], default="480x270",
+                        help="scene size for the two real-frame limiter cases only")
     parser.add_argument("--only", choices=["deck", "launcher", *(c[0] for c in CASES)])
     parser.add_argument("--time-scale", type=int, default=1, choices=range(1, 9),
                         help="wall seconds per simulated second on slow Vulkan drivers (test builds only)")

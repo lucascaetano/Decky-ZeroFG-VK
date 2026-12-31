@@ -44,6 +44,114 @@ static void TestRealFrameClock() {
   EXPECT(clock.Deadline(start + 280000000, 40) == start + 295000000, "did not rebase");
   EXPECT(!clock.Deadline(start + 300000000, 0), "free still limited");
   EXPECT(!clock.Deadline(start + 305000000, 40), "old deadline after free");
+  EXPECT(clock.Deadline(start + 310000000, 40, 1150000) == start + 328850000, "did not borrow spare sleep");
+  EXPECT(clock.Deadline(start + 336000000, 40) == start + 355000000, "shifted the 50ms grid");
+  EXPECT(!clock.Deadline(start + 405000000, 40, 1150000), "held an overdue real");
+  RealFrameClock fast;
+  fast.Deadline(start, 40);
+  for (unsigned i = 1; i <= 400; ++i) {
+    const uint64_t early = i % 2 ? RealFrameClock::kEarly : 0;
+    const uint64_t previous = start + (i - 1) * 25000000ull - (early ? 0 : RealFrameClock::kEarly);
+    EXPECT(fast.Deadline(previous + 200000, 40, early) == start + i * 25000000ull - early,
+           "fast caller broke the 40 fps limit at %u", i);
+  }
+}
+
+static void TestFixedCaps() {
+  constexpr uint64_t ms = 1000000, tick = 16666667;
+  using Mode = DeckPacer::Mode;
+  {
+    DeckPacer p;
+    uint64_t now = 1000 * ms;
+    bool corrected = false;
+    for (unsigned i = 0; i < 80; ++i) {
+      now += 2 * tick + (i % 5 == 0 ? 200000 : 0);
+      if (p.Observe(now, 60, true, 30) != Mode::kFill) continue;
+      auto slot = p.Schedule(now, true, false, true);
+      if (i >= 12) {
+        EXPECT(slot.ahead == .5f, "wake-up compensation altered motion at frame %u", i);
+        corrected |= slot.generated_ns < now + tick;
+      }
+      p.Submitted(now + 100000);
+      p.Returned(now, now + 200000);
+      if (slot.ahead) p.Submitted(slot.generated_ns + 100000);
+    }
+    EXPECT(corrected, "missing 30 fps wake-up compensation");
+    now += 37 * ms;
+    p.Observe(now, 60, true, 30);
+    EXPECT(p.Schedule(now, true, false, true).ahead < .49f, "held 2x motion below the cap");
+  }
+  {
+    DeckPacer p;
+    uint64_t now = 1000 * ms;
+    int extras = 0;
+    for (unsigned i = 0; i < 100; ++i) {
+      now += i % 2 ? 25200000 : 24800000;
+      if (p.Observe(now, 60, true, 40) != Mode::kFill) continue;
+      auto slot = p.Schedule(now, true, false, true);
+      p.Submitted(now + 100000);
+      p.Returned(now, now + 200000);
+      if (!slot.ahead) continue;
+      if (i >= 20) {
+        ++extras;
+        EXPECT(slot.ahead == .5f && !slot.advance, "40 fps jitter changed motion without feedback");
+      }
+      p.Submitted(slot.generated_ns + 100000);
+    }
+    EXPECT(extras == 40, "unstable prediction count under the 40 fps cap");
+  }
+  for (unsigned rate : {27, 28, 29, 30, 33, 35, 38, 40}) {
+    DeckPacer p;
+    int fills = 0;
+    uint64_t now = 1000 * ms;
+    for (unsigned i = 0; i < 1100; ++i) {
+      now += 1000000000 / rate;
+      if (p.Observe(now, 60, true, rate <= 30 ? 30 : 40) != Mode::kFill) continue;
+      const auto plan = p.Schedule(now, true, false, true);
+      EXPECT(plan.real_ns == now && plan.ahead <= .55f && !plan.advance, "held or advanced without phase, %u", rate);
+      p.Submitted(now + 200000);
+      p.Returned(now, now + 300000);
+      if (plan.ahead) {
+        fills += i >= 100;
+        p.Complete(now, now + 6 * ms, 5 * ms);
+        p.Submitted(plan.generated_ns + 200000);
+      }
+    }
+    EXPECT(std::abs(fills - 1000. * std::min(rate, 60 - rate) / rate) <= 2, "wrong count at %u: %d", rate, fills);
+    now += 75 * ms;
+    p.Observe(now, 60, true, 30);
+    EXPECT(!p.Schedule(now, true, false, true).ahead, "predicted across a load");
+  }
+  for (bool aligned : {false, true}) {
+    DeckPacer p;
+    uint64_t now = 1000 * ms;
+    for (int i = 0; i < 240; ++i) {
+      const bool short_pair = i % 2;
+      const auto dt = aligned ? (short_pair ? tick : 2 * tick) : (short_pair ? 13 : 37) * ms;
+      now += dt;
+      if (p.Observe(now, 60, true, 40) != Mode::kFill) continue;
+      auto plan = p.Schedule(now, true, false, true);
+      if (i >= 80) {
+        EXPECT(bool(plan.ahead) == short_pair, "filled before the wrong interval");
+        if (short_pair)
+          EXPECT(plan.generated_ns == now + tick && plan.ahead <= .5f, "unsafe extrapolation on short pair");
+      }
+      p.Submitted(now + 200000);
+      p.Returned(now, now + 300000);
+      if (plan.ahead) {
+        p.Complete(now, now + 6 * ms, 5 * ms);
+        p.Submitted(plan.generated_ns + 200000);
+      }
+    }
+  }
+  DeckQuality q;
+  q.Sample(11 * ms, 12 * ms, false, 100 * ms, 12 * ms);
+  EXPECT(q.Choose(false, true, false, 25 * ms, 12 * ms, 120 * ms, true) == 4, "reacted to one pass");
+  q.Sample(11 * ms, 12 * ms, false, 150 * ms, 12 * ms);
+  EXPECT(q.Choose(false, true, false, 25 * ms, 12 * ms, 170 * ms, true) == 3 &&
+         q.Choose(false, true, false, 25 * ms, 12 * ms, 170 * ms) == 4 &&
+         q.Choose(false, false, false, 25 * ms, 12 * ms, 170 * ms, true) == 4 &&
+         q.Choose(false, true, false, 25 * ms, 12 * ms, 500 * ms, true) == 4, "wrong fixed GPU budget");
 }
 
 static void TestFractionalArrivals() {
@@ -1312,6 +1420,7 @@ static void TestDeckBudget() {
 
 int main() {
   TestRealFrameClock();
+  TestFixedCaps();
   TestFractionalArrivals();
   TestDeck13();
   TestDeckTiming();

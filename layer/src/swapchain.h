@@ -232,6 +232,7 @@ class Swapchain {
   bool have_previous_ = false;
   uint64_t last_real_ns_ = 0;
   RealFrameClock real_clock_;
+  uint64_t return_advance_ns_ = 0;
 
   std::mutex swapchain_mutex_;  // every use of handle_; taken before a queue's lock
   std::atomic<int> last_result_{VK_SUCCESS};

@@ -68,6 +68,22 @@ def compose(a, b):
 
 
 class MotionRegions(unittest.TestCase):
+    def test_flow_classification_covers_each_texel_once(self):
+        self.assertIn("i < span.x * span.y; i += 64", SHADER)
+        self.assertIn("ivec2(i % span.x, i / span.x)", SHADER)
+        for width, height in ((1152, 720), (1280, 800), (639, 357), (47, 25)):
+            for scale in (1, 2, 4, 8):
+                for x in (0, 8, 16, (width - 1) // 8 * 8):
+                    for y in (0, 8, (height - 1) // 8 * 8):
+                        lo = [max(0, p - REACH) // scale for p in (x, y)]
+                        hi = [min((p + 7 + REACH + scale - 1) // scale, extent // scale - 1)
+                              for p, extent in ((x, width), (y, height))]
+                        cols, rows = (end - start + 1 for start, end in zip(lo, hi))
+                        taps = [(lo[0] + i % cols, lo[1] + i // cols)
+                                for lane in range(64) for i in range(lane, rows * cols, 64)]
+                        self.assertCountEqual(taps, [(u, v) for u in range(lo[0], hi[0] + 1)
+                                                   for v in range(lo[1], hi[1] + 1)])
+
     def test_mask_needs_local_contrast_and_a_matching_real(self):
         self.assertIn("edge <= 0.0", SHADER)
         self.assertIn("pc.c.w == 0", SHADER)
