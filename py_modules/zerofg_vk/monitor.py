@@ -147,7 +147,8 @@ class Monitor:
             self._reset()
             return
         data = self.window.summary()
-        schema = 4 if "cadence" in data else 3 if "sequence" in data else 2 if "diagnostics" in data else 1
+        schema = next((i for i, key in ((5, "pacing"), (4, "cadence"), (3, "sequence"), (2, "diagnostics"))
+                       if key in data), 1)
         item = {"schema": schema, "id": secrets.token_hex(12), "version": self.version, "data": data}
         if not report_ok(item):
             self._reset()
@@ -177,6 +178,8 @@ class Monitor:
             stamp = (cache / ("status-" + game + ".json")).stat().st_mtime_ns
             if self.game == game and self.stamp == stamp:
                 return
+            if self.window.boundary(status, prefs):
+                self._finish()
             self.game, self.stamp = game, stamp
             if self.window.add(status, prefs, upscale, hz, watts) and self.window.count == MAX_SAMPLES:
                 self._finish()
@@ -255,11 +258,11 @@ class Monitor:
             if request == {"op": "pair"} and time.monotonic() < self.deadline:
                 send(stream, {"proof": self.proof})
                 return
-            if request not in ({"op": "pull"}, {"op": "pull2"}, {"op": "pull3"}, {"op": "pull4"}):
+            if request not in ({"op": "pull"}, {"op": "pull2"}, {"op": "pull3"}, {"op": "pull4"}, {"op": "pull5"}):
                 return
             batch = [report for game, report in self.queue[:BATCH] if game in self.allowed and report_ok(report)]
-            if request["op"] != "pull4":
-                schema = {"pull": 1, "pull2": 2, "pull3": 3}[request["op"]]
+            if request["op"] != "pull5":
+                schema = {"pull": 1, "pull2": 2, "pull3": 3, "pull4": 4}[request["op"]]
                 batch = [legacy_report(item, schema) for item in batch]
             # Preserve the original wire limit even for six populated FPS bands.
             while len(batch) > 1 and len(encode({"proof": self.proof, "items": batch})) > LIMIT:

@@ -320,7 +320,26 @@ class DeckPacer {
 
   // Reason of the last rejected slot, for accounting only.
   Pressure LastMiss() const { return last_miss_; }
-  void BeginPlan() { last_miss_ = Pressure::kNone; }
+  enum class Skip { kNone, kDrain, kFifo, kMotion, kJitter, kCost };
+  Skip skip() const { return skip_; }
+  void BeginPlan() { last_miss_ = Pressure::kNone; skip_ = Skip::kNone; }
+  // A transient queue stall can clear well before the one-second cooldown.
+  // Only count successful, fast passthroughs after Flush drained all work.
+  void Bypass(uint64_t sent, uint64_t returned) {
+    if (!cap_ || mode_ != Mode::kBusy || pressure_ != Pressure::kQueue ||
+        !queue_probe_ || sent < queue_probe_ || returned < sent || returned >= retry_) return;
+    const auto dt = Recent(1);
+    if (dt < 23000000 || dt > 35500000 || returned - sent > 2000000 ||
+        std::abs(int64_t(dt) - int64_t(Recent(2))) > 2500000) {
+      clear_ = 0;
+      return;
+    }
+    if (++clear_ == 5) {
+      retry_ = returned;
+      queue_probe_ = 0;
+      // Until thirty healthy completions, retain the increased backoff.
+    }
+  }
   struct Plan {
     uint64_t generated_ns = 0;  // zero means no work for the interpolator
     uint64_t real_ns = 0;       // zero means forward as soon as the fence signals
@@ -354,6 +373,9 @@ class DeckPacer {
       return mode_;
     }
     if (fixed != cap_) {
+      queue_probe_ = 0;
+      clear_ = 0;
+      steady_drains_ = 0;
       leaving_cap_ = cap_ && !fixed && real_first ? 8 : 0;
       cap_ = fixed;
       fixed_samples_ = alternating_ = 0;
@@ -416,7 +438,13 @@ class DeckPacer {
       if (elapsed < period_ * 9 / 10 || (mode_ == Mode::kNative && elapsed <= native_limit))
         return Change(Mode::kNative);
     }
-    if (mean_ > (mode_ == Mode::kSlow ? 40000000u : 43000000u)) return Change(Mode::kSlow);
+    // After several loading frames, the eight-sample mean can stay slow
+    // even after a stable 30/40 cadence returns. Rebuild history from scratch.
+    const bool recovered = fixed && mode_ == Mode::kSlow && fixed_samples_ >= 3 &&
+                           Recent(1) >= 23500000 && Recent(1) <= 35000000 &&
+                           std::abs(int64_t(Recent(1)) - int64_t(Recent(2))) <= 1500000 &&
+                           std::abs(int64_t(Recent(1)) - int64_t(Recent(3))) <= 1500000;
+    if (!recovered && mean_ > (mode_ == Mode::kSlow ? 40000000u : 43000000u)) return Change(Mode::kSlow);
     const bool filling = mode_ == Mode::kFill;
     // At 59 fps there is just one spare tick per second. Leave a dead band
     // at the panel rate so clock rounding alone cannot activate the engine.
@@ -441,7 +469,7 @@ class DeckPacer {
   // two, one, two ticks. At 30 fps they are two each. Beyond 2x, re-anchor instead of
   // accumulating a debt. Only the middle of a two-tick span is interpolated.
   Plan Schedule(uint64_t now, bool have_previous, bool backlog, bool allow_prediction = false,
-                bool single_real_pending = false) {
+                bool single_real_pending = false, bool short_queue = false) {
     const uint64_t previous = issued_;
     issued_ = now;
     const bool dynamic = allow_prediction && period_ <= 17000000;
@@ -479,7 +507,7 @@ class DeckPacer {
       safe_motion = samples >= 7 && sum / samples <= slow_limit;
       // A long load followed by a fast catch-up can poison two of
       // eight samples. Rebuild on two fresh pairs, never across the gap.
-      if (!safe_motion && fixed && samples >= 5 && samples < 7 && !blocked_ && !backlog &&
+      if (!safe_motion && fixed && samples >= 4 && samples < 7 && !blocked_ && !backlog &&
           span >= 23000000 && span <= slow_limit && Recent(2) >= 23000000 && Recent(2) <= slow_limit &&
           std::abs(int64_t(span) - int64_t(Recent(2))) <= 2500000)
         safe_motion = true;
@@ -570,16 +598,19 @@ class DeckPacer {
     if (marginal_ >= 2 && !backlog && !drain_ && !blocked_ &&
         now > last_fill_ && now - last_fill_ < 2 * period_ && mean_ + kTolerance < 2 * period_) {
       marginal_ = 0;
+      skip_ = Skip::kCost;
       return Miss(now, Pressure::kNone, predict);
     }
     // A queued frame used up the slot. Consume it once instead of
     // resetting the clock and immediately refilling it on the next pair.
     if (drain_ && predict) {
+      skip_ = Skip::kDrain;
       drain_ = false;
       cursor_ = std::max(next, now > kTolerance ? now - kTolerance : now) + period_;
       return {0, now, true, 0, true};
     }
     if (drain_ || (!predict && span < period_) || hitch) {
+      skip_ = drain_ ? Skip::kDrain : Skip::kJitter;
       drain_ = false;
       // An intentional gap, or jitter in the game, is not image starvation.
       return Miss(now, Pressure::kNone, predict);
@@ -588,7 +619,10 @@ class DeckPacer {
     // Moving the clock as well would overfill it at 31-35 fps.
     cursor_ = std::max(next, now > kTolerance ? now - kTolerance : now) + period_;
     if (predict) {
-      if (!safe_motion) return {0, now, true, 0, true};
+      if (!safe_motion) {
+        skip_ = Skip::kMotion;
+        return {0, now, true, 0, true};
+      }
       // Split only the selected gap. A full tick at 59 fps would leave
       // just 0.28 ms for the next real. Match the motion horizon to the
       // shorter delay instead of extrapolating almost a whole frame.
@@ -624,8 +658,20 @@ class DeckPacer {
       if (fractional && phase_locked() && !blocked_ && ordered_issue_ == previous &&
           last_return_ && last_return_ <= 4500000)
         margin = std::min(period_ / 4, margin + last_return_);
-      if (std::max(after_real, now + delay) > next_input + margin)
+      // A launch request alone proves nothing. Only absorb sub-ms drift
+      // with three regular 30 fps arrivals, fast returns and locked feedback.
+      // Keep the actual FIFO debt and never borrow on consecutive frames.
+      if (short_queue && twice && phase_locked() && !blocked_ && !queued_ &&
+          last_return_ && last_return_ <= 1500000 && now >= margin_retry_ &&
+          span <= 34500000 && Recent(2) <= 34500000 && Recent(3) <= 34500000 &&
+          after_real > next_input + margin && after_real <= next_input + margin + kTolerance) {
+        margin += kTolerance;
+        margin_retry_ = now + 8 * period_;
+      }
+      if (std::max(after_real, now + delay) > next_input + margin) {
+        skip_ = Skip::kFifo;
         return {0, now, true, 0, true};
+      }
       // When the game needs nearly every other tick, the prediction shares
       // the GPU with the next real frame. Require three near-30 intervals,
       // including a steady pair. Never shorten a search across a hitch.
@@ -707,8 +753,13 @@ class DeckPacer {
     phase_.overruns = window ? ((phase_.overruns << 1) | unsigned(late)) & 63u : 0;
     if (!late) {
       queued_ = 0;
-      drain_backoff_ = kRetryNs / 2;
+      // A lone fast confirmation after a drain does not prove that the
+      // compositor's baseline latency dropped. Require a stable recovery.
+      if (cap_ != 30 || !phase_locked()) steady_drains_ = 0;
+      else steady_drains_ = std::min(4u, steady_drains_ + 1);
+      if (!steady_drains_ || steady_drains_ >= 4) drain_backoff_ = kRetryNs / 2;
     } else if (++queued_ >= 3 || std::popcount(phase_.overruns) >= 3) {
+      steady_drains_ = 0;
       phase_.overruns = 0;
       // On persistent overruns allow for a longer compositor pipeline.
       if (phase_locked()) {
@@ -719,7 +770,7 @@ class DeckPacer {
       drain_ = true;
       check_queue_ = shown + drain_backoff_;
       drain_backoff_ = std::min(8 * kRetryNs, 2 * drain_backoff_);
-    }
+    } else steady_drains_ = 0;
   }
 
   // Presentation can block in a compositor or external limiter even when GPU
@@ -953,6 +1004,9 @@ class DeckPacer {
 
   void Pause(uint64_t now, Pressure cause, bool mild = false) {
     if (now < retry_) return;
+    clear_ = 0;
+    queue_probe_ = cause == Pressure::kQueue && cap_ && backoff_ == kRetryNs &&
+                   !blocked_ && !expensive_ ? now + 150000000 : 0;
     pressure_ = cause;
     retry_ = now + backoff_;
     backoff_ = std::min(8 * kRetryNs, 2 * backoff_);
@@ -980,6 +1034,7 @@ class DeckPacer {
 
   void ResetPhase() {
     phase_ = {last_};
+    steady_drains_ = 0;
     advance_ = 0;
     predicting_ = false;
     slack_.fill(0);
@@ -1000,6 +1055,9 @@ class DeckPacer {
 
   static constexpr uint64_t kRetryNs = 1000000000;
   static constexpr uint64_t kTolerance = 750000;
+  Skip skip_ = Skip::kNone;
+  uint64_t queue_probe_ = 0, margin_retry_ = 0;
+  unsigned clear_ = 0, steady_drains_ = 0;
   unsigned cap_ = 0, fixed_samples_ = 0, leaving_cap_ = 0;
   Mode mode_ = Mode::kNative;
   Pressure pressure_ = Pressure::kNone;

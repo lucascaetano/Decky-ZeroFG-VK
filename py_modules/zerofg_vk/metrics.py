@@ -174,6 +174,47 @@ def _valid_cadence(rows, follow):
                                for k, value in rows["all"].items())
 
 
+_SKIPS = ("drain", "fifo", "motion", "jitter", "cost", "probe")
+_PACING = (*_SKIPS, "inline_late", "predictions", "prepare_us", "completion_us",
+           "real_extra", "extra_real", "real_extra_us", "extra_real_us", "real_extra_long", "extra_real_long")
+
+
+def _launch(status):
+    cap = status.get("real_cap")
+    dx, vk = status.get("dxvk_queue"), status.get("vkd3d_queue")
+    if type(cap) is int and cap in (0, 30, 40) and _count(dx, 3) and _count(vk, 3):
+        return cap, dx, vk
+
+
+def _pacing_ok(row, cadence, n, report=False):
+    if not _keys(row, (*_PACING, "ge58") if report else _PACING):
+        return False
+    if report and (not _count(row["ge58"], cadence["eligible"]) or row["ge58"] < cadence["target"]):
+        return False
+    if not all(_count(row[k], (100_000_000 if k.endswith("_us") else _MAX_COUNT) * n) for k in _PACING):
+        return False
+    if sum(row[k] for k in _SKIPS) != cadence["intentional"]:
+        return False
+    if row["prepare_us"] + row["completion_us"] > row["predictions"] * 1_000_000:
+        return False
+    for pair in ("real_extra", "extra_real"):
+        if row[pair + "_long"] > row[pair] or row[pair + "_us"] > row[pair] * 10_000_000:
+            return False
+    return (row["real_extra"] + row["extra_real"] <= cadence["gaps"]
+            and row["real_extra_long"] + row["extra_real_long"] <= cadence["over25"])
+
+
+def _valid_pacing(data):
+    p = data["pacing"]
+    if not _keys(p, ("real_cap", "dxvk_queue", "vkd3d_queue", "bands")) or _launch(p) is None:
+        return False
+    bands = p["bands"]
+    expected = data["cadence"].keys() - {"all"}
+    return (_keys(bands, expected) and
+            all(_pacing_ok(row, data["cadence"][k], data["cadence"][k]["windows"], True)
+                for k, row in bands.items()))
+
+
 class Window:
     """Aggregate up to five minutes of two-second samples for one consenting game."""
 
@@ -187,7 +228,21 @@ class Window:
         self._details = {}
         self._follow = {}
         self._cadence = {}
+        self._pacing = {}
+        self._profile = None
+        self._complete = True
         self._menu_ms = 0
+
+    def boundary(self, status, prefs):
+        if (not isinstance(status, dict) or not isinstance(prefs, dict) or not self.count
+                or status.get("fresh", True) is not True or status.get("menu_suspended") is True):
+            return False
+        return self._profile != self.profile(status, prefs)
+
+    @staticmethod
+    def profile(status, prefs):
+        return (_launch(status), status.get("width"), status.get("height"),
+                *(prefs.get(k) is True for k in _FLAGS))
 
     def add(self, status, prefs, upscale, hz, watts):
         if (self.count >= MAX_SAMPLES or type(status) is not dict or type(prefs) is not dict
@@ -203,6 +258,9 @@ class Window:
         if not _number(real, _FPS) or not real or not _number(shown, _FPS):
             return False
 
+        if self.boundary(status, prefs):
+            self._complete = False
+        self._profile = self.profile(status, prefs)
         self.count += 1
         band = next(name for name, high in _BANDS.items() if real < high)
         if band not in self._bands:
@@ -223,6 +281,15 @@ class Window:
                         if group not in self._cadence:
                             self._cadence[group] = Counter()
                         _add_cadence(self._cadence[group], c)
+                        if group != "all":
+                            detail = status.get("pacing")
+                            if _pacing_ok(detail, c, 1):
+                                row = self._pacing.setdefault(group, Counter())
+                                row.update(detail)
+                                ms = c["game_ms"]
+                                row["ge58"] += 900 <= ms <= 1100 and c["useful"] * 1000 >= 58 * ms
+                            else:
+                                self._complete = False
         size = status.get("width"), status.get("height")
         resolution = _SIZES.get(size, "other") if all(type(x) is int for x in size) else "other"
         pressure = status.get("deck_pressure", "")
@@ -269,6 +336,10 @@ class Window:
         if self._cadence:
             result["cadence"] = {k: dict(v) for k, v in self._cadence.items()}
             result["menu_ms"] = self._menu_ms
+            if self._complete and self._pacing and self._profile[0] is not None:
+                cap, dx, vk = self._profile[0]
+                result["pacing"] = dict(real_cap=cap, dxvk_queue=dx, vkd3d_queue=vk,
+                                        bands={k: dict(v) for k, v in self._pacing.items()})
         return result
 
 
@@ -352,7 +423,8 @@ def valid_summary(data):
     keys = ("samples", *_GROUPS, "on", "totals", "stats", "by_fps")
     if not (_keys(data, keys) or _keys(data, (*keys, "diagnostics"))
             or _keys(data, (*keys, "diagnostics", "sequence"))
-            or _keys(data, (*keys, "diagnostics", "sequence", "cadence", "menu_ms"))):
+            or _keys(data, (*keys, "diagnostics", "sequence", "cadence", "menu_ms"))
+            or _keys(data, (*keys, "diagnostics", "sequence", "cadence", "menu_ms", "pacing"))):
         return False
     n = data["samples"]
     if not _count(n, MAX_SAMPLES) or not n:
@@ -380,4 +452,5 @@ def valid_summary(data):
             and ("diagnostics" not in data or _valid_details(data["diagnostics"], bands, n))
             and ("sequence" not in data or _valid_follow(data["sequence"], data["diagnostics"]))
             and ("cadence" not in data or (_count(data["menu_ms"], _MAX_COUNT)
-                                           and _valid_cadence(data["cadence"], data["sequence"]))))
+                                           and _valid_cadence(data["cadence"], data["sequence"])))
+            and ("pacing" not in data or _valid_pacing(data)))

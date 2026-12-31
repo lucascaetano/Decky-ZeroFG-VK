@@ -8,9 +8,18 @@
 
 namespace zfgl {
 
+// Additional counters are separate from the stable schema-4 cadence payload.
+struct DeckDetail {
+  uint32_t drain = 0, fifo = 0, motion = 0, jitter = 0, cost = 0, probe = 0;
+  uint32_t inline_late = 0, predictions = 0, prepare_us = 0, completion_us = 0;
+  uint32_t real_extra = 0, extra_real = 0, real_extra_us = 0, extra_real_us = 0;
+  uint32_t real_extra_long = 0, extra_real_long = 0;
+};
+
 // All counters describe completed decisions. A reserved image that crosses
 // a status boundary is accounted for once, when presented or abandoned.
 struct DeckWindow {
+  DeckDetail detail;
   uint32_t planned = 0, attempted = 0, sent = 0, repeats = 0;
   uint32_t lost_image = 0, lost_queue = 0, lost_driver = 0, lost_history = 0, intentional = 0;
   uint32_t no_extra = 0, busy_reals = 0, gpu_reals = 0, warming = 0;
@@ -87,10 +96,21 @@ class DeckCadence {
       ++window.gaps;
       window.over25 += dt > 25000000;
       window.over33 += dt > 33333333;
+      auto& d = window.detail;
+      if (extra && !previous_extra_) {
+        ++d.real_extra;
+        d.real_extra_us += us;
+        d.real_extra_long += dt > 25000000;
+      } else if (!extra && previous_extra_) {
+        ++d.extra_real;
+        d.extra_real_us += us;
+        d.extra_real_long += dt > 25000000;
+      }
       window.max_gap_us = std::max(window.max_gap_us, us);
       streak_ = dt > 25000000 ? streak_ + 1 : 0;
       window.run = std::max(window.run, streak_);
     }
+    previous_extra_ = extra;
     last_ = now;
     if (!recovering_ || now < resumed_) return;
     if (now - resumed_ > 10000000000ull) { recovering_ = false; return; }
@@ -142,6 +162,7 @@ class DeckCadence {
   }
 
  private:
+  bool previous_extra_ = false;
   std::array<uint32_t, 513> histogram_{};
   std::array<uint64_t, 4> sums_{};
   uint64_t last_ = 0, frame_ = 0, resumed_ = 0, bucket_ = 0;

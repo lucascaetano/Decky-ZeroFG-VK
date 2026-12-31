@@ -39,12 +39,13 @@ def key_ok(value):
 
 def report_ok(r):
     return (type(r) is dict and r.keys() == {"schema", "id", "version", "data"}
-            and type(r["schema"]) is int and r["schema"] in (1, 2, 3, 4)
+            and type(r["schema"]) is int and r["schema"] in (1, 2, 3, 4, 5)
             and type(r["id"]) is str and re.fullmatch("[a-f0-9]{24}", r["id"]) is not None
             and type(r["version"]) is str and re.fullmatch(r"[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}-deck\.[0-9]{1,5}", r["version"]) is not None
             and valid_summary(r["data"]) and (r["schema"] >= 2) == ("diagnostics" in r["data"])
             and (r["schema"] >= 3) == ("sequence" in r["data"])
-            and (r["schema"] == 4) == ("cadence" in r["data"]))
+            and (r["schema"] >= 4) == ("cadence" in r["data"])
+            and (r["schema"] == 5) == ("pacing" in r["data"]))
 
 
 def legacy_report(report, schema=1):
@@ -52,6 +53,9 @@ def legacy_report(report, schema=1):
     if report["schema"] <= schema:
         return report
     base = dict(report["data"])
+    base.pop("pacing", None)
+    if schema == 4:
+        return {**report, "schema": 4, "data": base}
     base.pop("cadence", None)
     base.pop("menu_ms", None)
     if schema == 3:

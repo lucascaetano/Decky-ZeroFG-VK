@@ -1,3 +1,57 @@
+# ZeroFG .17 · recuperação da fila a 60 Hz
+
+**Pré-lançamento para teste no Steam Deck.** A referência é a `v0.6.0-deck.16` (`d05c073`). A .17 ainda não foi medida no aparelho. Os dados públicos desta comparação vêm de testes sintéticos. Os lotes pessoais, os dados de rede e o pareamento ficam fora da distribuição.
+
+## O que orientou a mudança
+
+Nos lotes da .16, perto de 30 FPS reais, houve melhora após reiniciar o jogo com fila curta no mesmo trecho. As quedas abaixo de 28 FPS concentraram boa parte dos intervalos longos. A geração na GPU custava pouco em relação ao tempo até a CPU observar a conclusão, e muitas omissões eram intencionais. O sinal de fila curta indica o pedido feito no lançamento. Não confirma a profundidade da fila do jogo. O último lote sozinho não isola o efeito desse ajuste.
+
+- Em **Real primeiro**, com limite fixo a 60 Hz, a thread que confirmou a conclusão pode enviar uma previsão já atrasada quando o real já foi enviado e esse é o único trabalho pendente. Isso evita acordar uma segunda thread nessa situação.
+- Na primeira pausa por fila, após 150 ms, cinco apresentações de reais bem espaçadas com retornos rápidos podem antecipar a retomada. As pausas por GPU, por exibição ou por falhas recorrentes conservam a proteção. Depois de carregamentos, a camada pode reconstruir o histórico de movimento quando os reais se regularizam.
+- Perto de 30 FPS, com pedido de fila curta, fase estável e retorno rápido, a margem da estimativa FIFO pode aumentar até 0,75 ms uma vez a cada oito ciclos. A fila curta continua opcional e o lançador preserva ajustes externos.
+- O receptor .17 separa os motivos das omissões, os tempos de preparação e de conclusão observada, os intervalos real → extra e extra → real e os envios atrasados feitos diretamente. A janela muda com o limite, a resolução ou a preferência de fila. [Atualize o receptor antes da coleta](receiver/LEIA-ME.md#atualizar-o-receptor) para conservar esses campos. Receptores antigos recebem a projeção compatível.
+
+## Agendador determinístico
+
+[Resultados completos](validacao/fixo-60-v17.csv). Mesmo `bench/fixed.cpp` para os dois cabeçalhos do agendador, 16 fases de 60 s úteis por combinação, três modos de retorno de exibição e 19 cenários. Nas 48 combinações dos 16 cenários anteriores, os resultados permaneceram iguais. A tabela mostra `feedback=1`. Os envios incluem reais e previsões. Não houve interpolação nesses casos.
+
+| Cenário | Reais/s | Envios/s .16 → .17 | Intervalos acima de 33,33 ms/min .16 → .17 | Segundos com ≥58 envios .16 → .17 |
+|---|---:|---:|---:|---:|
+| 30 fixos | 30,00 | 60,00 → 60,00 | 0 → 0 | 960 → 960 |
+| 40 fixos | 40,00 | 60,00 → 60,00 | 0 → 0 | 960 → 960 |
+| Fila ocupada a 30 | 30,00 | 55,135 → 57,862 | 147,25 → 65,69 | 704 → 704 |
+| Carregamento a 30 | 29,13 | 56,416 → 56,549 | 92,50 → 88,75 | 768 → 768 |
+| Conclusão em 27 ms a 30 | 30,00 | 59,908 → 59,944 | 3,06 → 1,88 | 960 → 960 |
+
+Em `queue30`, o teste ocupa a vaga de geração em oito de cada 240 quadros, mantendo o retorno rápido dos reais. A .17 recuperou a geração antes e passou de 25,135 para 27,863 previsões/s. O p95 simulado do real na FIFO subiu de 20,595 para 20,662 ms. O total de segundos com pelo menos 58 envios ficou igual. Em `load30`, nove intervalos de 60 ms a cada 240 quadros simulam um carregamento. Em `tail30`, a GPU custa 1,3 ms e a conclusão chega em 27 ms. Mesmo perto de 60 envios/s, as duas versões ainda tiveram 1.800 intervalos acima de 25 ms por minuto. Uma média alta pode esconder alternância entre intervalos longos e curtos.
+
+## Camada Vulkan em Linux
+
+[Resultados por execução](validacao/atraso-60-v17.csv). Debian 13 em QEMU/WHPX, 8 CPUs virtuais, Xvfb, Mesa lavapipe 25.0.7 e `LP_NUM_THREADS=6`. O QEMU registrou avisos de configuração de registrador. O impacto nos tempos é desconhecido. A camada de teste recebeu um sinal sintético de pedido de fila curta, sem Proton. O monitor é simulado. Cada linha considera cinco segundos simulados, de 2 a 7 s, com tempo dilatado 3× em A e 4× em B e C. Os campos `final_*` descrevem a última janela. Nenhuma dessas janelas finais registrou repetições. A ocupação FIFO é uma simulação separada.
+
+O cenário de picos usa uma espera artificial de 27 ms com acréscimo de 9 ms a cada 23ª submissão elegível da camada. B executou .17 antes da .16 e C inverteu a ordem. O p95 do real mede da entrada na camada até a chamada ao driver.
+
+| Rodada | Cenário | Envios/s .16 → .17 | p95 do real em ms .16 → .17 | Intervalos acima de 33,33 ms .16 → .17 |
+|---|---|---:|---:|---:|
+| A · 480×270 | 30, picos | 56,4 → 58,4 | 0,070 → 0,050 | 13 → 6 |
+| A · 480×270 | 40, espera constante | 59,6 → 59,6 | 2,409 → 2,387 | 0 → 0 |
+| B · 1280×800 | 30, picos | 58,6 → 58,2 | 0,180 → 0,137 | 7 → 9 |
+| C · 1280×800 | 30, picos | 58,0 → 58,4 | 0,835 → 0,204 | 11 → 6 |
+
+A rodada A da .16 teve uma pausa atípica de 201,44 ms. Em 1280×800, a média de B e C foi 58,3 envios/s nas duas versões, com 30 reais/s e 28,3 previsões/s. O p95 de envio do real caiu nas duas rodadas, mas duas amostras curtas não estabelecem ganho sustentado. A .17 ainda teve cerca de 150 intervalos acima de 25 ms por 5 s com os picos. Sem atraso artificial, em 480×270, a .17 enviou 150 reais + 150 previsões a 30 e 200 reais + 100 previsões a 40, sem intervalos acima de 25 ms no recorte.
+
+## Verificações e limitações
+
+- Passaram os testes unitários C++, 91 testes Python do plugin, 11 da camada e 27 testes Node, a verificação de tipos e o build. O transporte local foi testado com TLS e formatos legados. Os ZIPs foram conferidos com SHA-256 e os metadados de atualização da .16 para a .17 foram simulados.
+- Com o validador Khronos 1.4.309, o teste `deck-cap-tail-40` deixou de avançar nas duas versões e foi interrompido. A causa permanece em aberto. Com 1.4.363 na .17, passaram os seis casos de sincronização com atraso, picos, aquisição, vaga ocupada, perda da previsão e recuperação. Em `deck-cap-burst-30`, a primeira tentativa ativou a proteção de GPU (p95 de 34,17 ms) e falhou na exigência de geração ativa. A repetição nas mesmas condições passou sem mensagens do validador.
+- O teste de integração do ZIP de produção a 480×270 passou na segunda execução, incluindo geração dinâmica a 44 FPS, mudanças de previsão, desativação e limite manual. Na primeira, a espera pelo estado limitado expirou, embora a leitura final já indicasse 20 reais e 38 envios/s. O teste portátil sem dilatação de tempo com limite de 30 durante 9 s registrou 60,01 envios úteis/s, 6 de 6 janelas a pelo menos 58/s e nenhuma lacuna acima de 25 ms. Todas as seis usaram movimento simplificado.
+
+## Próximo teste no aparelho
+
+Compare o mesmo trecho a 60 Hz, com **Real primeiro**, limite de 30 e fila curta como no último lote da .16. Comece em 1280×800 e depois altere somente a resolução interna para 1152×720 mantendo a saída em 1280×800. Reinicie o jogo ao mudar a fila curta. Separe janelas perto de 30 das quedas abaixo de 28. Compare a fração de segundos com pelo menos 58 envios úteis, as lacunas acima de 25 e 33,33 ms, os motivos de omissão e a assimetria real → extra → real. Repita a 40 com perfil separado.
+
+Os ensaios medem chamadas ao driver. Eles não determinam quantos quadros o Gamescope exibiu, a latência do botão à tela, o consumo no Deck ou a qualidade visual em movimento.
+
 # ZeroFG .16 · resposta do quadro real com geração atrasada
 
 **Pré-lançamento para teste no Steam Deck a 60 Hz.** A referência é a tag `v0.6.0-deck.15` (`248ed80`). O objetivo é manter o quadro real responsivo quando o tempo de conclusão observado pela CPU excede o orçamento entre apresentações. A .16 ainda não foi medida no aparelho. Esta página contém as medições sintéticas. Os arquivos do receptor e os dados de pareamento permanecem fora do repositório.

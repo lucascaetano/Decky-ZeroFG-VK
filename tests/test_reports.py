@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT / "py_modules"))
 sys.path.insert(0, str(ROOT))
 from receiver import client
 from zerofg_vk import monitor
-from zerofg_vk.metrics import _CAD_RAW
+from zerofg_vk.metrics import _CAD_RAW, _PACING
 from zerofg_vk.transfer import LIMIT, encode, lan, legacy_report, read, persist, report_ok
 
 GAME = "4225980"
@@ -255,11 +255,53 @@ class Reports(unittest.TestCase):
             copy["data"]["cadence"]["28to33"][key] = value
             self.assertFalse(report_ok(copy))
 
+    def test_pacing_report_and_profile_boundary(self):
+        self.offline()
+        self.m.version = "0.6.0-deck.17"
+        detail = dict(dict.fromkeys(_PACING, 0), fifo=1, drain=2, predictions=29, prepare_us=5800,
+                      completion_us=783000, real_extra=29, extra_real=29, real_extra_long=2,
+                      real_extra_us=522000, extra_real_us=435000)
+        status = dict(STATUS, **DETAILS, cadence=dict(CADENCE, planned=34, intentional=3),
+                      pacing=detail, real_cap=30, dxvk_queue=1, vkd3d_queue=2,
+                      late_pairs=6, late_waits=3, ontime_pairs=20, ontime_waits=2, queue_end_samples=0,
+                      repeated_frames=1, direct_rgba_frames=20, medium_frames=2, short_frames=10)
+        for fps in (27, 30, 37, 42, 55, 60):
+            self.m.stamp = None
+            self.m.sample((GAME, dict(status, real_fps=fps)), {}, "", 60, None, self.base)
+        self.m.stamp = None
+        self.m.sample((GAME, dict(status, real_cap=40)), {}, "", 60, None, self.base)
+        self.assertEqual(self.m.window.count, 1)
+        item = self.m.queue[0][1]
+        self.assertEqual(item["schema"], 5)
+        self.assertLess(len(encode({"proof": self.m.proof, "items": [item]})), LIMIT)
+        for schema in range(1, 6):
+            msg = legacy_report(item, schema)
+            self.assertTrue(report_ok(msg))
+            self.assertEqual("pacing" in msg["data"], schema == 5)
+            client.accept(self.pc, self.m.proof, {"proof": self.m.proof, "items": [msg]})
+        version = client.summarize(self.pc)["versions"][self.m.version]
+        profile = version["profiles"][0]
+        self.assertEqual((profile["real_cap"], profile["dxvk_launch"], profile["vkd3d_launch"]),
+                         (30, "requested", "preserved"))
+        p = profile["near_30"]["diagnostics"]["pacing"]
+        self.assertEqual((p["drain"], p["real_extra_mean_ms"], p["completion_mean_ms"]), (2, 18, 27))
+        self.assertEqual(version["diagnostics"]["pacing"]["fifo"], 6)
+        self.assertEqual(version["diagnostics"]["pacing"]["ge58_pct"], 100)
+        for key, value in (("private", "name"), ("fifo", 9), ("real_extra_long", 3), ("motion", True),
+                           ("ge58", 0), ("ge58", 2)):
+            copy = json.loads(encode(item))
+            copy["data"]["pacing"]["bands"]["28to33"][key] = value
+            self.assertFalse(report_ok(copy))
+        for key, value in (("real_cap", 31), ("vkd3d_queue", True), ("dxvk_queue", 4), ("bands", None)):
+            copy = json.loads(encode(item))
+            copy["data"]["pacing"][key] = value
+            self.assertFalse(report_ok(copy))
+
     def test_retry_pull_on_old_deck_only(self):
         config = {"ip": "192.168.0.1", "proof": "a" * 64}
-        with patch.object(client, "exchange", side_effect=[EOFError(), EOFError(), EOFError(), 2]) as request:
+        with patch.object(client, "exchange", side_effect=[EOFError()] * 4 + [2]) as request:
             self.assertEqual(client.pull(self.pc, None, config), 2)
-            self.assertEqual([args[0][2] for args in request.call_args_list], ["pull4", "pull3", "pull2", "pull"])
+            self.assertEqual([args[0][2] for args in request.call_args_list], ["pull5", "pull4", "pull3", "pull2", "pull"])
         with patch.object(client, "exchange", side_effect=ValueError()) as request:
             with self.assertRaises(ValueError):
                 client.pull(self.pc, None, config)
@@ -328,6 +370,16 @@ class Reports(unittest.TestCase):
             self.assertEqual(client.pull(self.pc, ctx, config), 1)
             version = client.summarize(self.pc)["versions"][self.m.version]
             self.assertEqual(version["diagnostics"]["sequence"]["late_wait_pct"], 25)
+            self.m.version = "0.6.0-deck.17"
+            self.m.stamp = None
+            extra.update(real_cap=30, dxvk_queue=3, vkd3d_queue=1, pacing=dict.fromkeys(_PACING, 0))
+            with patch.object(monitor, "MAX_SAMPLES", 1), patch.dict(STATUS, extra):
+                self.sample()
+            item = self.m.queue[-1][1]
+            self.assertEqual(item["schema"], 5)
+            self.assertEqual(client.exchange(ctx, address, "pull4")["items"], [legacy_report(item, 4)])
+            self.assertEqual(client.pull(self.pc, ctx, config), 1)
+            self.assertEqual(client.summarize(self.pc)["versions"][self.m.version]["profiles"][0]["real_cap"], 30)
             self.m.close(True)
 
 

@@ -44,7 +44,8 @@ test("numeric Deck sequence, including new base versions, never upstream or dev"
   }
 });
 
-for (const [from, to] of [["0.6.0-deck.14", "0.6.0-deck.15"], ["0.6.0-deck.15", "0.6.0-deck.16"]]) {
+for (const [from, to] of [["0.6.0-deck.14", "0.6.0-deck.15"], ["0.6.0-deck.15", "0.6.0-deck.16"],
+                          ["0.6.0-deck.16", "0.6.0-deck.17"]]) {
   test(`upgrades ${from} to ${to} through the verified plugin ZIP and Decky confirmation`, async () => {
     const candidate = item(to);
     candidate.assets.unshift({ ...candidate.assets[0], name: `DeckFG-Teste-v${to}.zip` });

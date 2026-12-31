@@ -10,6 +10,7 @@ namespace zfgl {
 void Log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 uint64_t NowNs();                  // CLOCK_MONOTONIC
 void SleepUntilNs(uint64_t when);  // CLOCK_MONOTONIC, absolute
+bool ShortQueueRequested();
 
 struct Settings {
   bool enabled = true;
@@ -57,6 +58,7 @@ class ConfigWatcher {
 };
 
 struct StatusInfo {
+  uint32_t real_cap = 0;
   const char* state = "idle";  // active, native (the game fills the screen by itself), passthrough, unsupported
   std::string reason;
   uint32_t width = 0, height = 0, multiplier = 1;

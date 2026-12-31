@@ -287,6 +287,78 @@ static void TestFractionalArrivals() {
   }
 }
 
+static void TestDeck17() {
+  using Mode = DeckPacer::Mode;
+  using Pressure = DeckPacer::Pressure;
+  constexpr uint64_t ms = 1000000, base = 1000 * ms, step = 33333333;
+  DeckCadence c;
+  c.State(base, false, false, false);
+  c.Sent(base, false);
+  c.Sent(base + 27 * ms, true);
+  auto d = c.Take().detail;
+  EXPECT(d.real_extra == 1 && d.real_extra_us == 27000 && d.real_extra_long == 1, "lost real to extra");
+  c.Sent(base + 33 * ms, false);
+  d = c.Take().detail;
+  EXPECT(!d.real_extra && d.extra_real == 1 && d.extra_real_us == 6000 && !d.extra_real_long,
+         "misattributed a gap at the reporting boundary");
+  for (unsigned cap : {30u, 40u}) {
+    DeckPacer p;
+    uint64_t now = base;
+    const auto dt = cap == 30 ? step : 25 * ms;
+    for (int i = 0; i < 14; ++i) p.Observe(now += 50 * ms, 60, true, cap);
+    EXPECT(p.mode() == Mode::kSlow, "expected loading cadence");
+    for (int i = 1; i <= 2; ++i)
+      EXPECT(p.Observe(now += dt, 60, true, cap) == Mode::kSlow, "resumed on isolated arrivals");
+    EXPECT(p.Observe(now += dt, 60, true, cap) == Mode::kFill, "did not recover on fresh arrivals");
+    EXPECT(!p.Schedule(now, false, false, true).generated_ns, "invented a missing history frame");
+    p.Observe(now += dt, 60, true, cap);
+    EXPECT(p.Schedule(now, true, false, true).ahead > 0, "did not resume real first on a fresh pair");
+  }
+  const auto probe = [&](Pressure reason, unsigned cap, unsigned delay, bool repeat) {
+    DeckPacer p;
+    uint64_t now = base;
+    for (int i = 0; i < 20; ++i) p.Observe(now += step, 60, true, cap);
+    for (int pass = 0; pass <= int(repeat); ++pass) {
+      for (int i = 0; i < 6; ++i) p.Miss(now, reason);
+      for (int i = 0; i < 9; ++i) {
+        EXPECT(p.Observe(now += step, 60, true, cap) == Mode::kBusy, "unbounded queue retry");
+        p.Bypass(now, now + delay);
+      }
+      p.Observe(now += step, 60, true, cap);
+    }
+    return p.mode();
+  };
+  EXPECT(probe(Pressure::kQueue, 30, 200000, false) == Mode::kFill, "missed healthy queue recovery");
+  EXPECT(probe(Pressure::kQueue, 30, 200000, true) == Mode::kBusy, "retry defeated backoff");
+  EXPECT(probe(Pressure::kQueue, 30, 3000000, false) == Mode::kBusy, "retried blocked passthrough");
+  EXPECT(probe(Pressure::kQueue, 0, 200000, false) == Mode::kBusy, "changed free mode");
+  for (auto reason : {Pressure::kDisplay, Pressure::kImage, Pressure::kGpu})
+    EXPECT(probe(reason, 30, 200000, false) == Mode::kBusy, "shortened unrelated protection");
+
+  const auto margin = [&](bool request, bool feedback, uint64_t return_ns, uint64_t us) {
+    DeckPacer p;
+    uint64_t now = base;
+    for (int i = 0; i < 40; ++i) {
+      p.Observe(now += step, 60, true, 30);
+      if (p.mode() != Mode::kFill) continue;
+      p.Schedule(now, true, false, true);
+      p.Returned(now, now + return_ns);
+      if (feedback) p.Presented(now, now + 6 * ms);
+    }
+    now += step;
+    p.Submitted(now - us * 1000);
+    p.Submitted(now - us * 1000 + 1);
+    p.Observe(now, 60, true, 30);
+    p.BeginPlan();
+    auto plan = p.Schedule(now, true, false, true, false, request);
+    EXPECT(plan.ahead || p.skip() == DeckPacer::Skip::kFifo, "unattributed FIFO skip");
+    return plan.ahead > 0;
+  };
+  EXPECT(margin(true, true, 200000, 14300), "missed isolated FIFO tolerance");
+  EXPECT(!margin(false, true, 200000, 14300) && !margin(true, false, 200000, 14300) &&
+         !margin(true, true, 2000000, 14300) && !margin(true, true, 200000, 13500), "unsafe FIFO tolerance");
+}
+
 static void TestDeck13() {
   constexpr uint64_t ms = 1000000, base = 1000 * ms;
   DeckCadence c;
@@ -1484,6 +1556,7 @@ static void TestDeckBudget() {
 }
 
 int main() {
+  TestDeck17();
   TestRealFrameClock();
   TestFixedCaps();
   TestOrderedHandoff();

@@ -700,6 +700,7 @@ VkResult Swapchain::Passthrough(Queue& queue, const VkPresentInfoKHR& info, bool
   }
   if (deck_enabled_ && result >= 0 && !menu_) {
     std::lock_guard lock(pace_mutex_);
+    if (result == VK_SUCCESS) deck_.Bypass(sent, NowNs());
     cadence_.Sent(sent, false);
   }
 #ifdef ZFGL_DUMP
@@ -746,7 +747,8 @@ zerofg::InlinePacer::Plan Swapchain::PlanPair(const Settings& settings, uint64_t
     std::lock_guard<std::mutex> lock(pace_mutex_);
     deck_.BeginPlan();
     const bool real_first = settings.predict_30 && engine_->CanPredict();
-    auto times = deck_.Schedule(now, have_previous_, !idle, real_first, single_real);
+    auto times = deck_.Schedule(now, have_previous_, !idle, real_first, single_real, ShortQueueRequested());
+    auto& detail = cadence_.window.detail;
     // A late prediction can still be in the presenter at the next real.
     // Preserve that order without putting a second CPU fence wait in front
     // of the real. Only a real-only decision with no planned hold qualifies.
@@ -759,18 +761,29 @@ zerofg::InlinePacer::Plan Swapchain::PlanPair(const Settings& settings, uint64_t
       // Schedule has consumed this slot. Keep the immediate, fenced real
       // path and do not charge a deliberate probe to the fault counters.
       times = {0, now, true, 0, true};
+      ++detail.probe;
       ++samples_.recovery_probes;
     }
     if (!have_previous_ || job.span_ns > DeckPacer::kMaxPairNs) {
       cadence_.window.Finish(DeckWindow::Outcome::kHistory, false);
     } else if (times.skipped) {
       const auto miss = deck_.LastMiss();
+      switch (deck_.skip()) {
+        case DeckPacer::Skip::kDrain: ++detail.drain; break;
+        case DeckPacer::Skip::kFifo: ++detail.fifo; break;
+        case DeckPacer::Skip::kMotion: ++detail.motion; break;
+        case DeckPacer::Skip::kJitter: ++detail.jitter; break;
+        case DeckPacer::Skip::kCost: ++detail.cost; break;
+        default: break;
+      }
       cadence_.window.Finish(miss == DeckPacer::Pressure::kQueue ? DeckWindow::Outcome::kQueue :
                              miss == DeckPacer::Pressure::kImage ? DeckWindow::Outcome::kImage :
                              miss == DeckPacer::Pressure::kDisplay ? DeckWindow::Outcome::kDriver :
                              DeckWindow::Outcome::kIntentional, false);
     } else if (!times.generated_ns) ++cadence_.window.no_extra;
     job.ahead = times.ahead;
+    job.fixed_prediction = times.ahead > 0 && settings.deck_real_cap &&
+                           settings.refresh_hz >= 59 && settings.refresh_hz <= 60;
     job.short_search = times.short_search && !reduced_flow_;
     job.stable = times.stable;
     job.search.requested = quality_.Iterations(job.short_search, times.stable, reduced_flow_);
@@ -893,6 +906,7 @@ VkResult Swapchain::Generate(Queue& queue, const VkPresentInfoKHR& info, const S
   const bool predict = job.ahead > 0 && plan.count == 2;
   const auto enqueue = [&](const VkSubmitInfo& submit, VkFence fence) {
     std::lock_guard<std::mutex> lock(queue.mutex);
+    if (predict && job.fills && fence) job.prediction_submit_ns = NowNs();
     return device_.QueueSubmit(queue.handle, 1, &submit, fence);
   };
   const auto failed = [&](VkResult result) {
@@ -1297,6 +1311,7 @@ void Swapchain::ReportStatus(const Settings& settings, uint64_t now, const char*
   }
   const float seconds = float(double(now - since) * 1e-9);
   StatusInfo status;
+  status.real_cap = settings.deck_60 ? settings.deck_real_cap : 0;
   status.state = state;
   if (!strcmp(state, "unsupported")) status.reason = reason_;
   status.width = extent_.width;
@@ -1528,6 +1543,13 @@ void Swapchain::FenceLoop() {
           ++samples_.stage_samples;
         }
         if (job.prediction_start_ns) {
+          if (job.prediction_submit_ns >= job.prediction_start_ns && job.done_ns >= job.prediction_submit_ns &&
+              job.done_ns - job.prediction_start_ns <= 1000000000) {
+            auto& detail = cadence_.window.detail;
+            ++detail.predictions;
+            detail.prepare_us += uint32_t((job.prediction_submit_ns - job.prediction_start_ns) / 1000);
+            detail.completion_us += uint32_t((job.done_ns - job.prediction_submit_ns) / 1000);
+          }
           budget_.Completed(job.prediction_start_ns, job.done_ns);
           sequence_.Done(job.issue_ns, job.done_ns > job.outputs[0].show_ns);
           const bool continuous = job.search.continuous;
@@ -1547,6 +1569,26 @@ void Swapchain::FenceLoop() {
         deck_.Complete(job.issue_ns, job.done_ns, gpu_ns, job.reduced_flow);
       }
     }
+    // For an overdue prediction, avoid waking a second worker. The fence
+    // succeeded and the real has already been presented. Being the only
+    // pending job rules out any older ready or presenting work. New jobs
+    // must pass through this thread, so cannot overtake this one.
+    if (job.fixed_prediction && job.count == 1 && !job.outputs[0].real &&
+        job.done_ns >= job.outputs[0].show_ns && !job.probe_delay_ns) {
+      bool alone;
+      {
+        std::lock_guard lock(job_mutex_);
+        alone = pending_ == 1;
+      }
+      if (alone) {
+        {
+          std::lock_guard lock(pace_mutex_);
+          ++cadence_.window.detail.inline_late;
+        }
+        PresentAndRetire(job);
+        continue;
+      }
+    }
     release(job);
   }
 }
@@ -1562,15 +1604,19 @@ void Swapchain::PresentLoop() {
       job = ready_.front();
       ready_.pop_front();
     }
-    if (job.count) PresentJob(job);
-    {
-      std::lock_guard<std::mutex> lock(job_mutex_);
-      if (!job.count && (job.has_id || job.has_id2)) game_id_failed_ = job.has_id2 ? job.id2 : job.id;
-      --pending_;
-      pending_fills_ -= job.fills;
-    }
-    job_done_.notify_all();
+    PresentAndRetire(job);
   }
+}
+
+void Swapchain::PresentAndRetire(const Job& job) {
+  if (job.count) PresentJob(job);
+  {
+    std::lock_guard<std::mutex> lock(job_mutex_);
+    if (!job.count && (job.has_id || job.has_id2)) game_id_failed_ = job.has_id2 ? job.id2 : job.id;
+    --pending_;
+    pending_fills_ -= job.fills;
+  }
+  job_done_.notify_all();
 }
 
 uint64_t Swapchain::PresentJob(const Job& job) {

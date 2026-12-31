@@ -147,7 +147,7 @@ def pull(home, context, config):
     def save(msg):
         return accept(home, proof, msg)
 
-    for operation in ("pull4", "pull3", "pull2", "pull"):
+    for operation in ("pull5", "pull4", "pull3", "pull2", "pull"):
         try:
             return exchange(context, config["ip"], operation, save)
         except EOFError:

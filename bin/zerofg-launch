@@ -54,11 +54,15 @@ if [[ -n $appid && -f $config/default.conf ]]; then
     fi
     # Opt-in per launch. Keep existing DXVK configuration and avoid stacking
     # changes when the game or the user already supplied a configuration file.
+    # Report only how the wrapper handled the request, never a config value.
+    export ZEROFG_DXVK_QUEUE=off ZEROFG_VKD3D_QUEUE=off
     if [[ $(value deck_60) == 1 && $(value dxvk_low_latency) == 1 && -z $DISABLE_ZEROFG_VK ]]; then
       if [[ ! -v DXVK_CONFIG && ! -v DXVK_CONFIG_FILE && ! -f dxvk.conf ]]; then
         export DXVK_CONFIG='dxgi.maxFrameLatency = 1; d3d9.maxFrameLatency = 1'
+        export ZEROFG_DXVK_QUEUE=requested
         printf '[zerofg-launch] DXVK frame latency cap requested: 1\n' >>"$log"
       else
+        export ZEROFG_DXVK_QUEUE=preserved
         printf '[zerofg-launch] keeping existing DXVK configuration\n' >>"$log"
       fi
     fi
@@ -67,8 +71,10 @@ if [[ -n $appid && -f $config/default.conf ]]; then
     if [[ $(value deck_60) == 1 && $(value vkd3d_low_latency) == 1 && -z $DISABLE_ZEROFG_VK ]]; then
       if [[ ! -v VKD3D_SWAPCHAIN_LATENCY_FRAMES ]]; then
         export VKD3D_SWAPCHAIN_LATENCY_FRAMES=1
+        export ZEROFG_VKD3D_QUEUE=requested
         printf '[zerofg-launch] VKD3D-Proton frame latency cap requested: 1\n' >>"$log"
       else
+        export ZEROFG_VKD3D_QUEUE=preserved
         printf '[zerofg-launch] keeping existing VKD3D-Proton frame latency\n' >>"$log"
       fi
     fi

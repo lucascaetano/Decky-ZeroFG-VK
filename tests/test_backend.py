@@ -349,6 +349,8 @@ class WrapperTest(Case):
         self.settings.set("570", "dxvk_low_latency", True)
         self.files.write_settings(self.settings)
         self.assertEqual(self.launch(SteamAppId="570")["DXVK_CONFIG"], "dxgi.maxFrameLatency = 1; d3d9.maxFrameLatency = 1")
+        self.assertEqual(self.launch(SteamAppId="570")["ZEROFG_DXVK_QUEUE"], "requested")
+        self.assertEqual(self.launch(SteamAppId="570", DXVK_CONFIG="")["ZEROFG_DXVK_QUEUE"], "preserved")
         self.assertNotIn("DXVK_CONFIG", self.launch(SteamAppId="730"))
         self.assertNotIn("DXVK_CONFIG", self.launch(SteamAppId="570", DXVK_CONFIG_FILE="/tmp/game.conf"))
         self.assertNotIn("DXVK_CONFIG", self.launch(SteamAppId="570", DXVK_CONFIG="dxgi.maxFrameLatency = 2"))
@@ -369,6 +371,9 @@ class WrapperTest(Case):
         self.files.write_settings(self.settings)
         active = self.launch(SteamAppId="570")
         self.assertEqual(active[key], "1")
+        self.assertEqual(active["ZEROFG_VKD3D_QUEUE"], "requested")
+        self.assertEqual(active["ZEROFG_DXVK_QUEUE"], "off")
+        self.assertEqual(self.launch(SteamAppId="570", **{key: "2"})["ZEROFG_VKD3D_QUEUE"], "preserved")
         self.assertNotIn("DXVK_CONFIG", active)
         self.assertNotIn(key, self.launch(SteamAppId="730"))
         for override in ("", "2", "3"):

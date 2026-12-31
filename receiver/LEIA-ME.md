@@ -15,7 +15,16 @@ O PC consulta o endereço informado a cada 45 segundos. Com vários relatórios 
 
 ## Atualizar o receptor
 
-Pare o receptor conforme as instruções abaixo. Extraia os arquivos do ZIP do receptor .13 na mesma pasta, mantendo `dados` e os atalhos. Remova o arquivo de parada que criou e reinicie o receptor. A atualização pelo Decky é independente. O receptor .13 lê as versões anteriores. Cada receptor .12 ou .11 ainda recebe as métricas que conhece e o da .10 continua recebendo o resumo básico. Um relatório já retirado pelo receptor antigo não volta à fila para ganhar os campos adicionais.
+Pare o receptor conforme as instruções abaixo. Extraia o conteúdo de `ZeroFG-Receptor` do ZIP da .17 na pasta que já contém `client.py`. Mantenha `dados` e os atalhos. Remova o arquivo de parada que criou e reinicie o receptor. A atualização pelo Decky é independente. O receptor .17 lê relatórios anteriores e preserva o pareamento. Os receptores antigos recebem as métricas que conhecem. Um relatório já retirado pelo receptor antigo não volta à fila para ganhar os campos adicionais.
+
+## Diagnóstico da .17
+
+O receptor tenta `pull5` e negocia uma versão anterior se o servidor antigo encerrar a conexão ao receber a operação desconhecida. O formato 5 acrescenta `diagnostics.pacing` ao resumo e agrupa os dados por perfil. O limite `real_cap` vale 0 para Livre, 30 ou 40 para limite fixo e nulo quando desconhecido. Alterações de limite, resolução ou preferências de fila separam lotes.
+
+- `dxvk_launch` e `vkd3d_launch` indicam pedido de fila curta (`requested`), configuração externa preservada (`preserved`), opção desligada (`off`) ou informação ausente (`unknown`). São decisões do inicializador. O jogo pode usar outro backend. Nenhum valor de configuração externa é transmitido.
+- `drain`, `fifo`, `motion`, `jitter`, `cost` e `probe` separam, respectivamente, esvaziamento da fila, ocupação estimada, movimento inseguro, intervalo irregular, custo e teste de recuperação. Somados, explicam as omissões intencionais do mesmo conjunto de janelas.
+- `prepare_mean_ms` mede a preparação após o retorno do real até a chamada de envio da previsão. `completion_mean_ms` mede desse envio até a observação da conclusão pela CPU. A segunda parcela inclui a fila, o trabalho da GPU e a espera da CPU. `inline_late` conta as previsões já atrasadas que dispensaram a passagem para outra thread.
+- `real_extra_mean_ms` e `extra_real_mean_ms` medem os dois sentidos da cadência entre chamadas ao driver. Os sufixos `_long` contam lacunas acima de 25 ms. `ge58_pct` mede as janelas elegíveis com pelo menos 58 envios úteis/s. Os resultados usam apenas relatórios com a nova extensão.
 
 ## Cadência da .13
 

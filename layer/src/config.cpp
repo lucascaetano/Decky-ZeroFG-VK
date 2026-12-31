@@ -35,7 +35,25 @@ std::string JsonEscape(const std::string& in) {
   }
   return out;
 }
+unsigned QueueRequest(const char* key) {
+  const auto value = EnvPath(key);
+  return value == "requested" ? 1 : value == "preserved" ? 2 : value == "off" ? 3 : 0;
+}
+
+unsigned DxvkRequest() {
+  static const unsigned state = QueueRequest("ZEROFG_DXVK_QUEUE");
+  return state;
+}
+
+unsigned Vkd3dRequest() {
+  static const unsigned state = QueueRequest("ZEROFG_VKD3D_QUEUE");
+  return state;
+}
 }  // namespace
+
+bool ShortQueueRequested() {
+  return DxvkRequest() == 1 || Vkd3dRequest() == 1;
+}
 
 void Log(const char* fmt, ...) {
   static std::mutex mutex;
@@ -257,6 +275,15 @@ void WriteStatus(const StatusInfo& info) {
     fprintf(file, "\"before_menu_real\":%.1f,\"before_menu_shown\":%.1f,",
             double(info.before_menu_real), double(info.before_menu_shown));
   const auto& c = info.cadence;
+  const auto& d = c.detail;
+  fprintf(file, "\"real_cap\":%u,\"dxvk_queue\":%u,\"vkd3d_queue\":%u,"
+          "\"pacing\":{\"drain\":%u,\"fifo\":%u,\"motion\":%u,\"jitter\":%u,\"cost\":%u,\"probe\":%u,"
+          "\"inline_late\":%u,\"predictions\":%u,\"prepare_us\":%u,\"completion_us\":%u,"
+          "\"real_extra\":%u,\"extra_real\":%u,\"real_extra_us\":%u,\"extra_real_us\":%u,"
+          "\"real_extra_long\":%u,\"extra_real_long\":%u},",
+          info.real_cap, DxvkRequest(), Vkd3dRequest(), d.drain, d.fifo, d.motion, d.jitter, d.cost, d.probe,
+          d.inline_late, d.predictions, d.prepare_us, d.completion_us, d.real_extra, d.extra_real,
+          d.real_extra_us, d.extra_real_us, d.real_extra_long, d.extra_real_long);
   fprintf(file, "\"cadence\":{"
           "\"planned\":%u,\"attempted\":%u,\"sent\":%u,\"repeats\":%u,"
           "\"lost_image\":%u,\"lost_queue\":%u,\"lost_driver\":%u,\"lost_history\":%u,"

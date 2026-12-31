@@ -54,11 +54,17 @@ struct Stats {
 };
 
 enum Scene { fixed30, fixed40, dips30, dips40, alternate, steps, pressure30, pressure40,
-             hitches, ticks40, slow35, slow38, toggle, fast40, render30, render40, total };
+             hitches, ticks40, slow35, slow38, toggle, fast40, render30, render40,
+             queue30, load30, tail30, total };
 constexpr const char* names[] = {"30", "40", "27-30", "33-40", "13/37", "30/40", "gpu30", "gpu40",
                                  "50-100ms", "ticks40", "35", "38", "free/30/40", "fast40",
-                                 "render27-32", "render38-44"};
+                                 "render27-32", "render38-44", "queue30", "load30", "tail30"};
 static_assert(std::size(names) == total);
+
+template<class Pacer>
+static void Bypass(Pacer& p, uint64_t sent, uint64_t returned) {
+  if constexpr (requires { p.Bypass(sent, returned); }) p.Bypass(sent, returned);
+}
 
 static void Replay(Scene scene, unsigned feedback, unsigned phase, Stats& stats) {
   constexpr uint64_t start = 100 * second, begin = start + 6 * second, end = begin + seconds * second;
@@ -75,12 +81,12 @@ static void Replay(Scene scene, unsigned feedback, unsigned phase, Stats& stats)
     const uint64_t jitter = rnd() % 1200001, dispatch = 100000 + rnd() % 350001;
     const uint64_t wake = rnd() % 200001, work = 5 * ms + rnd() % (3 * ms);
     const bool cap30 = scene == fixed30 || scene == dips30 || scene == pressure30 ||
-                       scene == hitches || scene == render30;
+                       scene == hitches || scene == render30 || scene >= queue30;
     const unsigned cap = scene == toggle ? std::array{0, 30, 40}[(i / 120) % 3] : cap30 ? 30 : 40;
     // For a fast source, run the real limiter after the return from Present.
     // The other traces are arrivals at the layer (already paced by the game).
     const bool limited = scene == fixed30 || scene == fixed40 || scene == fast40 || scene == toggle ||
-                         scene == pressure30 || scene == pressure40 || scene == hitches;
+                          scene == pressure30 || scene == pressure40 || scene == hitches || scene >= queue30;
     uint64_t now = scene == fast40 ? release + 100000 : limited ? release + 8 * ms + jitter : ideal + jitter;
     // Rendering takes a variable amount of time AFTER each actual release.
     // Crossing the cap is different from injecting an already-paced trace.
@@ -90,6 +96,7 @@ static void Replay(Scene scene, unsigned feedback, unsigned phase, Stats& stats)
       now = release + second / rate + jitter - 600000;
     }
     if (scene == hitches && i && i % 113 == 0) now = last_issue + (50 + 25 * ((i / 113) % 3)) * ms;
+    if (scene == load30 && i % 240 >= 231) now = last_issue + 60 * ms;
     last_issue = now;
     if (now >= end) break;
     const unsigned rate = scene == dips30 ? std::array{30,29,28,27,28,30}[(i / 19) % 6] :
@@ -105,7 +112,10 @@ static void Replay(Scene scene, unsigned feedback, unsigned phase, Stats& stats)
     }
     const auto state = Observe(p, now, cap);
     const bool active = state == DeckPacer::Mode::kFill;
-    const auto plan = active ? p.Schedule(now, previous, retired > now, true) : DeckPacer::Plan{};
+    // Inject an occupied generation slot at the scheduler boundary.
+    // Real passthroughs remain fast. This isolates cooldown, not GPU work.
+    const bool occupied = scene == queue30 && i % 240 >= 232;
+    const auto plan = active ? p.Schedule(now, previous, occupied || retired > now, true) : DeckPacer::Plan{};
     previous = active;
     if (measured) {
       stats.missed += plan.skipped;
@@ -143,7 +153,7 @@ static void Replay(Scene scene, unsigned feedback, unsigned phase, Stats& stats)
       latest = slot;
     };
     const uint64_t gpu = (scene == pressure30 || scene == pressure40) && i % 300 < 36 ?
-                         (i % 300 < 24 ? 15 : 18) * ms : work;
+                         (i % 300 < 24 ? 15 : 18) * ms : scene == tail30 ? 1300000 : work;
     const uint64_t direct = std::max(now + dispatch, retired);
     const bool interp = plan.generated_ns && !plan.ahead;
     const uint64_t returned = direct + 100000;
@@ -155,12 +165,13 @@ static void Replay(Scene scene, unsigned feedback, unsigned phase, Stats& stats)
     const uint64_t real = std::max({direct, plan.real_ns, last_send + 100000});
     send(real, true);
     retired = real + 100000;
+    if (state == DeckPacer::Mode::kBusy) Bypass(p, real, retired);
     p.Returned(now, retired);
     if (plan.ahead) {
       const uint64_t due = DeckPacer::PredictionDeadline(now, real, plan.generated_ns);
       if (due <= retired) { p.Miss(now, DeckPacer::Pressure::kDisplay); stats.missed += measured; }
       else {
-        const uint64_t done = retired + gpu;
+        const uint64_t done = retired + (scene == tail30 ? 27 * ms : gpu);
         p.Complete(now, done, gpu);
         send(std::max(done, due) + wake, false);
         retired = last_send + 100000;

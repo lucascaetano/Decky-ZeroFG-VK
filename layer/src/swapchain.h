@@ -43,7 +43,8 @@ const T* FindInChain(const void* chain, VkStructureType type) {
 //
 // The game's thread copies each real frame into a ring, records the pair's generated frames straight into extra swapchain
 // images and returns. With prediction it hands the real image to the driver between the copy and synthesis submissions.
-// The fence thread waits for submissions, and the present thread then shows every output
+// The fence thread may send a single overdue fixed-cap prediction itself.
+// Otherwise it forwards completed jobs to the present thread for delivery
 // at the time DeckPacer or ZeroFG's InlinePacer planned. The two are apart because the pacer uses how long submissions take,
 // and a thread that sleeps until one frame's time would see the next one's end too late.
 class Swapchain {
@@ -118,7 +119,8 @@ class Swapchain {
     uint64_t span_ns = 0;
     float ahead = 0;
     uint64_t issue_ns = 0, done_ns = 0;  // game present, observed fence (0 when handed directly to WSI)
-    uint64_t prediction_start_ns = 0;
+    uint64_t prediction_start_ns = 0, prediction_submit_ns = 0;
+    bool fixed_prediction = false;
     bool profile_stages = false;
     DeckBudget::Risk risk = DeckBudget::Risk::kUnknown;
     uint64_t period_ns = 0;
@@ -176,6 +178,7 @@ class Swapchain {
   void StartThreads();
   void StopThreads();
   void FenceLoop();
+  void PresentAndRetire(const Job& job);
   void PresentLoop();
   void ObserveLoop();
   VkResult WaitUntilShown(uint64_t id);
@@ -252,7 +255,7 @@ class Swapchain {
   std::deque<Shown> shown_;
   bool stop_observer_ = false;
   std::thread observer_;
-  uint64_t layer_present_id_ = 0;  // presenter, or game thread with pending_ == 0
+  uint64_t layer_present_id_ = 0;  // FIFO presenter, sole overdue job, or game thread when idle
 
   std::mutex pace_mutex_;
   DeckPacer deck_;
